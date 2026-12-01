@@ -212,6 +212,7 @@ class URLSelectIngestRequest(BaseModel):
     Schema to bulk scrape and ingest a user-selected list of URLs.
     """
     urls: List[str] = Field(..., description="List of specific user-selected URLs to scrape and ingest")
+    kb_id: Optional[str] = Field(None, description="Optional existing KnowledgeBase ID to append new pages into instead of creating a new KB")
 
 
 class DatabaseConnectionRegister(BaseModel):
@@ -365,6 +366,57 @@ class SharePointSyncRequest(BaseModel):
         }
 
 
+class OneDriveRegister(BaseModel):
+    """
+    Schema to register/associate a OneDrive connection with an Agent KB.
+    """
+    credentials: dict = Field(..., description="Credentials for Microsoft Graph (client_id, client_secret, tenant_id)")
+    folder_ids: Optional[list[str]] = Field(None, description="Optional OneDrive Folder IDs to isolate indexing")
+
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "credentials": {
+                    "client_id": "00000000-0000-0000-0000-000000000000",
+                    "client_secret": "supersecret",
+                    "tenant_id": "common"
+                },
+                "folder_ids": []
+            }
+        }
+
+
+class OneDriveItem(BaseModel):
+    """Schema representing a single file or folder from OneDrive."""
+    id: str
+    name: str
+    mime_type: str
+    is_folder: bool
+    web_url: Optional[str] = None
+    size: Optional[int] = 0
+
+
+class OneDriveListResponse(BaseModel):
+    """Schema for returning a directory listing from OneDrive."""
+    items: list[OneDriveItem] = []
+
+
+class OneDriveSyncRequest(BaseModel):
+    """
+    Schema for selectively syncing files or folders from OneDrive.
+    """
+    file_ids: Optional[list[str]] = Field(default_factory=list, description="Specific file IDs to ingest")
+    folder_ids: Optional[list[str]] = Field(default_factory=list, description="Specific folder IDs to ingest (recursive)")
+
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "file_ids": ["01ABCDEF..."],
+                "folder_ids": ["01XYZ123..."]
+            }
+        }
+
+
 class GmailRegister(BaseModel):
     """Schema to register Gmail connection."""
     credentials: dict = Field(..., description="Service Account JSON payload or OAuth token data")
@@ -428,3 +480,35 @@ class OutlookSyncRequest(BaseModel):
                 "folder_ids": ["inbox"]
             }
         }
+
+
+class WebsiteMonitorCreate(BaseModel):
+    """Schema to register a website sitemap monitor."""
+    sitemap_url: str = Field(..., description="Full URL to the sitemap or sitemap index (e.g. https://domain.com/sitemap_index.xml)")
+    knowledge_base_id: Optional[UUID] = Field(None, description="Knowledge base to automatically ingest into")
+    schedule_interval_days: int = Field(1, ge=1, le=30, description="Schedule interval in days (default: 1)")
+    auto_crawl: bool = Field(True, description="Whether to automatically scrape and ingest new URLs into the knowledge base")
+    notify_email: Optional[str] = Field(None, description="Optional override email for change alerts")
+
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "sitemap_url": "https://gramosoft.tech/sitemap_index.xml",
+                "schedule_interval_days": 1,
+                "auto_crawl": True
+            }
+        }
+
+
+class WebsiteMonitorResponse(BaseModel):
+    id: UUID
+    sitemap_url: str
+    knowledge_base_id: Optional[UUID]
+    schedule_interval_days: int
+    auto_crawl: bool
+    notify_email: Optional[str]
+    is_active: bool
+    total_urls_detected: int
+    last_checked_at: Optional[datetime]
+    created_at: datetime
+
