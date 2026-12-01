@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { useState, useEffect } from "react";
 import { Card, Flex, Button, Typography, Modal, Spin } from "antd";
@@ -605,6 +605,8 @@ export default function ChannelsSection() {
           setGoogleModal(false);
         }}
         session={session?.user?.email}
+        accessToken={session?.accessToken}
+        
       />
       
       <SharePointFolderModal
