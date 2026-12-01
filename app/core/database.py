@@ -371,6 +371,11 @@ async def init_rls_policies():
         "schema_doc_columns",
         "schema_doc_examples",
         "schema_doc_embeddings",
+        "db_sync_checkpoints",
+        "db_sync_runs",
+        "db_reconcile_stage",
+        "db_structured_records",
+        "db_duckdb_tables",
         "user_profiles",
     ]
 
@@ -632,6 +637,11 @@ async def verify_rls_enabled():
         "password_reset_tokens",
         "database_knowledgebases",
         "db_schema_snapshots",
+        "db_sync_checkpoints",
+        "db_sync_runs",
+        "db_reconcile_stage",
+        "db_structured_records",
+        "db_duckdb_tables",
         "user_profiles",
     ]
 
@@ -775,6 +785,11 @@ async def init_db():
             DatabaseKnowledgebase,
             DatabaseSchemaSnapshot,
             DatabaseSchemaEmbedding,
+            DBSyncCheckpoint,
+            DBSyncRun,
+            DBReconcileStage,
+            DBStructuredRecord,
+            DBDuckDBTable,
         )
         try:
             from ..memory.app.schema.database import EpisodicMemory, UserPreference, init_db as init_memory_db
@@ -895,22 +910,22 @@ async def init_db():
         async with engine.begin() as conn:
             try:
                 check_type = await conn.execute(
-                    text("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'document_chunks'::regclass AND attname = 'embedding';")
+                    text("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'document_chunks'::regclass AND attname = 'embedding_bge';")
                 )
                 curr_type = check_type.scalar()
                 target_type = f"vector({settings.embedding_dimension})"
                 if curr_type and curr_type != target_type:
-                    logger.info(f"Migrating document_chunks.embedding from {curr_type} to {target_type}...")
-                    # Must drop indexes referencing embedding before altering vector dimensions
+                    logger.info(f"Migrating document_chunks.embedding_bge from {curr_type} to {target_type}...")
+                    # Must drop indexes referencing embedding_bge before altering vector dimensions
                     await conn.execute(text("DROP INDEX IF EXISTS idx_chunks_embedding_bge_hnsw CASCADE;"))
                     await conn.execute(text("DROP INDEX IF EXISTS idx_doc_chunks_embedding_hnsw CASCADE;"))
                     await conn.execute(text("DROP INDEX IF EXISTS idx_doc_chunks_bge CASCADE;"))
                     await conn.execute(text("DROP INDEX IF EXISTS idx_chunks_embedding_hnsw CASCADE;"))
                     await conn.execute(
-                        text(f"ALTER TABLE document_chunks ALTER COLUMN embedding TYPE {target_type} USING (CASE WHEN embedding_bge IS NOT NULL THEN embedding_bge ELSE NULL END);")
+                        text(f"ALTER TABLE document_chunks ALTER COLUMN embedding_bge TYPE {target_type};")
                     )
                 else:
-                    logger.debug(f"document_chunks.embedding verified as {target_type}")
+                    logger.debug(f"document_chunks.embedding_bge verified as {target_type}")
             except Exception as e:
                 logger.warning(f"Vector column type check notice: {e}")
 
@@ -945,7 +960,7 @@ async def init_db():
             ))
             if not check_idx.scalar():
                 logger.info("Creating missing HNSW index...")
-                await conn.execute(text("CREATE INDEX idx_chunks_embedding_bge_hnsw ON document_chunks USING hnsw (embedding vector_cosine_ops);"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_chunks_embedding_bge_hnsw ON document_chunks USING hnsw (embedding_bge vector_cosine_ops) WITH (m = 32, ef_construction = 128);"))
 
         async with engine.begin() as conn:
             # Auto-migrate users columns

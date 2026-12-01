@@ -1,4 +1,4 @@
-from arq import create_pool
+from arq import create_pool, cron
 from arq.connections import RedisSettings
 from app.core.config import get_settings
 import logging
@@ -42,6 +42,8 @@ from .jobs.google_drive_sync import google_drive_sync_job
 from .jobs.onedrive_sync import onedrive_sync_job
 from app.modules.connectors.slack.worker import slack_event_job
 from app.modules.database_knowledgebase.knowledge.jobs import run_phase2_pipeline
+from .jobs.db_record_sync import db_record_sync_job, db_record_sync_cron
+from .jobs.duckdb_sync import duckdb_table_sync_job, duckdb_table_sync_cron
 
 class WorkerSettings:
     functions = [
@@ -53,6 +55,13 @@ class WorkerSettings:
         onedrive_sync_job,
         slack_event_job,
         run_phase2_pipeline,
+        db_record_sync_job,
+        duckdb_table_sync_job,
+    ]
+
+    cron_jobs = [
+        cron(db_record_sync_cron, minute={0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55}),
+        cron(duckdb_table_sync_cron, minute={2, 7, 12, 17, 22, 27, 32, 37, 42, 47, 52, 57}),
     ]
 
     max_tries = 5

@@ -304,6 +304,37 @@ async def generation_node(state: GraphState) -> dict:
         else:
             context_text += f"\n\n[ENTERPRISE SPREADSHEET ANALYSIS]\n{tabular_results}\n"
 
+    # Structured Database Knowledgebase Injection + Low-Evidence Secondary Rescue
+    structured_context_text = state.get("structured_context_text") or ""
+    structured_sources = list(state.get("structured_sources") or [])
+    db_kbs = state.get("db_kbs") or []
+    if db_kbs and not reranked_chunks and not structured_context_text and not tabular_results:
+        try:
+            from app.core.database import get_db_with_tenant
+            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                GroundedPromptAndCitationContract,
+                UnifiedHybridExecutionService,
+            )
+            async with get_db_with_tenant(state["tenant_id"]) as rescue_db:
+                rescue_svc = UnifiedHybridExecutionService(db=rescue_db, tenant_id=state["tenant_id"])
+                rescue_res = await rescue_svc.structured_service.retrieve(
+                    query=state["query"],
+                    agent_id=state["agent_id"],
+                    user_id=state.get("user_id"),
+                )
+                if rescue_res.ticket_evidence or rescue_res.freshness_warnings:
+                    structured_context_text = GroundedPromptAndCitationContract.format_structured_context(rescue_res)
+                    structured_sources = rescue_res.source_citations
+        except Exception as rescue_err:
+            logger.warning(f"[GENERATION] Structured secondary rescue failed: {rescue_err}")
+
+    if structured_context_text:
+        from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+            GroundedPromptAndCitationContract,
+        )
+        system_prompt += "\n\n" + GroundedPromptAndCitationContract.TICKET_GROUNDING_RULES
+        context_text += f"\n\n{structured_context_text}\n"
+
     # Streaming Generation
     from app.core.llm.deepinfra_llm import DeepInfraLLMClient
     
@@ -408,6 +439,12 @@ async def generation_node(state: GraphState) -> dict:
                     "supporting_text": tab_text,
                     "snippet": tab_text[:280],
                 })
+
+        for st_src in structured_sources:
+            src_label = st_src.get("source") or f"Ticket {st_src.get('ticket_num', '')}"
+            if src_label and src_label not in sources:
+                sources.append(src_label)
+            source_documents.append(st_src)
             
     return {
         "system_prompt": system_prompt,

@@ -63,26 +63,31 @@ class MariaDBConnector(DatabaseConnector):
                 details={"host": self.config.host, "port": self.config.port},
             )
         ssl_ctx = self._resolve_ssl()
+        cfg_timeout = self.config.connection_timeout
+        effective_timeout: Optional[float] = (
+            None if (cfg_timeout is None or cfg_timeout <= 0) else float(cfg_timeout)
+        )
         try:
-            conn = await asyncio.wait_for(
-                aiomysql.connect(
-                    host=self.config.host,
-                    port=self.config.port or 3306,
-                    user=self.config.username,
-                    password=self.config.raw_password,
-                    db=self.config.database_name,
-                    connect_timeout=self.config.connection_timeout,
-                    ssl=ssl_ctx,
-                    autocommit=True,
-                    cursorclass=DictCursor,
-                ),
-                timeout=self.config.connection_timeout + 1.0,
+            connect_coro = aiomysql.connect(
+                host=self.config.host,
+                port=self.config.port or 3306,
+                user=self.config.username,
+                password=self.config.raw_password,
+                db=self.config.database_name,
+                connect_timeout=effective_timeout,
+                ssl=ssl_ctx,
+                autocommit=True,
+                cursorclass=DictCursor,
             )
+            if effective_timeout is None:
+                conn = await connect_coro
+            else:
+                conn = await asyncio.wait_for(connect_coro, timeout=effective_timeout + 1.0)
             return conn
         except asyncio.TimeoutError as e:
             logger.warning(f"Connection timeout to {self.config.masked_dsn}")
             raise DatabaseTimeoutError(
-                detail=f"Connection to MariaDB host '{self.config.host}:{self.config.port}' timed out after {self.config.connection_timeout}s.",
+                detail=f"Connection to MariaDB host '{self.config.host}:{self.config.port}' timed out after {cfg_timeout}s.",
                 details={"host": self.config.host, "port": self.config.port},
             ) from e
         except Exception as e:

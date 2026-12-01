@@ -5,6 +5,7 @@ from app.modules.rag.graph.nodes.init_node import init_node
 from app.modules.rag.graph.nodes.memory_node import memory_node
 from app.modules.rag.graph.nodes.kb_resolution_node import kb_resolution_node
 from app.modules.rag.graph.nodes.tabular_node import tabular_node
+from app.modules.rag.graph.nodes.structured_db_node import structured_db_node
 from app.modules.rag.graph.nodes.retrieval_node import retrieval_node
 from app.modules.rag.graph.nodes.rerank_node import rerank_node
 from app.modules.rag.graph.nodes.generation_node import generation_node
@@ -35,6 +36,7 @@ def build_rag_graph() -> StateGraph:
     workflow.add_node("memory_node", memory_node)
     workflow.add_node("kb_resolution_node", kb_resolution_node)
     workflow.add_node("tabular_node", tabular_node)
+    workflow.add_node("structured_db_node", structured_db_node)
     workflow.add_node("retrieval_node", retrieval_node)
     workflow.add_node("rerank_node", rerank_node)
     workflow.add_node("stitch_node", stitch_node)
@@ -53,6 +55,7 @@ def build_rag_graph() -> StateGraph:
     # By starting memory_node here, it shares the same superstep as retrieval_node, truly parallelizing them.
     workflow.add_edge("kb_resolution_node", "memory_node")
     workflow.add_edge("kb_resolution_node", "tabular_node")
+    workflow.add_edge("kb_resolution_node", "structured_db_node")
     workflow.add_edge("kb_resolution_node", "retrieval_node")
     
     # Retrieval always goes to Rerank
@@ -62,9 +65,9 @@ def build_rag_graph() -> StateGraph:
     workflow.add_edge("rerank_node", "stitch_node")
     
     # Fan-in Join Point
-    # Memory, Stitching, and Tabular all point to the join_node.
+    # Memory, Stitching, Tabular, and Structured DB all point to the join_node.
     # LangGraph waits for all incoming supersteps to complete before running join_node.
-    workflow.add_edge(["memory_node", "stitch_node", "tabular_node"], "join_node")
+    workflow.add_edge(["memory_node", "stitch_node", "tabular_node", "structured_db_node"], "join_node")
     
     workflow.add_edge("join_node", "generation_node")
     

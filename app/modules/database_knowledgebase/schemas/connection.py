@@ -61,7 +61,12 @@ class DatabaseConnectionConfig(BaseModel):
     password: SecretStr = Field(..., description="Database authentication password (never logged or exposed)")
     
     ssl_mode: SSLMode = Field(default=SSLMode.PREFER, description="TLS / SSL connection mode")
-    connection_timeout: int = Field(default=10, ge=1, le=60, description="Connection timeout in seconds")
+    connection_timeout: Optional[int] = Field(
+        default=30,
+        ge=0,
+        le=600,
+        description="Connection timeout in seconds (0 = no application timeout restriction)",
+    )
     pool_size: int = Field(default=5, ge=1, le=50, description="Connection pool size")
     max_overflow: int = Field(default=10, ge=0, le=50, description="Connection pool overflow ceiling")
     

@@ -155,7 +155,9 @@ async def rag_websocket(
 
         try:
             kbs, _ = await kb_repo.list_by_agent(agent_id, limit=10)
-            if not kbs:
+            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import AgentSourceInventory
+            has_structured = await AgentSourceInventory.has_structured_sources(db, tenant_id, agent_id)
+            if not kbs and not has_structured:
                 await websocket.send_text(json.dumps({"type": "error", "message": "Knowledge Base not found"}))
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
@@ -163,8 +165,8 @@ async def rag_websocket(
             logger.info(f"WebSocket disconnected before initialization completed: Agent={agent_id}")
             return
 
-        kb_ids = [str(kb.id) for kb in kbs]
-        logger.info(f"Session ready: Agent={agent_id}, KBs={len(kb_ids)}")
+        kb_ids = [str(kb.id) for kb in (kbs or [])]
+        logger.info(f"Session ready: Agent={agent_id}, DocKBs={len(kb_ids)}, StructuredSources={has_structured}")
 
         from ..chats.service import ChatService
 

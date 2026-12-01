@@ -47,7 +47,8 @@ class SQLServerConnector(DatabaseConnector):
                 details={"host": self.config.host, "port": self.config.port},
             )
 
-        timeout = max(int(self.config.connection_timeout or 10), 1)
+        cfg_timeout = self.config.connection_timeout
+        timeout = 0 if (cfg_timeout is not None and cfg_timeout <= 0) else max(int(cfg_timeout or 30), 1)
         port = int(self.config.port or 1433)
 
         try:

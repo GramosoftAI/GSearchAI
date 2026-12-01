@@ -27,11 +27,16 @@ async def kb_resolution_node(state: GraphState) -> GraphState:
 
     excel_kbs = []
     doc_kbs = []
+    db_kbs = []
 
-    if kb_ids:
-        from app.core.database import get_db_with_tenant
-        from app.modules.knowledge_bases.repository import KnowledgeBaseRepository
-        async with get_db_with_tenant(tenant_id) as session:
+    from app.core.database import get_db_with_tenant
+    from app.modules.knowledge_bases.repository import KnowledgeBaseRepository
+    from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+        UnifiedHybridExecutionService,
+    )
+
+    async with get_db_with_tenant(tenant_id) as session:
+        if kb_ids:
             repo = KnowledgeBaseRepository(session, tenant_id)
             for kid in kb_ids:
                 kb = await repo.get_by_id(kid)
@@ -43,7 +48,26 @@ async def kb_resolution_node(state: GraphState) -> GraphState:
                         else:
                             doc_kbs.append(kb)
 
-    updates = {}
+        hybrid_svc = UnifiedHybridExecutionService(db=session, tenant_id=tenant_id)
+        db_kbs = await hybrid_svc.get_agent_db_kbs(agent_id)
+        for db_kb in db_kbs:
+            session.expunge(db_kb)
+        has_structured = bool(db_kbs) or await hybrid_svc.has_structured_sources(agent_id)
+
+        routing_plan = None
+        if has_structured:
+            routing_plan = await hybrid_svc.plan_query(
+                query=query,
+                agent_id=agent_id,
+                has_doc_kbs=bool(doc_kbs or excel_kbs),
+                has_db_kbs=True,
+                chat_history=state.get("chat_history"),
+            )
+
+    updates = {"db_kbs": db_kbs, "routing_plan": routing_plan}
+    if has_structured and routing_plan and "DOCUMENT_KB" not in routing_plan.sources and doc_kbs:
+        # Skip unstructured retrieval cleanly when router selects STRUCTURED_DB only
+        doc_kbs = []
     if effective_target_kb_id:
         selected_kb = next((k for k in excel_kbs if str(k.id) == effective_target_kb_id), None)
         if selected_kb:

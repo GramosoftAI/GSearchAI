@@ -13,6 +13,7 @@ from sqlalchemy import (
     JSON,
     UUID as SQLAlchemyUUID,
 )
+from sqlalchemy.orm import synonym
 from sqlalchemy.sql import func
 from datetime import datetime
 import uuid
@@ -248,8 +249,8 @@ class DocumentChunk(Base):
     section = Column(String(255), nullable=True)
     
     from pgvector.sqlalchemy import Vector
-    embedding = Column(Vector(1024), nullable=True)
-    embedding_bge = Column("embedding_bge", Vector(1024), nullable=True)
+    embedding = Column("embedding_bge", Vector(1024), nullable=True)
+    embedding_bge = synonym("embedding")
 
     from sqlalchemy.dialects.postgresql import JSONB
     metadata_json = Column(JSONB, nullable=True)

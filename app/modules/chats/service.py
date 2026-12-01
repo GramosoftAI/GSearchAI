@@ -476,9 +476,11 @@ class ChatService:
             augmented_query = guidance_block + augmented_query
             memory_used = True
 
-        # ============= STEP 4: RESOLVE KBs (Agent can own multiple KBs) =============
+        # ============= STEP 4: RESOLVE KBs (Agent can own Document KBs and/or DB KBs) =============
         kbs, _ = await self.kb_repo.list_by_agent(agent_id, limit=10)
-        if not kbs:
+        from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import AgentSourceInventory
+        has_structured = await AgentSourceInventory.has_structured_sources(self.db, self.tenant_id, agent_id)
+        if not kbs and not has_structured:
             # Save error as assistant message
             error_msg = "No knowledge base found for this agent. Please add a knowledge base first."
             await self.chat_repo.add_message(
