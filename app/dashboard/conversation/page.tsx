@@ -960,14 +960,6 @@ const renderFormattedContent = (content: string, isUser: boolean) => {
 
 
 function getSourceTabLabel(src: SourceMetadata, index: number): string {
-  const text = `${src.supporting_text || ""} ${src.snippet || ""} ${src.name || ""}`;
-  const superMatch = text.match(/Superpower:\s*([A-Za-z0-9_-]+)/i);
-  if (superMatch) {
-    return superMatch[1].trim();
-  }
-  if (/quantum\s*engine/i.test(text)) {
-    return "Quantum Engine";
-  }
   if (src.section && !src.section.startsWith("chunk_")) {
     return src.section;
   }
@@ -979,12 +971,248 @@ function getSourceTabLabel(src: SourceMetadata, index: number): string {
     .replace(/^[A-Za-z0-9 _-]+:\s*/, "")
     .trim()
     .split(/\s+/)
-    .slice(0, 3)
+    .slice(0, 4)
     .join(" ");
-  if (cleanFirstWords.length >= 3 && cleanFirstWords.length <= 25) {
+  if (cleanFirstWords.length >= 3 && cleanFirstWords.length <= 32) {
     return cleanFirstWords;
   }
   return `Passage ${index + 1}`;
+}
+
+const EVIDENCE_STOP_WORDS = new Set([
+  "the", "a", "an", "and", "or", "in", "on", "at", "to", "for", "of", "with", "by", "from",
+  "is", "was", "were", "are", "it", "this", "that", "these", "those", "be", "been", "has", "have",
+  "had", "do", "does", "did", "but", "if", "as", "what", "which", "who", "when", "where", "why", "how",
+  "so", "than", "then", "too", "very", "can", "will", "just", "should", "now", "also", "such", "into",
+  "its", "their", "they", "them", "there", "here", "more", "most", "some", "any", "all", "both", "each",
+  "include", "includes", "including", "following", "follow", "arising", "many", "advantages"
+]);
+
+function isRefusalAnswerText(text?: string): boolean {
+  if (!text) return false;
+  const low = text.toLowerCase();
+  return (
+    low.includes("couldn't find") ||
+    low.includes("could not find") ||
+    low.includes("not mentioned in the provided") ||
+    low.includes("no relevant information") ||
+    low.includes("unable to find")
+  );
+}
+
+function cleanEvidenceUnit(text: string): string {
+  if (!text) return "";
+  return text
+    .split(/[\r\n]+/)
+    .map(l => l.trim())
+    .filter(l => l && l !== "---" && !/^(topic|section|source file|document [^:]+):\s*/i.test(l))
+    .join(" ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/^\s*(?:\d{1,3}[.)]|[-*•])\s+/, "")
+    .trim();
+}
+
+function normalizeEvidenceForMatch(text: string): string {
+  return cleanEvidenceUnit(text)
+    .toLowerCase()
+    .replace(/\s*\/\s*/g, "/")
+    .replace(/[^a-z0-9/\s]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function tokenizeEvidence(text: string): string[] {
+  const raw = (text || "").toLowerCase().match(/[a-z0-9]+/g) || [];
+  return raw.filter(t => t.length >= 2 && !EVIDENCE_STOP_WORDS.has(t));
+}
+
+function extractEvidenceBigrams(tokens: string[]): Set<string> {
+  const set = new Set<string>();
+  for (let i = 0; i < tokens.length - 1; i++) {
+    set.add(`${tokens[i]}_${tokens[i + 1]}`);
+  }
+  return set;
+}
+
+function extractCandidateUnits(rawText: string): string[] {
+  if (!rawText) return [];
+  const units: string[] = [];
+  const blocks = rawText.split(/\n\s*\n/).map(b => b.trim()).filter(Boolean);
+  for (const block of blocks) {
+    const lines = block
+      .split(/[\r\n]+/)
+      .map(l => l.trim())
+      .filter(l => l && l !== "---" && !/^(topic|section|source file|document [^:]+):\s*/i.test(l));
+    if (lines.length === 0) continue;
+
+    const hasListItems = lines.some(l => /^\s*(?:\d{1,3}[.)]|[-*•])\s+/.test(l));
+    if (lines.length > 1 && (hasListItems || lines.some(l => l.includes(":")))) {
+      for (const l of lines) {
+        const cleaned = cleanEvidenceUnit(l);
+        if (cleaned.length >= 4) units.push(cleaned);
+      }
+    } else {
+      const joined = cleanEvidenceUnit(lines.join(" "));
+      const sents = joined.split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(s => s.length >= 6);
+      if (sents.length > 0) {
+        units.push(...sents);
+      } else if (joined.length >= 4) {
+        units.push(joined);
+      }
+    }
+  }
+  return units;
+}
+
+function scoreUnitAgainstReference(unit: string, refNorm: string, refTokens: Set<string>, refBigrams: Set<string>): { matched: boolean; score: number; overlapBigrams: Set<string>; overlapTokens: Set<string> } {
+  const uTokens = tokenizeEvidence(unit);
+  const uSet = new Set(uTokens);
+  const uBigrams = extractEvidenceBigrams(uTokens);
+  const overlapTokens = new Set<string>();
+  uSet.forEach(t => { if (refTokens.has(t)) overlapTokens.add(t); });
+  const overlapBigrams = new Set<string>();
+  uBigrams.forEach(b => { if (refBigrams.has(b)) overlapBigrams.add(b); });
+
+  const recall = overlapTokens.size / Math.max(1, uSet.size);
+  const uNorm = normalizeEvidenceForMatch(unit);
+  const exactMatch = uNorm.length >= 12 && refNorm.includes(uNorm);
+
+  const matched =
+    exactMatch ||
+    (overlapBigrams.size >= 1 && overlapTokens.size >= 2) ||
+    (overlapTokens.size >= 3 && recall >= 0.40) ||
+    (uSet.size <= 3 && overlapTokens.size >= 1 && recall >= 0.65);
+
+  const score =
+    (exactMatch ? 10 : 0) +
+    overlapBigrams.size * 3 +
+    overlapTokens.size +
+    recall * 2;
+
+  return { matched, score, overlapBigrams, overlapTokens };
+}
+
+function splitAnswerUnits(answer: string): string[] {
+  const units: string[] = [];
+  for (const rawLine of (answer || "").split(/[\r\n]+/)) {
+    const cleaned = cleanEvidenceUnit(rawLine);
+    if (cleaned.length < 4) continue;
+    const sents = cleaned.split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(s => s.length >= 6);
+    if (sents.length > 0) {
+      units.push(...sents);
+    } else {
+      units.push(cleaned);
+    }
+  }
+  return units;
+}
+
+function computeUnitCoverages(answerUnits: string[], chunkText: string): { scores: number[]; meaningful: boolean[] } {
+  const cTokensList = tokenizeEvidence(cleanEvidenceUnit(chunkText));
+  const cTokens = new Set(cTokensList);
+  const cBigrams = extractEvidenceBigrams(cTokensList);
+  const scores: number[] = [];
+  const meaningful: boolean[] = [];
+
+  for (const au of answerUnits) {
+    const aTokens = tokenizeEvidence(au);
+    const aSet = new Set(aTokens);
+    if (aSet.size === 0) {
+      scores.push(0);
+      meaningful.push(false);
+      continue;
+    }
+    const aBigrams = extractEvidenceBigrams(aTokens);
+    let overlap = 0;
+    aSet.forEach(t => { if (cTokens.has(t)) overlap++; });
+    let bigramHits = 0;
+    aBigrams.forEach(b => { if (cBigrams.has(b)) bigramHits++; });
+    const recall = overlap / aSet.size;
+    scores.push(recall + 0.15 * bigramHits);
+    meaningful.push((overlap >= 2 && recall >= 0.35) || (aSet.size <= 3 && overlap >= 1 && recall >= 0.65));
+  }
+  return { scores, meaningful };
+}
+
+function filterGroundedSources(sources: SourceMetadata[], responseContent?: string): SourceMetadata[] {
+  if (!sources || sources.length <= 1) return sources || [];
+  const answer = (responseContent || "").trim();
+  if (!answer || isRefusalAnswerText(answer)) return sources;
+
+  const refNorm = normalizeEvidenceForMatch(answer);
+  const refTokensList = tokenizeEvidence(answer);
+  const refTokens = new Set(refTokensList);
+  const refBigrams = extractEvidenceBigrams(refTokensList);
+  if (refTokens.size === 0) return sources;
+
+  type ScoredEntry = {
+    src: SourceMetadata;
+    body: string;
+    score: number;
+    tokens: Set<string>;
+  };
+
+  const scored: ScoredEntry[] = [];
+  for (const src of sources) {
+    const body = src.text || src.supporting_text || src.snippet || "";
+    const units = extractCandidateUnits(body);
+    let totalScore = 0;
+    const coveredTokens = new Set<string>();
+
+    for (const u of units) {
+      const res = scoreUnitAgainstReference(u, refNorm, refTokens, refBigrams);
+      if (res.matched) {
+        totalScore += res.score;
+        res.overlapTokens.forEach(t => coveredTokens.add(t));
+      }
+    }
+    if (totalScore > 0) {
+      scored.push({ src, body, score: totalScore, tokens: coveredTokens });
+    }
+  }
+
+  if (scored.length === 0) return sources;
+
+  // Marginal Answer-Sentence Attribution: keep secondary chunks only when they
+  // meaningfully improve coverage of at least one answer sentence/bullet AND
+  // contribute >= 2 genuinely new uncovered answer tokens.
+  scored.sort((a, b) => b.score - a.score || (b.src.score || 0) - (a.src.score || 0));
+  const answerUnits = splitAnswerUnits(answer);
+  const bestUnitCov = new Array(answerUnits.length).fill(0);
+  const seenTokens = new Set<string>();
+  const kept: SourceMetadata[] = [];
+
+  for (const item of scored) {
+    let newTokens = 0;
+    item.tokens.forEach(t => { if (!seenTokens.has(t)) newTokens++; });
+    const { scores: unitCovs, meaningful: unitMeaningful } = computeUnitCoverages(answerUnits, item.body);
+
+    if (kept.length > 0) {
+      if (newTokens < 2) continue;
+      let improvesAnyUnit = false;
+      for (let i = 0; i < answerUnits.length; i++) {
+        if (
+          unitMeaningful[i] &&
+          (unitCovs[i] > bestUnitCov[i] + 0.05 || (bestUnitCov[i] < 0.45 && unitCovs[i] >= 0.40))
+        ) {
+          improvesAnyUnit = true;
+          break;
+        }
+      }
+      if (!improvesAnyUnit) continue;
+    }
+
+    kept.push(item.src);
+    item.tokens.forEach(t => seenTokens.add(t));
+    for (let i = 0; i < answerUnits.length; i++) {
+      if (unitCovs[i] > bestUnitCov[i]) {
+        bestUnitCov[i] = unitCovs[i];
+      }
+    }
+  }
+
+  return kept.length > 0 ? kept : [scored[0].src];
 }
 
 function extractEvidencePhrases(
@@ -994,73 +1222,98 @@ function extractEvidencePhrases(
   responseContent?: string
 ): string[] {
   const phraseSet = new Set<string>();
+  const answer = (responseContent || "").trim();
+  const hasAnswer = answer.length > 0 && !isRefusalAnswerText(answer);
+  const refNorm = hasAnswer ? normalizeEvidenceForMatch(answer) : "";
+  const refTokensList = hasAnswer ? tokenizeEvidence(answer) : [];
+  const refTokens = new Set(refTokensList);
+  const refBigrams = extractEvidenceBigrams(refTokensList);
 
-  const processSource = (src: SourceMetadata | null) => {
-    if (!src) return;
+  const rawTargets = isAllMode && allSources && allSources.length > 0
+    ? allSources
+    : source
+      ? [source]
+      : (allSources || []);
 
-    if (src.supporting_snippets && Array.isArray(src.supporting_snippets)) {
-      src.supporting_snippets.forEach(snip => {
-        const cleaned = snip.replace(/^[A-Za-z0-9 _-]+:\s*/, "").trim();
-        if (cleaned.length >= 3 && cleaned !== "...") {
-          phraseSet.add(cleaned);
-        }
-      });
+  const targetSources = hasAnswer && isAllMode
+    ? filterGroundedSources(rawTargets, answer)
+    : rawTargets;
+
+  const addIfGrounded = (candidate: string) => {
+    const cleaned = cleanEvidenceUnit(candidate);
+    if (cleaned.length < 4 || cleaned === "...") return;
+    if (!hasAnswer) {
+      phraseSet.add(cleaned);
+      return;
+    }
+    const check = scoreUnitAgainstReference(cleaned, refNorm, refTokens, refBigrams);
+    if (check.matched) {
+      phraseSet.add(cleaned);
+    }
+  };
+
+  for (const src of targetSources) {
+    if (!src) continue;
+
+    // 1. Check full chunk text against answer to recover all supporting bullets/sentences
+    if (hasAnswer && src.text) {
+      const textUnits = extractCandidateUnits(src.text);
+      for (const u of textUnits) {
+        addIfGrounded(u);
+      }
     }
 
+    // 2. Check supporting_snippets
+    if (src.supporting_snippets && Array.isArray(src.supporting_snippets)) {
+      src.supporting_snippets.forEach(snip => addIfGrounded(snip));
+    }
+
+    // 3. Check supporting_text / snippet
     const rawText = (src.supporting_text || src.snippet || "").trim();
     if (rawText) {
       const lines = rawText.split(/[\r\n]+/);
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed || trimmed === "...") continue;
-
-        const cleanLine = trimmed
-          .replace(/^(topic|section|source file|document [^:]+):[^\n]*/gi, "")
-          .trim();
-        if (!cleanLine) continue;
-
-        const cleanVal = cleanLine.replace(/^[A-Za-z0-9 _-]+:\s*/, "").trim();
-        if (cleanVal.length >= 3) {
-          phraseSet.add(cleanVal);
-        }
-        if (cleanLine.length >= 4 && cleanLine !== cleanVal) {
-          phraseSet.add(cleanLine);
-        }
-
-        const sents = cleanLine.split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(s => s.length >= 10);
+        addIfGrounded(trimmed);
+        const sents = cleanEvidenceUnit(trimmed).split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(s => s.length >= 10);
         for (const sent of sents) {
-          const sVal = sent.replace(/^[A-Za-z0-9 _-]+:\s*/, "").trim();
-          if (sVal.length >= 10) phraseSet.add(sVal);
+          addIfGrounded(sent);
         }
       }
     }
-  };
-
-  if (isAllMode && allSources && allSources.length > 0) {
-    allSources.forEach(processSource);
-  } else if (source) {
-    processSource(source);
-  } else if (allSources && allSources.length > 0) {
-    allSources.forEach(processSource);
   }
 
-  const targetSources = isAllMode || !source ? (allSources || []) : [source];
-  const combinedEvidenceText = targetSources.map(s => `${s.supporting_text || ""} ${s.snippet || ""}`).join(" ").toLowerCase();
-
-  if (combinedEvidenceText.includes("quantum engine") || (source && (source.supporting_text || "").toLowerCase().includes("quantum engine"))) {
-    phraseSet.add("The Chess Quantum Engine — the boy from Chennai who thought at the speed of light");
-    phraseSet.add("playing so fast that opponents barely finished their coffee before losing");
-    phraseSet.add("Why “quantum”? Because Anand’s mind seemed to explore many possibilities at once");
-    phraseSet.add("he sensed the right move almost instantly");
-    phraseSet.add("Lightning Kid");
+  // Fallback if answer heavily paraphrased and strict grounding returned 0 phrases
+  if (phraseSet.size === 0) {
+    const fallbackSrc = source || targetSources[0];
+    if (fallbackSrc) {
+      if (fallbackSrc.supporting_snippets && Array.isArray(fallbackSrc.supporting_snippets)) {
+        fallbackSrc.supporting_snippets.forEach(s => {
+          const c = cleanEvidenceUnit(s);
+          if (c.length >= 4) phraseSet.add(c);
+        });
+      }
+      const rawFallback = (fallbackSrc.supporting_text || fallbackSrc.snippet || "").trim();
+      if (rawFallback) {
+        rawFallback.split(/[\r\n]+/).forEach(l => {
+          const c = cleanEvidenceUnit(l);
+          if (c.length >= 4) phraseSet.add(c);
+        });
+      }
+    }
   }
 
   return Array.from(phraseSet)
-    .filter(p => p.length >= 3)
+    .filter(p => p.length >= 4)
     .sort((a, b) => b.length - a.length);
 }
 
-function highlightDocumentParagraph(text: string, targetPhrases: string[]): React.ReactNode {
+function highlightDocumentParagraph(
+  text: string,
+  targetPhrases: string[],
+  assignScrollTarget = false
+): React.ReactNode {
   if (!text) return null;
   if (!targetPhrases || targetPhrases.length === 0) return <span>{text}</span>;
 
@@ -1071,7 +1324,7 @@ function highlightDocumentParagraph(text: string, targetPhrases: string[]): Reac
 
   for (const phrase of targetPhrases) {
     const cleanPhrase = phrase.trim();
-    if (cleanPhrase.length < 3) continue;
+    if (cleanPhrase.length < 4) continue;
 
     const phraseLower = cleanPhrase.toLowerCase();
     let searchStart = 0;
@@ -1082,11 +1335,29 @@ function highlightDocumentParagraph(text: string, targetPhrases: string[]): Reac
       searchStart = idx + cleanPhrase.length;
     }
 
-    const words = cleanPhrase.split(/\s+/).filter(w => w.length > 0);
-    if (words.length >= 2 && words.length <= 25) {
-      const escapedWords = words.map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    // Normalize slashes (e.g. "Testing/Calibration" matches "Testing/ Calibration"),
+    // inline markdown markers (e.g. "**Part I**" matches "Part I"), and long sentences
+    const normalizedForRegex = cleanPhrase
+      .replace(/[.,;:!?]+$/, "")
+      .replace(/\s*\/\s*/g, " / ")
+      .trim();
+    const parts = normalizedForRegex.split(/\s+/).filter(w => w.length > 0);
+
+    if (parts.length >= 2 && parts.length <= 200) {
+      let pattern = "[*_`]{0,3}";
+      for (let i = 0; i < parts.length; i++) {
+        const esc = parts[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        if (i === 0) {
+          pattern += esc;
+        } else if (parts[i] === "/" || parts[i - 1] === "/") {
+          pattern += `[*_\`]{0,3}\\s*[*_\`]{0,3}${esc}`;
+        } else {
+          pattern += `[*_\`]{0,3}\\s+[*_\`]{0,3}${esc}`;
+        }
+      }
+      pattern += "[*_`]{0,3}";
       try {
-        const regex = new RegExp(escapedWords.join("\\s+"), "gi");
+        const regex = new RegExp(pattern, "gi");
         let m: RegExpExecArray | null;
         while ((m = regex.exec(text)) !== null) {
           matches.push({ start: m.index, end: m.index + m[0].length });
@@ -1130,7 +1401,7 @@ function highlightDocumentParagraph(text: string, targetPhrases: string[]): Reac
     parts.push(
       <mark
         key={`mark-${i}`}
-        id={i === 0 ? "evidence-highlight-target" : undefined}
+        id={assignScrollTarget && i === 0 ? "evidence-highlight-target" : undefined}
         className="bg-[#86efac]/85 dark:bg-emerald-900/60 text-emerald-950 dark:text-emerald-100 font-medium px-1 py-0.5 rounded leading-relaxed box-decoration-clone inline transition-all shadow-[0_0_0_2px_rgba(134,239,172,0.3)]"
       >
         {text.slice(range.start, range.end)}
@@ -1290,9 +1561,32 @@ const GroundedEvidenceDocumentViewer = ({
 }) => {
   const containerRef = React.useRef<HTMLDivElement>(null);
 
-  const targetPhrases = React.useMemo(() => {
-    return extractEvidencePhrases(source, allSources, isAllMode, responseContent);
+  const groundedSources = React.useMemo(() => {
+    const raw = isAllMode && allSources && allSources.length > 0
+      ? allSources
+      : source
+        ? [source]
+        : (allSources || []);
+    return filterGroundedSources(raw, responseContent);
   }, [source, allSources, isAllMode, responseContent]);
+
+  const primarySource = React.useMemo(() => {
+    if (source) {
+      const match = groundedSources.find(
+        s => (s.chunk_id && s.chunk_id === source.chunk_id) || (s.id && s.id === source.id)
+      );
+      if (match) return match;
+    }
+    return groundedSources[0] || source;
+  }, [source, groundedSources]);
+
+  const primaryPhrases = React.useMemo(() => {
+    return extractEvidencePhrases(primarySource, primarySource ? [primarySource] : [], false, responseContent);
+  }, [primarySource, responseContent]);
+
+  const targetPhrases = React.useMemo(() => {
+    return extractEvidencePhrases(primarySource, groundedSources, isAllMode, responseContent);
+  }, [primarySource, groundedSources, isAllMode, responseContent]);
 
   const documentData = React.useMemo(() => {
     let content = (parsedContent || "").trim();
@@ -1336,19 +1630,32 @@ const GroundedEvidenceDocumentViewer = ({
 
     const fallbackTitle = source ? getCleanFileName(source).replace(/\.[a-zA-Z0-9]+$/, "").replace(/_/g, " ") : "Source Document";
 
+    const stripInlineMarkdown = (s: string) =>
+      s
+        .replace(/!\[[^\]]*\]\([^)]+\)/g, "")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/`([^`]+)`/g, "$1");
+
     rawBlocks.forEach((block, idx) => {
-      const isHeaderPrefix = /^(Topic|Section|Chapter|Title|Document|Part)\s*[:\d]/i.test(block) || /^#+\s+/i.test(block);
+      const isHeaderPrefix =
+        /^(Topic|Section|Chapter|Title|Document|Part)\s*[:\d]/i.test(block) ||
+        /^#+\s+/i.test(block) ||
+        (!block.includes("\n") && /^\d+(?:\.\d+)+\s+[A-Z]/.test(block) && block.length < 120);
 
       if (idx === 0 && !isHeaderPrefix && block.length < 90 && !block.includes(".")) {
-        docTitle = block;
+        docTitle = stripInlineMarkdown(block);
         return;
       }
 
       if (isHeaderPrefix) {
-        const cleanHeading = block
-          .replace(/^#+\s*/, "")
-          .replace(/^(Topic|Section|Source File|Document [^:]+):\s*/i, "")
-          .trim();
+        const cleanHeading = stripInlineMarkdown(
+          block
+            .replace(/^#+\s*/, "")
+            .replace(/^(Topic|Section|Source File|Document [^:]+):\s*/i, "")
+            .trim()
+        );
 
         if (!docTitle && idx === 0) {
           docTitle = cleanHeading;
@@ -1371,7 +1678,7 @@ const GroundedEvidenceDocumentViewer = ({
 
       blocks.push({
         type: "paragraph",
-        text: block,
+        text: stripInlineMarkdown(block),
       });
     });
 
@@ -1386,6 +1693,46 @@ const GroundedEvidenceDocumentViewer = ({
     };
   }, [parsedContent, source]);
 
+  // Identify the single best block matching the primary citation (section-aware) so scrolling never jumps to an unrelated earlier section
+  const primaryTargetBlockIdx = React.useMemo(() => {
+    if (!documentData.blocks.length) return -1;
+    const phrasesToCheck = primaryPhrases.length > 0 ? primaryPhrases : targetPhrases;
+    if (!phrasesToCheck.length) return -1;
+
+    const primarySectionNorm = normalizeEvidenceForMatch(primarySource?.section || "");
+    let currentHeadingNorm = "";
+    let bestIdx = -1;
+    let bestScore = -1;
+
+    documentData.blocks.forEach((block, idx) => {
+      if (block.type === "heading") {
+        currentHeadingNorm = normalizeEvidenceForMatch(block.text);
+        return;
+      }
+      const blockNorm = normalizeEvidenceForMatch(block.text);
+      let hitCount = 0;
+      for (const phrase of phrasesToCheck) {
+        const pNorm = normalizeEvidenceForMatch(phrase);
+        if (pNorm.length >= 4 && blockNorm.includes(pNorm)) {
+          hitCount++;
+        }
+      }
+      if (hitCount > 0) {
+        const inTargetSection =
+          primarySectionNorm.length >= 4 &&
+          currentHeadingNorm.length >= 4 &&
+          (currentHeadingNorm.includes(primarySectionNorm) || primarySectionNorm.includes(currentHeadingNorm));
+        const score = hitCount * 10 + (inTargetSection ? 1000 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = idx;
+        }
+      }
+    });
+
+    return bestIdx;
+  }, [documentData, primaryPhrases, targetPhrases, primarySource]);
+
   React.useEffect(() => {
     if (!loading && documentData.blocks.length > 0) {
       const timer = setTimeout(() => {
@@ -1396,7 +1743,7 @@ const GroundedEvidenceDocumentViewer = ({
       }, 250);
       return () => clearTimeout(timer);
     }
-  }, [loading, source, documentData, isAllMode]);
+  }, [loading, source, documentData, isAllMode, primaryTargetBlockIdx]);
 
   if (loading) {
     return (
@@ -1425,9 +1772,9 @@ const GroundedEvidenceDocumentViewer = ({
           <h1 className="text-2xl md:text-3xl font-black text-[#b91c1c] dark:text-[#f87171] uppercase tracking-wide mb-1.5">
             {documentData.title}
           </h1>
-          {source && (
+          {primarySource && (
             <p className="text-xs md:text-sm text-gray-500 dark:text-gray-400 font-medium italic mb-2">
-              {getCleanFileName(source)} {source.page ? `• Page ${source.page}` : ""}
+              {getCleanFileName(primarySource)} {primarySource.section ? `• ${primarySource.section}` : (primarySource.page ? `• Page ${primarySource.page}` : "")}
             </p>
           )}
           <div className="w-full h-1 bg-[#b91c1c] dark:bg-[#ef4444] mt-3 mb-6 rounded-full opacity-80" />
@@ -1450,6 +1797,7 @@ const GroundedEvidenceDocumentViewer = ({
             if (block.type === "table") {
               const tableData = parseMarkdownTable(block.text);
               if (tableData) {
+                let assignedTableRowTarget = false;
                 return (
                   <div key={idx} className="my-6 overflow-x-auto rounded-xl border border-gray-200 dark:border-gray-800 shadow-sm bg-white dark:bg-[#13151b]">
                     <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-800 text-xs md:text-sm">
@@ -1464,16 +1812,18 @@ const GroundedEvidenceDocumentViewer = ({
                       </thead>
                       <tbody className="divide-y divide-gray-200 dark:divide-gray-800 font-normal">
                         {tableData.rows.map((row, rIdx) => {
-                          const rowText = row.join(" ").toLowerCase();
+                          const rowNorm = normalizeEvidenceForMatch(row.join(" "));
                           const isRowMatched = targetPhrases.some(p => {
-                            const pLow = p.toLowerCase().trim();
-                            return pLow.length >= 3 && rowText.includes(pLow);
+                            const pNorm = normalizeEvidenceForMatch(p);
+                            return pNorm.length >= 4 && rowNorm.includes(pNorm);
                           });
+                          const isRowScrollTarget = idx === primaryTargetBlockIdx && isRowMatched && !assignedTableRowTarget;
+                          if (isRowScrollTarget) assignedTableRowTarget = true;
 
                           return (
                             <tr
                               key={rIdx}
-                              id={isRowMatched ? "evidence-highlight-target" : undefined}
+                              id={isRowScrollTarget ? "evidence-highlight-target" : undefined}
                               className={`transition-colors ${
                                 isRowMatched
                                   ? "bg-[#86efac]/25 dark:bg-emerald-950/40 border-l-4 border-l-[#16a34a]"
@@ -1487,7 +1837,7 @@ const GroundedEvidenceDocumentViewer = ({
                                     isRowMatched ? "text-gray-900 dark:text-gray-100 font-medium" : "text-gray-700 dark:text-gray-300"
                                   }`}
                                 >
-                                  {highlightDocumentParagraph(cell, targetPhrases)}
+                                  {highlightDocumentParagraph(cell, targetPhrases, false)}
                                 </td>
                               ))}
                             </tr>
@@ -1503,9 +1853,9 @@ const GroundedEvidenceDocumentViewer = ({
             return (
               <p
                 key={idx}
-                className="text-gray-800 dark:text-gray-200 text-sm md:text-base leading-relaxed my-3 font-normal"
+                className="text-gray-800 dark:text-gray-200 text-sm md:text-base leading-relaxed my-3 font-normal whitespace-pre-line"
               >
-                {highlightDocumentParagraph(block.text, targetPhrases)}
+                {highlightDocumentParagraph(block.text, targetPhrases, idx === primaryTargetBlockIdx)}
               </p>
             );
           })}
@@ -1879,12 +2229,17 @@ export default function ChatPlaygroundPage() {
       if (activeQuerySessionIdRef.current !== currentSessionIdRef.current) return;
       const rawData = String(event.data);
       console.log("onmessage");
-      
-      if (queryStartTimeRef.current && lastResponseTimeSecRef.current === null) {
-        const latency = (Date.now() - queryStartTimeRef.current) / 1000;
-        lastResponseTimeSecRef.current = Math.round(latency * 10) / 10;
-        queryStartTimeRef.current = null;
-      }
+
+      const finalizeResponseTime = (): number | undefined => {
+        if (queryStartTimeRef.current) {
+          const latency = (Date.now() - queryStartTimeRef.current) / 1000;
+          const rounded = Math.max(0.1, Math.round(latency * 10) / 10);
+          lastResponseTimeSecRef.current = rounded;
+          queryStartTimeRef.current = null;
+          return rounded;
+        }
+        return lastResponseTimeSecRef.current ?? undefined;
+      };
 
       if (!rawData.startsWith("{")) { //&& !rawData.startsWith("[")) rawData.length === 1 || (
         streamingTextRef.current += rawData;
@@ -1897,6 +2252,7 @@ export default function ChatPlaygroundPage() {
         const data = JSON.parse(rawData);
 
         if (data.type === "clarification_needed") {
+          const measuredResponseTime = finalizeResponseTime();
           streamingTextRef.current = "";
           setStreamingText("");
           setIsTyping(false);
@@ -1919,7 +2275,7 @@ export default function ChatPlaygroundPage() {
                 hour: "2-digit",
                 minute: "2-digit",
               }),
-              responseTime: lastResponseTimeSecRef.current || undefined,
+              responseTime: measuredResponseTime,
             },
           ]);
           return;
@@ -1983,7 +2339,7 @@ export default function ChatPlaygroundPage() {
             } as SourceMetadata));
           }
 
-          const measuredResponseTime = lastResponseTimeSecRef.current || undefined;
+          const measuredResponseTime = finalizeResponseTime();
           if (accumulated) {
             setMessages((prev: any) => [
               ...prev,
@@ -2094,6 +2450,11 @@ export default function ChatPlaygroundPage() {
       console.log("conlose");
 
       if (streamingTextRef.current) {
+        if (queryStartTimeRef.current) {
+          const latency = (Date.now() - queryStartTimeRef.current) / 1000;
+          lastResponseTimeSecRef.current = Math.max(0.1, Math.round(latency * 10) / 10);
+          queryStartTimeRef.current = null;
+        }
         const accumulated = streamingTextRef.current;
         const textContent = accumulated
           .replace(/<think>[\s\S]*?<\/think>/g, "")
@@ -2710,7 +3071,7 @@ export default function ChatPlaygroundPage() {
     const enhanced = enhanceSources(sources, currentSources);
     setActiveSources(enhanced);
     setIsSourcesDrawerOpen(true);
-    setIsAllEvidenceMode(true);
+    setIsAllEvidenceMode(Boolean(forceAll));
     if (preferredSource) {
       const match = enhanced.find(e => (e.chunk_id && e.chunk_id === preferredSource.chunk_id) || (e.id && e.id === preferredSource.id)) || preferredSource;
       handleSelectSourceForPreview(match);
@@ -3700,38 +4061,76 @@ export default function ChatPlaygroundPage() {
         }}
       >
         {/* Source Selector Bar for Multi-Source Responses */}
-        {activeSources.length > 0 && (
+        {activeSources.length > 0 && (() => {
+          const drawerSources = filterGroundedSources(activeSources, activeMessageContent);
+          return (
           <div className="flex items-center gap-2 overflow-x-auto py-2.5 px-6 border-b border-[var(--app-border)]/40 bg-[var(--app-surface-muted)] shrink-0 custom-scrollbar">
             <span className="text-[10px] font-bold text-[var(--app-text-muted)] uppercase tracking-wider shrink-0 mr-1">
-              Evidence Citations ({activeSources.length}):
+              Evidence Citations ({drawerSources.length}):
             </span>
             <button
               onClick={() => {
                 setIsAllEvidenceMode(true);
               }}
-              className="px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 bg-[#0fb5a1] text-white shadow-sm"
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                isAllEvidenceMode
+                  ? "bg-[#0fb5a1] text-white shadow-sm"
+                  : "bg-[var(--app-surface)] text-[var(--app-text)] hover:bg-[var(--app-hover)] border border-[var(--app-border)]/40"
+              }`}
             >
               <span>⭐</span>
-              <span>All Supporting Evidence ({activeSources.length})</span>
+              <span>All Supporting Evidence ({drawerSources.length})</span>
             </button>
             {(() => {
+              if (drawerSources.length <= 1) return null;
+
               const uniqueFilesMap = new Map<string, SourceMetadata>();
-              activeSources.forEach((src) => {
+              drawerSources.forEach((src) => {
                 const fname = getCleanFileName(src).toLowerCase().trim();
                 if (fname && !uniqueFilesMap.has(fname)) {
                   uniqueFilesMap.set(fname, src);
                 }
               });
               const uniqueFileList = Array.from(uniqueFilesMap.values());
-              if (uniqueFileList.length <= 1) return null;
 
-              return uniqueFileList.map((src) => {
-                const fileName = getCleanFileName(src);
-                const fileCitationsCount = activeSources.filter(s => getCleanFileName(s).toLowerCase().trim() === fileName.toLowerCase().trim()).length;
-                const isSelected = !isAllEvidenceMode && getCleanFileName(selectedSourceForPreview).toLowerCase().trim() === fileName.toLowerCase().trim();
+              if (uniqueFileList.length > 1) {
+                return uniqueFileList.map((src) => {
+                  const fileName = getCleanFileName(src);
+                  const fileCitationsCount = drawerSources.filter(s => getCleanFileName(s).toLowerCase().trim() === fileName.toLowerCase().trim()).length;
+                  const isSelected = !isAllEvidenceMode && getCleanFileName(selectedSourceForPreview).toLowerCase().trim() === fileName.toLowerCase().trim();
+                  return (
+                    <button
+                      key={fileName}
+                      onClick={() => {
+                        setIsAllEvidenceMode(false);
+                        handleSelectSourceForPreview(src);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                        isSelected
+                          ? "bg-[#0fb5a1] text-white shadow-sm font-bold"
+                          : "bg-[var(--app-surface)] text-[var(--app-text)] hover:bg-[var(--app-hover)] border border-[var(--app-border)]/40"
+                      }`}
+                      title={fileName}
+                    >
+                      <span aria-hidden="true">
+                        {src.source_type === "database_record" || src.source_type === "duckdb_table" || src.ticket_num ? "🎫" : "📄"}
+                      </span>
+                      <span className="truncate max-w-[200px]">{fileName}</span>
+                      <span className="text-[10px] opacity-75 font-mono">({fileCitationsCount})</span>
+                    </button>
+                  );
+                });
+              }
+
+              return drawerSources.map((src, idx) => {
+                const label = getSourceTabLabel(src, idx);
+                const isSelected =
+                  !isAllEvidenceMode &&
+                  ((src.chunk_id && src.chunk_id === selectedSourceForPreview?.chunk_id) ||
+                    (src.id && src.id === selectedSourceForPreview?.id));
                 return (
                   <button
-                    key={fileName}
+                    key={src.chunk_id || src.id || idx}
                     onClick={() => {
                       setIsAllEvidenceMode(false);
                       handleSelectSourceForPreview(src);
@@ -3741,19 +4140,17 @@ export default function ChatPlaygroundPage() {
                         ? "bg-[#0fb5a1] text-white shadow-sm font-bold"
                         : "bg-[var(--app-surface)] text-[var(--app-text)] hover:bg-[var(--app-hover)] border border-[var(--app-border)]/40"
                     }`}
-                    title={fileName}
+                    title={label}
                   >
-                    <span aria-hidden="true">
-                      {src.source_type === "database_record" || src.source_type === "duckdb_table" || src.ticket_num ? "🎫" : "📄"}
-                    </span>
-                    <span className="truncate max-w-[200px]">{fileName}</span>
-                    <span className="text-[10px] opacity-75 font-mono">({fileCitationsCount})</span>
+                    <span aria-hidden="true">📄</span>
+                    <span className="truncate max-w-[220px]">{label}</span>
                   </button>
                 );
               });
             })()}
           </div>
-        )}
+          );
+        })()}
 
         <div style={{ flex: 1, height: "100%", overflowY: "auto", display: "flex", flexDirection: "column" }}>
           {sourcesDrawerPreviewLoading ? (
