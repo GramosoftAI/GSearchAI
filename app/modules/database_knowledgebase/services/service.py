@@ -204,11 +204,13 @@ class DatabaseKnowledgebaseService:
         if data.connection:
             encrypted_creds = self.secrets.encrypt_credentials(data.connection)
 
+        clear_agent_id = "agent_id" in data.model_fields_set and data.agent_id is None
         updated_entity = await self.repo.update_db_kb(
             kb_id=kb_id,
             name=data.name,
             description=data.description,
             agent_id=data.agent_id,
+            clear_agent_id=clear_agent_id,
             encrypted_credentials=encrypted_creds,
         )
         return self._entity_to_response(updated_entity, config=data.connection)

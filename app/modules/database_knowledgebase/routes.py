@@ -39,6 +39,11 @@ from .schemas.api import (
     ColumnAliasItem,
     ColumnAliasSaveRequest,
     ColumnAliasResponse,
+    StatusMappingUpdateRequest,
+    StructuredProfileResponse,
+    RecordSyncTriggerRequest,
+    DuckDBTableLoadRequest,
+    DuckDBSyncConfigRequest,
 )
 from .retrieval.retriever import SchemaRetrievalResult
 from .planning.models import QueryPlanIR
@@ -932,6 +937,445 @@ async def delete_column_aliases(
         column_aliases=result.get("column_aliases", {}),
         message=f"Removed aliases for {table_name}.{column_name}",
     )
+
+
+# ============= PHASE 1: STRUCTURED ENTITY PROFILES & STATUS MAPPING =============
+
+@router.get(
+    "/{id}/structured-profiles",
+    response_model=StructuredProfileResponse,
+    summary="List Structured Entity Profiles",
+    description="Returns configured StructuredEntityProfiles for live record synchronization and verification.",
+)
+async def list_structured_profiles(
+    id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    from .structured_records.profile_service import EntityProfileService
+    await service.get_database_knowledgebase(kb_id=id)  # Enforces user/tenant ownership
+    prof_svc = EntityProfileService(db=db, tenant_id=service.tenant_id)
+    profiles = await prof_svc.get_profiles(kb_id=id)
+    return StructuredProfileResponse(
+        success=True,
+        db_knowledgebase_id=id,
+        profiles=[p.model_dump(mode="json") for p in profiles],
+    )
+
+
+@router.put(
+    "/{id}/structured-profiles",
+    response_model=StructuredProfileResponse,
+    summary="Upsert Structured Entity Profile",
+    description="Persists a validated StructuredEntityProfile (schema, table, dynamic PK, business key, PII exclusions, status mapping).",
+)
+async def upsert_structured_profile(
+    id: uuid.UUID,
+    payload: Dict[str, Any],
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    from .structured_records.profile import StructuredEntityProfile
+    from .structured_records.profile_service import EntityProfileService
+    await service.get_database_knowledgebase(kb_id=id)
+    try:
+        profile = StructuredEntityProfile(**payload)
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid entity profile: {e}")
+
+    prof_svc = EntityProfileService(db=db, tenant_id=service.tenant_id)
+    saved = await prof_svc.upsert_profile(kb_id=id, profile=profile)
+    return StructuredProfileResponse(
+        success=True,
+        db_knowledgebase_id=id,
+        profiles=[saved.model_dump(mode="json")],
+    )
+
+
+@router.put(
+    "/{id}/structured-profiles/{table_name}/status-mapping",
+    summary="Update Status Mapping & Recompute Local Mirror",
+    description="Updates status-code definitions and recalculates mapped statuses, effective states, and metadata hashes locally without re-embedding.",
+)
+async def update_structured_status_mapping(
+    id: uuid.UUID,
+    table_name: str,
+    payload: StatusMappingUpdateRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    from .structured_records.profile import StatusDefinition
+    from .structured_records.profile_service import EntityProfileService
+    await service.get_database_knowledgebase(kb_id=id)
+    try:
+        mapping = {
+            code: StatusDefinition(**defn)
+            for code, defn in payload.status_mapping.items()
+        }
+    except Exception as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid status mapping: {e}")
+
+    prof_svc = EntityProfileService(db=db, tenant_id=service.tenant_id)
+    result = await prof_svc.update_status_mapping_and_recompute(
+        kb_id=id,
+        schema_name=payload.schema_name,
+        table_name=table_name,
+        status_mapping=mapping,
+        status_mapping_version=payload.status_mapping_version,
+    )
+    return {"success": True, **result}
+
+
+# ============= PHASE 2: LIVE RECORD SYNCHRONIZATION & RECONCILIATION =============
+
+@router.post(
+    "/{id}/sync-records",
+    summary="Trigger Structured Record Synchronization",
+    description="Executes initial keyset backfill, overlap-window incremental sync, or REPEATABLE READ snapshot reconciliation.",
+)
+async def trigger_structured_record_sync(
+    id: uuid.UUID,
+    payload: RecordSyncTriggerRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)  # Enforces tenant + user ownership
+
+    if not payload.run_inline:
+        from app.worker.queue import get_redis_pool
+        try:
+            pool = await get_redis_pool()
+            job = await pool.enqueue_job(
+                "db_record_sync_job",
+                str(service.tenant_id),
+                str(id),
+                payload.mode,
+                payload.schema_name,
+                payload.table_name,
+            )
+            return {
+                "success": True,
+                "queued": True,
+                "job_id": getattr(job, "job_id", None),
+                "mode": payload.mode,
+            }
+        except Exception as e:
+            logger.warning(f"[DBSync] ARQ enqueue failed ({e}); running inline fallback.")
+
+    from .structured_records.sync_engine import SyncOrchestratorService
+    sync_svc = SyncOrchestratorService(db=db, tenant_id=service.tenant_id)
+    try:
+        return await sync_svc.run_sync(
+            kb_id=id,
+            mode=payload.mode,
+            schema_name=payload.schema_name,
+            table_name=payload.table_name,
+        )
+    except RuntimeError as lock_err:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(lock_err))
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+
+
+@router.get(
+    "/{id}/sync-status",
+    summary="Get Structured Record Sync Health & Lag Telemetry",
+    description="Returns committed watermarks, sync_lag_seconds, reconciliation timestamps, and recent sync run metrics.",
+)
+async def get_structured_record_sync_status(
+    id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .structured_records.sync_engine import SyncOrchestratorService
+    sync_svc = SyncOrchestratorService(db=db, tenant_id=service.tenant_id)
+    return await sync_svc.get_sync_status(kb_id=id)
+
+
+# ============= AGENT-ISOLATED DUCKDB TABLE KNOWLEDGEBASE ENDPOINTS =============
+
+def _serialize_duckdb_table(rec) -> Dict[str, Any]:
+    return {
+        "id": str(rec.id),
+        "tenant_id": str(rec.tenant_id),
+        "agent_id": str(rec.agent_id),
+        "db_knowledgebase_id": str(rec.db_knowledgebase_id),
+        "schema_name": rec.schema_name,
+        "table_name": rec.table_name,
+        "duckdb_table_name": rec.duckdb_table_name,
+        "primary_key_columns": rec.primary_key_columns or [],
+        "column_schema": rec.column_schema or [],
+        "row_count": rec.row_count,
+        "sync_enabled": bool(rec.sync_enabled),
+        "sync_status": rec.sync_status,
+        "last_loaded_at": rec.last_loaded_at.isoformat() if rec.last_loaded_at else None,
+        "last_synced_at": rec.last_synced_at.isoformat() if rec.last_synced_at else None,
+        "last_sync_inserted": rec.last_sync_inserted,
+        "last_sync_updated": rec.last_sync_updated,
+        "last_sync_deleted": rec.last_sync_deleted,
+        "last_error": rec.last_error,
+        "created_at": rec.created_at.isoformat() if rec.created_at else None,
+        "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+    }
+
+
+@router.get(
+    "/{id}/tables",
+    summary="List Introspected Source Tables for Selection",
+    description="Returns all discovered source tables and columns from the connected database so users can pick a table to load into DuckDB.",
+)
+async def list_source_database_tables(
+    id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    snapshot = await service.repo.get_latest_schema_snapshot(id)
+    if not snapshot or not isinstance(snapshot.schema_data, dict):
+        return {"success": True, "tables": []}
+
+    raw = snapshot.schema_data
+    tables_out: List[Dict[str, Any]] = []
+
+    if "schemas" in raw and isinstance(raw["schemas"], dict):
+        for sch_name, sch_obj in raw["schemas"].items():
+            tbls = (sch_obj or {}).get("tables") or {}
+            for tbl_name, t_obj in tbls.items():
+                cols_raw = (t_obj or {}).get("columns") or {}
+                if isinstance(cols_raw, dict):
+                    cols_list = [
+                        {
+                            "name": c_name,
+                            "data_type": (c_val or {}).get("raw_data_type") or (c_val or {}).get("data_type") or "",
+                            "is_primary_key": bool((c_val or {}).get("is_primary_key", False)),
+                        }
+                        for c_name, c_val in cols_raw.items()
+                    ]
+                else:
+                    cols_list = [
+                        {
+                            "name": (c or {}).get("name") or (c or {}).get("column_name") or "",
+                            "data_type": (c or {}).get("data_type") or (c or {}).get("raw_data_type") or "",
+                            "is_primary_key": bool((c or {}).get("is_primary_key", False)),
+                        }
+                        for c in (cols_raw or [])
+                    ]
+                pk_obj = (t_obj or {}).get("primary_key") or {}
+                pks = list(pk_obj.get("constrained_columns") or [])
+                if not pks:
+                    pks = [c["name"] for c in cols_list if c["is_primary_key"]]
+                tables_out.append(
+                    {
+                        "schema_name": (t_obj or {}).get("schema_name") or sch_name,
+                        "table_name": (t_obj or {}).get("table_name") or tbl_name,
+                        "table_type": (t_obj or {}).get("table_type") or "TABLE",
+                        "column_count": len(cols_list),
+                        "primary_key_columns": pks,
+                        "columns": cols_list,
+                    }
+                )
+    elif "tables" in raw and isinstance(raw["tables"], dict):
+        for tbl_key, t_obj in raw["tables"].items():
+            sch_name = (t_obj or {}).get("schema_name") or "public"
+            tbl_name = (t_obj or {}).get("table_name") or str(tbl_key).split(".")[-1]
+            if "." in str(tbl_key) and not (t_obj or {}).get("schema_name"):
+                sch_name = str(tbl_key).split(".", 1)[0]
+            cols_raw = (t_obj or {}).get("columns") or []
+            if isinstance(cols_raw, dict):
+                cols_list = [
+                    {
+                        "name": c_name,
+                        "data_type": (c_val or {}).get("data_type") or (c_val or {}).get("raw_data_type") or "",
+                        "is_primary_key": bool((c_val or {}).get("is_primary_key", False)),
+                    }
+                    for c_name, c_val in cols_raw.items()
+                ]
+            else:
+                cols_list = [
+                    {
+                        "name": (c or {}).get("name") or (c or {}).get("column_name") or "",
+                        "data_type": (c or {}).get("data_type") or (c or {}).get("raw_data_type") or "",
+                        "is_primary_key": bool((c or {}).get("is_primary_key", False)),
+                    }
+                    for c in (cols_raw or [])
+                ]
+            pks = list(((t_obj or {}).get("primary_key") or {}).get("constrained_columns") or [])
+            if not pks:
+                pks = [c["name"] for c in cols_list if c["is_primary_key"]]
+            tables_out.append(
+                {
+                    "schema_name": sch_name,
+                    "table_name": tbl_name,
+                    "table_type": (t_obj or {}).get("table_type") or "TABLE",
+                    "column_count": len(cols_list),
+                    "primary_key_columns": pks,
+                    "columns": cols_list,
+                }
+            )
+
+    tables_out.sort(key=lambda x: (x["schema_name"], x["table_name"]))
+    return {"success": True, "tables": tables_out, "total": len(tables_out)}
+
+
+@router.post(
+    "/{id}/duckdb-tables/load",
+    summary="Extract Complete Source Table & Load into Agent-Exclusive DuckDB KB",
+    description="Fetches all columns & records from the selected table without truncation and loads them into an isolated DuckDB store bound strictly to the target agent.",
+)
+async def load_table_into_duckdb(
+    id: uuid.UUID,
+    payload: DuckDBTableLoadRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .structured_records.duckdb_table_service import DuckDBTableKBService
+
+    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    try:
+        rec = await duck_svc.load_table_for_agent(
+            kb_id=id,
+            agent_id=payload.agent_id,
+            schema_name=payload.schema_name,
+            table_name=payload.table_name,
+            sync_enabled=payload.sync_enabled,
+        )
+        await db.commit()
+        preview = await duck_svc.get_table_preview(kb_id=id, table_id=rec.id, limit=25, offset=0)
+        return {"success": True, "table": _serialize_duckdb_table(rec), "preview": preview}
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+    except Exception as exc:
+        logger.error(f"Failed loading table into DuckDB: {exc}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+@router.get(
+    "/{id}/duckdb-tables",
+    summary="List Loaded DuckDB Tables for a Database KB",
+)
+async def list_kb_duckdb_tables(
+    id: uuid.UUID,
+    agent_id: Optional[uuid.UUID] = Query(None),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .structured_records.duckdb_table_service import DuckDBTableKBService
+
+    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    items = await duck_svc.list_duckdb_tables(kb_id=id, agent_id=agent_id)
+    return {"success": True, "tables": [_serialize_duckdb_table(r) for r in items]}
+
+
+@router.get(
+    "/agent/{agent_id}/duckdb-tables",
+    summary="List Agent-Exclusive DuckDB Tables",
+)
+async def list_agent_duckdb_tables(
+    agent_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    from .structured_records.duckdb_table_service import DuckDBTableKBService
+
+    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    items = await duck_svc.list_duckdb_tables(agent_id=agent_id)
+    return {"success": True, "tables": [_serialize_duckdb_table(r) for r in items]}
+
+
+@router.get(
+    "/{id}/duckdb-tables/{table_id}/preview",
+    summary="Preview Loaded DuckDB Table Structure, Row Count & Sample Records",
+)
+async def preview_duckdb_table(
+    id: uuid.UUID,
+    table_id: uuid.UUID,
+    limit: int = Query(25, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .structured_records.duckdb_table_service import DuckDBTableKBService
+
+    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    try:
+        preview = await duck_svc.get_table_preview(kb_id=id, table_id=table_id, limit=limit, offset=offset)
+        return {"success": True, **preview}
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+
+
+@router.put(
+    "/{id}/duckdb-tables/{table_id}/sync-config",
+    summary="Enable or Disable Optional Synchronization for DuckDB Table",
+)
+async def update_duckdb_sync_config(
+    id: uuid.UUID,
+    table_id: uuid.UUID,
+    payload: DuckDBSyncConfigRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .structured_records.duckdb_table_service import DuckDBTableKBService
+
+    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    try:
+        rec = await duck_svc.set_sync_enabled(kb_id=id, table_id=table_id, sync_enabled=payload.sync_enabled)
+        await db.commit()
+        return {"success": True, "table": _serialize_duckdb_table(rec)}
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+
+
+@router.post(
+    "/{id}/duckdb-tables/{table_id}/sync",
+    summary="Run Incremental/Diff Sync (Inserts, Updates, Deletes) into DuckDB",
+)
+async def sync_duckdb_table_now(
+    id: uuid.UUID,
+    table_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .structured_records.duckdb_table_service import DuckDBTableKBService
+
+    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    try:
+        rec = await duck_svc.sync_table_now(kb_id=id, table_id=table_id)
+        await db.commit()
+        preview = await duck_svc.get_table_preview(kb_id=id, table_id=rec.id, limit=25, offset=0)
+        return {"success": True, "table": _serialize_duckdb_table(rec), "preview": preview}
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+    except Exception as exc:
+        await db.commit()
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+@router.delete(
+    "/{id}/duckdb-tables/{table_id}",
+    summary="Remove Agent-Isolated DuckDB Table Snapshot",
+)
+async def delete_duckdb_table_endpoint(
+    id: uuid.UUID,
+    table_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .structured_records.duckdb_table_service import DuckDBTableKBService
+
+    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    try:
+        await duck_svc.delete_duckdb_table(kb_id=id, table_id=table_id)
+        await db.commit()
+        return {"success": True, "deleted": True}
+    except ValueError as val_err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
 
 
 from .knowledge.api.admin_router import router as knowledge_admin_router; router.include_router(knowledge_admin_router)

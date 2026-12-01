@@ -32,6 +32,8 @@ class GraphState(TypedDict):
     doc_kbs: List[Any]
     excel_kbs: List[Any]
     csv_kbs: List[Any]
+    db_kbs: List[Any]
+    routing_plan: Optional[Any]
     target_kb_id: Optional[str]
     
     # Phase 7 Disambiguation Interruption State
@@ -49,6 +51,11 @@ class GraphState(TypedDict):
     tabular_results: Optional[str]
     tabular_sources: Optional[List[str]]
     used_sql_fallback: bool
+
+    # Structured Database Knowledgebase
+    structured_context_text: Optional[str]
+    structured_sources: Optional[List[Dict[str, Any]]]
+    structured_result: Optional[Any]
 
     # ==========================================
     # 5. RERANKING STATE

@@ -88,6 +88,7 @@ class DatabaseKnowledgebaseRepository(BaseRepository):
         name: Optional[str] = None,
         description: Optional[str] = None,
         agent_id: Optional[uuid.UUID] = None,
+        clear_agent_id: bool = False,
         encrypted_credentials: Optional[str] = None,
         status: Optional[str] = None,
         schema_version: Optional[str] = None,
@@ -104,7 +105,9 @@ class DatabaseKnowledgebaseRepository(BaseRepository):
             entity.name = name
         if description is not None:
             entity.description = description
-        if agent_id is not None:
+        if clear_agent_id:
+            entity.agent_id = None
+        elif agent_id is not None:
             entity.agent_id = agent_id
         if encrypted_credentials is not None:
             entity.encrypted_credentials = encrypted_credentials

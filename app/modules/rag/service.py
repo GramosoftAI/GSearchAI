@@ -2010,7 +2010,12 @@ class RAGService:
             else:
                 doc_kbs.append(k_obj)
 
-        if not excel_kbs and not doc_kbs:
+        from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import AgentSourceInventory
+        _check_db_kbs = await AgentSourceInventory.list_agent_db_kbs(self.db, self.tenant_id, agent_id)
+        _has_structured_sources = bool(_check_db_kbs) or await AgentSourceInventory.has_structured_sources(
+            self.db, self.tenant_id, agent_id
+        )
+        if not excel_kbs and not doc_kbs and not _has_structured_sources:
             return {
                 "error": "No valid Knowledge Bases found",
                 "answer": None,
@@ -2059,7 +2064,34 @@ class RAGService:
                     )
                 logger.info(f"[DISAMBIGUATION_RESOLVED] target_kb_id={effective_target_kb_id}, filename={getattr(selected_kb, 'name', 'unknown')}")
 
-        kb = doc_kbs[0] if doc_kbs else excel_kbs[0]
+        kb = doc_kbs[0] if doc_kbs else (excel_kbs[0] if excel_kbs else None)
+        db_kbs = _check_db_kbs
+        hybrid_routing_plan = None
+        structured_result = None
+
+        if _has_structured_sources:
+            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                GroundedPromptAndCitationContract,
+                UnifiedHybridExecutionService,
+            )
+            hybrid_svc = UnifiedHybridExecutionService(db=self.db, tenant_id=self.tenant_id)
+            hybrid_routing_plan = await hybrid_svc.plan_query(
+                query=query,
+                agent_id=agent_id,
+                has_doc_kbs=bool(doc_kbs or excel_kbs),
+                has_db_kbs=True,
+            )
+            if "STRUCTURED_DB" in hybrid_routing_plan.sources:
+                structured_result = await hybrid_svc.retrieve_structured_for_plan(
+                    plan=hybrid_routing_plan,
+                    agent_id=agent_id,
+                    user_id=user_id,
+                    top_k=min(top_k, 5),
+                )
+                if structured_result:
+                    st_block = GroundedPromptAndCitationContract.format_structured_context(structured_result)
+                    if st_block:
+                        hybrid_merge_context = f"{hybrid_merge_context}\n\n{st_block}".strip()
 
         # ============= HYBRID RAG: INTERCEPT EXCEL/PARQUET QUERIES =============
         if excel_kbs:
@@ -2173,7 +2205,9 @@ class RAGService:
                     if not doc_kbs:
                         return {"error": str(e), "answer": None, "sources": []}
 
-        logger.info(f" KB ownership verified: {kb.name}")
+        logger.info(
+            f" KB ownership verified: {kb.name if kb else (db_kbs[0].name if db_kbs else 'Agent DuckDB KB')}"
+        )
 
         # Fetch Agent details for persona branding (system_prompt, description)
 
@@ -2337,6 +2371,12 @@ RESPONSE FORMAT
 [Source: <only include source file(s) or Knowledge Graph actually used to answer document/graph questions>]
 """.strip()
 
+        if structured_result is not None:
+            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                GroundedPromptAndCitationContract,
+            )
+            injected_system_prompt += "\n\n" + GroundedPromptAndCitationContract.TICKET_GROUNDING_RULES
+
         agent_persona = {
             "name": agent.name if agent else "Assistant",
             "personality": personality_description,
@@ -2348,11 +2388,11 @@ RESPONSE FORMAT
             
         analysis = None
 
-        # Step 2: Cache check
+        # Step 2: Cache check (skip cache when live structured DB evidence is involved)
         cache_key = self._make_cache_key(
-            query, agent_id, "|".join(kb_ids), kb_version=kb.total_chunks
+            query, agent_id, "|".join(kb_ids), kb_version=(kb.total_chunks if kb else 0)
         )
-        cached_response = self._get_cached_response(cache_key)
+        cached_response = None if (db_kbs and structured_result is not None) else self._get_cached_response(cache_key)
         if cached_response:
             self._track_metrics(
                 cache_hit=True,
@@ -2382,75 +2422,107 @@ RESPONSE FORMAT
                 logger.error(f"Failed to log cached query: {e}")
             return cached_response
 
-        # Step 3: Retrieve context
+        # Step 3: Retrieve unstructured context (skip if DB-only or router excluded DOCUMENT_KB)
         context = None
-        try:
-            context = await asyncio.wait_for(
-                self.pipeline.query(
-                    query=query,
-                    agent_id=agent_id,
-                    kb_id=kb_id,
-                    user_id=user_id,
-                    top_k=top_k,
-                    max_depth=max_depth,
-                    analysis=analysis,
-                    query_embedding_tuple=embed_res if 'embed_res' in locals() else None
-                ),
-                timeout=_RAG_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError:
+        should_query_docs = bool(doc_kbs) and (
+            hybrid_routing_plan is None or "DOCUMENT_KB" in hybrid_routing_plan.sources
+        )
+        if should_query_docs:
             try:
-                query_embedding = await EmbeddingGenerator.generate_embedding(query, is_query=True)
-                seed_chunks = await self.pipeline._retrieve_seed_chunks(
-                    kb_ids=kb_ids,
-                    query_embedding=query_embedding,
-                    top_k=top_k,
-                    query=query,
-                )
-
-                if seed_chunks:
-                    retrieved_chunks = [
-                        self.pipeline.RetrievedChunk(
-                            chunk_id=chunk["chunk_id"],
-                            text=chunk["text"],
-                            kb_id=chunk["kb_id"],
-                            position=chunk["position"],
-                            embedding_similarity=chunk["similarity"],
-                            graph_score=1.0,
-                            hybrid_score=chunk["similarity"],
-                            reason="Seed chunk (timeout fallback - no expansion)",
-                        )
-                        for chunk in seed_chunks
-                    ]
-
-                    context = RAGContext(
+                context = await asyncio.wait_for(
+                    self.pipeline.query(
                         query=query,
-                        chunks=retrieved_chunks,
-                        entity_mentions={},
-                        total_tokens=sum(
-                            len(c.text.split()) * 1.3 for c in retrieved_chunks
-                        ),
+                        agent_id=agent_id,
+                        kb_id=kb_id,
+                        user_id=user_id,
+                        top_k=top_k,
+                        max_depth=max_depth,
+                        analysis=analysis,
+                        query_embedding_tuple=embed_res if 'embed_res' in locals() else None
+                    ),
+                    timeout=_RAG_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                try:
+                    query_embedding = await EmbeddingGenerator.generate_embedding(query, is_query=True)
+                    seed_chunks = await self.pipeline._retrieve_seed_chunks(
+                        kb_ids=kb_ids,
+                        query_embedding=query_embedding,
+                        top_k=top_k,
+                        query=query,
                     )
-                else:
+
+                    if seed_chunks:
+                        retrieved_chunks = [
+                            self.pipeline.RetrievedChunk(
+                                chunk_id=chunk["chunk_id"],
+                                text=chunk["text"],
+                                kb_id=chunk["kb_id"],
+                                position=chunk["position"],
+                                embedding_similarity=chunk["similarity"],
+                                graph_score=1.0,
+                                hybrid_score=chunk["similarity"],
+                                reason="Seed chunk (timeout fallback - no expansion)",
+                            )
+                            for chunk in seed_chunks
+                        ]
+
+                        context = RAGContext(
+                            query=query,
+                            chunks=retrieved_chunks,
+                            entity_mentions={},
+                            total_tokens=sum(
+                                len(c.text.split()) * 1.3 for c in retrieved_chunks
+                            ),
+                        )
+                    elif not hybrid_merge_context:
+                        return {
+                            "error": "RAG retrieval timed out (query too complex)",
+                            "answer": None,
+                            "sources": [],
+                        }
+                except Exception as fallback_e:
+                    if not hybrid_merge_context:
+                        return {
+                            "error": "RAG retrieval timed out and fallback failed",
+                            "answer": None,
+                            "sources": [],
+                        }
+            except Exception as e:
+                if not hybrid_merge_context:
                     return {
-                        "error": "RAG retrieval timed out (query too complex)",
+                        "error": f"RAG retrieval failed: {str(e)}",
                         "answer": None,
-                        "sources": [],
                     }
-            except Exception as fallback_e:
-                return {
-                    "error": "RAG retrieval timed out and fallback failed",
-                    "answer": None,
-                    "sources": [],
-                }
-        except Exception as e:
-            return {
-                "error": f"RAG retrieval failed: {str(e)}",
-                "answer": None,
-            }
 
         # Apply scale-aware relevance filtering to context chunks
-        self._filter_relevant_chunks(context)
+        if context:
+            self._filter_relevant_chunks(context)
+
+        # Low-evidence secondary rescue: if doc retrieval yielded 0 chunks on a hybrid agent, query DB
+        if (
+            db_kbs
+            and structured_result is None
+            and (not context or not context.chunks)
+            and not hybrid_merge_context
+        ):
+            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                GroundedPromptAndCitationContract,
+                UnifiedHybridExecutionService,
+            )
+            rescue_svc = UnifiedHybridExecutionService(db=self.db, tenant_id=self.tenant_id)
+            structured_result = await rescue_svc.structured_service.retrieve(
+                query=hybrid_routing_plan.resolved_query if hybrid_routing_plan else query,
+                agent_id=agent_id,
+                user_id=user_id,
+                top_k=min(top_k, 5),
+            )
+            if structured_result and (structured_result.ticket_evidence or structured_result.freshness_warnings):
+                st_block = GroundedPromptAndCitationContract.format_structured_context(structured_result)
+                if st_block:
+                    hybrid_merge_context = st_block
+                    injected_system_prompt += "\n\n" + GroundedPromptAndCitationContract.TICKET_GROUNDING_RULES
+                    agent_persona["system_prompt"] = injected_system_prompt
 
         is_social = context.search_type == "SOCIAL" if context else False
         is_support = context.search_type == "SUPPORT_INTENT" if context else False
@@ -2478,7 +2550,7 @@ RESPONSE FORMAT
                 "sources": [],
                 "context": {
                     "kb_id": kb_id,
-                    "kb_name": kb.name,
+                    "kb_name": kb.name if kb else (db_kbs[0].name if db_kbs else "Database KB"),
                     "chunks_used": 0,
                     "entities_mentioned": [],
                     "reasoning_path": "Bypassed retrieval for integrated support intent.",
@@ -2509,7 +2581,7 @@ RESPONSE FORMAT
                 "sources": [],
                 "context": {
                     "kb_id": kb_id,
-                    "kb_name": kb.name,
+                    "kb_name": kb.name if kb else (db_kbs[0].name if db_kbs else "Database KB"),
                     "chunks_used": 0,
                     "entities_mentioned": [],
                     "reasoning_path": f"Bypassed retrieval for {context.search_type}.",
@@ -2557,7 +2629,7 @@ RESPONSE FORMAT
                 "sources": [],
                 "context": {
                     "kb_id": kb_id,
-                    "kb_name": kb.name,
+                    "kb_name": kb.name if kb else (db_kbs[0].name if db_kbs else "Database KB"),
                     "chunks_used": 0,
                     "entities_mentioned": [],
                     "reasoning_path": "No relevant knowledge found in graph to answer this question.",
@@ -2604,30 +2676,36 @@ RESPONSE FORMAT
         from app.modules.rag.orchestrator.validator import NumericValidator
 
         validator = NumericValidator()
-        if not validator.validate(answer, context):
+        if context and not validator.validate(answer, context):
             answer += "\n\n> [!WARNING]\n> Some numbers in this response could not be strictly verified against the retrieved context. Please double check the source documents."
 
         from app.modules.rag.citation_utils import enrich_chunk_citations
+        doc_chunks = context.chunks if context else []
         sources = enrich_chunk_citations(
-            chunks=context.chunks,
+            chunks=doc_chunks,
             answer=answer,
             query=query
         )
+        if structured_result is not None:
+            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                GroundedPromptAndCitationContract,
+            )
+            sources = GroundedPromptAndCitationContract.merge_citations(sources, structured_result)
 
-        nodes_used = len(context.chunks) + len(context.entity_mentions)
+        nodes_used = len(doc_chunks) + (len(context.entity_mentions) if context else 0) + (len(structured_result.ticket_evidence) if structured_result else 0)
         confidence = (
-            sum(c.hybrid_score for c in context.chunks) / len(context.chunks)
-            if context.chunks
-            else 0.0
+            sum(c.hybrid_score for c in doc_chunks) / len(doc_chunks)
+            if doc_chunks
+            else (1.0 if structured_result and structured_result.ticket_evidence else 0.0)
         )
 
-        seed_count = sum(1 for c in context.chunks if "seed" in c.reason.lower())
-        exp_count = sum(1 for c in context.chunks if "expanded" in c.reason.lower())
+        seed_count = sum(1 for c in doc_chunks if "seed" in c.reason.lower())
+        exp_count = sum(1 for c in doc_chunks if "expanded" in c.reason.lower())
 
         reasoning_path = (
             "No relevant knowledge found in graph to answer this question."
             if nodes_used == 0
-            else f"Found {seed_count} semantic seed chunks. Expanded via graph relationships to find {exp_count} additional chunks and {len(context.entity_mentions)} relevant entities."
+            else f"Found {seed_count} semantic seed chunks, {exp_count} expanded chunks, and {len(structured_result.ticket_evidence) if structured_result else 0} verified structured records."
         )
 
         response = {
@@ -2635,22 +2713,22 @@ RESPONSE FORMAT
             "sources": sources,
             "context": {
                 "kb_id": kb_id,
-                "kb_name": kb.name if len(kb_ids) == 1 else "Multi-Source Context",
-                "chunks_used": len(context.chunks),
-                "entities_mentioned": list(context.entity_mentions.keys()),
+                "kb_name": kb.name if (kb and len(kb_ids) == 1 and not db_kbs) else "Multi-Source Context",
+                "chunks_used": len(doc_chunks),
+                "entities_mentioned": list(context.entity_mentions.keys()) if context else [],
                 "reasoning_path": reasoning_path,
                 "augmented_query": query,
             },
             "stats": {
-                "total_chunks": len(context.chunks),
-                "total_tokens": int(context.total_tokens),
-                "entity_count": len(context.entity_mentions),
+                "total_chunks": len(doc_chunks),
+                "total_tokens": int(context.total_tokens) if context else 0,
+                "entity_count": len(context.entity_mentions) if context else 0,
                 "llm_tokens": llm_response.total_tokens,
                 "llm_input_tokens": llm_response.prompt_tokens,
                 "llm_output_tokens": llm_response.completion_tokens,
                 "llm_source": llm_response.source,
                 "llm_prompt_version": llm_response.prompt_version,
-                "search_strategy": context.search_type,
+                "search_strategy": context.search_type if context else "HYBRID_STRUCTURED_DB",
             },
             "confidence": confidence,
             "nodes_used": nodes_used,
@@ -2669,7 +2747,6 @@ RESPONSE FORMAT
         try:
             analytics_repo = AnalyticsRepository(self.db, UUID(self.tenant_id))
             from app.core.llm.pricing import calculate_token_cost
-            from app.core.config import get_settings
 
             llm_input_tokens = getattr(llm_response, "prompt_tokens", 0) or 0
             llm_output_tokens = getattr(llm_response, "completion_tokens", 0) or 0
@@ -2716,7 +2793,8 @@ RESPONSE FORMAT
         except Exception as ae:
             logger.warning(f"Failed to log query to analytics: {ae}")
 
-        self._cache_response(cache_key, response)
+        if not (db_kbs and structured_result is not None):
+            self._cache_response(cache_key, response)
         return response
 
     def _make_cache_key(

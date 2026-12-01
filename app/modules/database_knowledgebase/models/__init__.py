@@ -13,6 +13,13 @@ from .schema_doc import (
 from .user_mapping import KBUserMapping
 from .table_alias import KBTableAlias
 from .column_alias import KBColumnAlias
+from .structured_sync import (
+    DBSyncCheckpoint,
+    DBSyncRun,
+    DBReconcileStage,
+    DBStructuredRecord,
+)
+from .duckdb_table import DBDuckDBTable
 
 __all__ = [
     "DatabaseKnowledgebase",
@@ -28,5 +35,10 @@ __all__ = [
     "KBUserMapping",
     "KBTableAlias",
     "KBColumnAlias",
+    "DBSyncCheckpoint",
+    "DBSyncRun",
+    "DBReconcileStage",
+    "DBStructuredRecord",
+    "DBDuckDBTable",
 ]
 

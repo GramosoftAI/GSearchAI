@@ -235,4 +235,48 @@ class ColumnAliasResponse(BaseModel):
     message: Optional[str] = None
 
 
+class StatusMappingUpdateRequest(BaseModel):
+    """Update status-code mapping for a configured entity profile and recompute local mirror states."""
+    model_config = ConfigDict(extra="forbid")
+
+    schema_name: str = Field(default="public")
+    status_mapping_version: str = Field(..., min_length=1, max_length=64)
+    status_mapping: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+
+
+class StructuredProfileResponse(BaseModel):
+    """Response wrapper for structured entity profiles."""
+    success: bool = True
+    db_knowledgebase_id: uuid.UUID
+    profiles: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class RecordSyncTriggerRequest(BaseModel):
+    """Payload to trigger initial, incremental, or snapshot reconciliation sync."""
+    model_config = ConfigDict(extra="forbid")
+
+    mode: str = Field(default="incremental", pattern="^(initial|incremental|reconcile)$")
+    schema_name: Optional[str] = Field(default=None)
+    table_name: Optional[str] = Field(default=None)
+    run_inline: bool = Field(default=True, description="Run inline immediately or enqueue onto ARQ worker")
+
+
+class DuckDBTableLoadRequest(BaseModel):
+    """Payload to extract a full source table and load into an agent-exclusive DuckDB store."""
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: uuid.UUID = Field(..., description="Target AI agent that owns this DuckDB table exclusively")
+    schema_name: str = Field(default="public", min_length=1, max_length=128)
+    table_name: str = Field(..., min_length=1, max_length=255)
+    sync_enabled: bool = Field(default=False, description="Optional periodic sync toggle (default False)")
+
+
+class DuckDBSyncConfigRequest(BaseModel):
+    """Toggle optional incremental synchronization for a DuckDB table."""
+    model_config = ConfigDict(extra="forbid")
+
+    sync_enabled: bool
+
+
+
 

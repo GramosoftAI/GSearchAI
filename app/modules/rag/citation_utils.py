@@ -1,7 +1,7 @@
 import re
 import os
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -9,8 +9,106 @@ STOP_WORDS = {
     'the', 'a', 'an', 'and', 'or', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from',
     'is', 'was', 'were', 'are', 'it', 'this', 'that', 'these', 'those', 'be', 'been', 'has', 'have',
     'had', 'do', 'does', 'did', 'but', 'if', 'as', 'what', 'which', 'who', 'when', 'where', 'why', 'how',
-    'so', 'than', 'then', 'too', 'very', 'can', 'will', 'just', 'should', 'now'
+    'so', 'than', 'then', 'too', 'very', 'can', 'will', 'just', 'should', 'now', 'also', 'such', 'into',
+    'its', 'their', 'they', 'them', 'there', 'here', 'more', 'most', 'some', 'any', 'all', 'both', 'each',
+    'include', 'includes', 'including', 'following', 'follow', 'arising', 'many', 'advantages'
 }
+
+_HEADER_LINE_RE = re.compile(
+    r'^(?:Topic|Section|Source File|Document [^:]+):\s*.*$',
+    re.IGNORECASE,
+)
+_LIST_PREFIX_RE = re.compile(r'^\s*(?:\d{1,3}[.)]|[-*•])\s+')
+
+
+def _clean_unit_text(text: str) -> str:
+    """Strip chunk metadata headers, markdown emphasis, and list prefixes."""
+    if not text:
+        return ""
+    cleaned_lines = []
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if not s or s == "---" or _HEADER_LINE_RE.match(s):
+            continue
+        cleaned_lines.append(s)
+    joined = " ".join(cleaned_lines).strip()
+    joined = re.sub(r'\*\*([^*]+)\*\*', r'\1', joined)
+    joined = re.sub(r'__([^_]+)__', r'\1', joined)
+    joined = _LIST_PREFIX_RE.sub('', joined).strip()
+    return joined
+
+
+def _normalize_for_substring(text: str) -> str:
+    """Normalize whitespace and slash/punctuation spacing for substring checks."""
+    s = _clean_unit_text(text).lower()
+    s = re.sub(r'\s*/\s*', '/', s)
+    s = re.sub(r'[^a-z0-9/\s]+', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def _tokenize_content(text: str) -> List[str]:
+    """Tokenize into lowercase non-stopword content tokens (splitting slashes/hyphens)."""
+    raw = re.findall(r'[a-zA-Z0-9]+', (text or "").lower())
+    return [t for t in raw if (len(t) >= 2 and t not in STOP_WORDS)]
+
+
+def _extract_bigrams(tokens: List[str]) -> set:
+    if len(tokens) < 2:
+        return set()
+    return {(tokens[i], tokens[i + 1]) for i in range(len(tokens) - 1)}
+
+
+def _split_answer_units(answer: str) -> List[str]:
+    """Split an answer into individual bullet/sentence units for attribution."""
+    units: List[str] = []
+    for raw_line in (answer or "").splitlines():
+        cleaned = _clean_unit_text(raw_line)
+        if len(cleaned) < 4:
+            continue
+        sents = [s.strip() for s in re.split(r'(?<=[.!?])\s+', cleaned) if len(s.strip()) >= 6]
+        if sents:
+            units.extend(sents)
+        else:
+            units.append(cleaned)
+    return units
+
+
+def _compute_unit_coverages(answer_units: List[str], chunk_text: str) -> Tuple[List[float], List[bool]]:
+    """Compute per-answer-unit coverage score and whether the chunk meaningfully covers each unit."""
+    c_tokens_list = _tokenize_content(_clean_unit_text(chunk_text))
+    c_tokens = set(c_tokens_list)
+    c_bigrams = _extract_bigrams(c_tokens_list)
+    scores: List[float] = []
+    meaningful: List[bool] = []
+    for au in answer_units:
+        a_tokens = _tokenize_content(au)
+        a_set = set(a_tokens)
+        if not a_set:
+            scores.append(0.0)
+            meaningful.append(False)
+            continue
+        a_bigrams = _extract_bigrams(a_tokens)
+        overlap = len(a_set & c_tokens)
+        recall = overlap / len(a_set)
+        bigram_hits = len(a_bigrams & c_bigrams)
+        scores.append(recall + 0.15 * bigram_hits)
+        meaningful.append((overlap >= 2 and recall >= 0.35) or (len(a_set) <= 3 and overlap >= 1 and recall >= 0.65))
+    return scores, meaningful
+
+
+def _is_refusal_answer(answer: str) -> bool:
+    if not answer:
+        return False
+    low = answer.lower()
+    markers = (
+        "couldn't find",
+        "could not find",
+        "not mentioned in the provided",
+        "no relevant information",
+        "not available in the provided",
+        "unable to find",
+    )
+    return any(m in low for m in markers)
 
 
 def clean_display_name(raw_source: str, url: str = "", chunk_id: str = "") -> str:
@@ -36,9 +134,11 @@ def extract_citation_evidence(
 ) -> Dict[str, Any]:
     """
     Identifies precise context-level traceability for a chunk:
-    1. Paragraph: identifies the specific paragraph containing the supporting evidence.
-    2. Lines: pinpoints the exact 1-based start line and end line.
-    3. Text: extracts the exact supporting sentence/phrase/words.
+    1. Scans all paragraphs and units (sentences/list items) across the chunk.
+    2. When `answer` is provided, grounds strictly against `answer` (preventing
+       query-keyword false positives on unused sections).
+    3. Captures ALL matched supporting units (e.g. multi-item bullet/numbered lists)
+       along with exact 1-based line bounds and a grounding score.
     """
     if not chunk_text or not chunk_text.strip():
         return {
@@ -48,7 +148,12 @@ def extract_citation_evidence(
             "line_start": 1,
             "line_end": 1,
             "supporting_text": "",
+            "supporting_snippets": [],
             "snippet": "",
+            "matched_count": 0,
+            "grounding_score": 0.0,
+            "covered_answer_tokens": set(),
+            "covered_answer_bigrams": set(),
         }
 
     lines = chunk_text.splitlines()
@@ -56,78 +161,138 @@ def extract_citation_evidence(
     if not raw_paras:
         raw_paras = [chunk_text.strip()]
 
-    # Extract tokens including numbers, symbols, and alphanumeric identifiers
-    combined_query_answer = f"{query} {answer}".strip()
-    raw_tokens = re.findall(r'\b[a-zA-Z0-9_-]{2,}\b', combined_query_answer)
-    token_set = {w.lower() for w in raw_tokens if w.lower() not in STOP_WORDS}
+    has_answer = bool(answer and answer.strip() and not _is_refusal_answer(answer))
+    reference_text = answer.strip() if has_answer else (query or "").strip()
+    ref_tokens_list = _tokenize_content(reference_text)
+    ref_token_set = set(ref_tokens_list)
+    ref_bigrams = _extract_bigrams(ref_tokens_list)
+    ref_norm_substr = _normalize_for_substring(reference_text)
 
-    # 1. Paragraph Identification
-    best_p_idx = 0
-    best_p_score = -1
-    for p_idx, p in enumerate(raw_paras):
-        # Strip header markers before calculating lexical overlap
-        p_clean = re.sub(r'^(Topic|Section|Source File|Document [^:]+):[^\n]*\n?', '', p, flags=re.MULTILINE).strip()
-        p_tokens = {w.lower() for w in re.findall(r'\b[a-zA-Z0-9_-]{2,}\b', p_clean) if w.lower() not in STOP_WORDS}
-        score = len(p_tokens.intersection(token_set))
-        if score > best_p_score:
-            best_p_score = score
-            best_p_idx = p_idx
+    # Build candidate units across ALL non-header paragraphs in the chunk
+    candidate_units: List[Dict[str, Any]] = []
+    for p_idx, para in enumerate(raw_paras):
+        para_clean = _clean_unit_text(para)
+        if not para_clean:
+            continue
 
-    chosen_para = raw_paras[best_p_idx]
+        para_lines = [l.strip() for l in para.splitlines() if l.strip() and not _HEADER_LINE_RE.match(l.strip()) and l.strip() != "---"]
+        is_list_or_structured = (
+            len(para_lines) > 1
+            and (
+                any(_LIST_PREFIX_RE.match(l) for l in para_lines)
+                or (any(':' in l for l in para_lines) and para_clean.count('.') <= 2)
+            )
+        )
 
-    # 2. Text / Sentence / Passage Identification within chosen paragraph
-    is_structured = any(':' in l for l in chosen_para.splitlines()) or '|' in chosen_para
-    if is_structured and chosen_para.count('.') <= 2:
-        units = [l.strip() for l in chosen_para.splitlines() if l.strip()]
-    else:
-        units = [s.strip() for s in re.split(r'(?<=[.!?])\s+', chosen_para) if len(s.strip()) > 8]
-        if not units:
-            units = [chosen_para]
-
-    unit_scores = []
-    for u in units:
-        u_clean = re.sub(r'^(Topic|Section|Source File|Document [^:]+):[^\n]*\n?', '', u, flags=re.MULTILINE).strip()
-        u_tokens = {w.lower() for w in re.findall(r'\b[a-zA-Z0-9_-]{2,}\b', u_clean) if w.lower() not in STOP_WORDS}
-        score = len(u_tokens.intersection(token_set))
-        unit_scores.append((u, score, u_clean))
-
-    max_score = max((s for _, s, _ in unit_scores), default=0)
-
-    if max_score > 0:
-        threshold = max(1, int(max_score * 0.4))
-        matching_indices = [idx for idx, (_, s, _) in enumerate(unit_scores) if s >= threshold]
-        min_idx = min(matching_indices)
-        max_idx = max(matching_indices)
-        if max_idx - min_idx <= 4:
-            selected_units = [unit_scores[i][0] for i in range(min_idx, max_idx + 1)]
+        if is_list_or_structured:
+            raw_units = para_lines
         else:
-            selected_units = [unit_scores[i][0] for i in matching_indices]
-        clean_supporting_text = " ".join(selected_units).strip()
-    else:
-        clean_supporting_text = units[0].strip()
+            raw_units = [s.strip() for s in re.split(r'(?<=[.!?])\s+', para_clean) if len(s.strip()) > 8]
+            if not raw_units:
+                raw_units = [para_clean]
 
-    # Clean individual snippet phrases (e.g. strip 'Field: ')
-    supporting_snippets = []
-    for u in units:
-        clean_val = re.sub(r'^[A-Za-z0-9 _-]+:\s*', '', u).strip()
-        if len(clean_val) >= 4 and clean_val != "...":
-            supporting_snippets.append(clean_val)
+        for u_raw in raw_units:
+            u_clean = _clean_unit_text(u_raw)
+            if len(u_clean) < 4:
+                continue
+            u_tokens = _tokenize_content(u_clean)
+            u_set = set(u_tokens)
+            u_bigrams = _extract_bigrams(u_tokens)
+
+            overlap_tokens = u_set & ref_token_set
+            overlap_bigrams = u_bigrams & ref_bigrams
+            token_recall = len(overlap_tokens) / max(1, len(u_set))
+            u_norm = _normalize_for_substring(u_clean)
+            exact_match = len(u_norm) >= 12 and u_norm in ref_norm_substr
+
+            if has_answer:
+                is_matched = (
+                    exact_match
+                    or (len(overlap_bigrams) >= 1 and len(overlap_tokens) >= 2)
+                    or (len(overlap_tokens) >= 3 and token_recall >= 0.40)
+                    or (len(u_set) <= 3 and len(overlap_tokens) >= 1 and token_recall >= 0.65)
+                )
+            else:
+                is_matched = len(overlap_tokens) >= 1
+
+            # Score combines bigram precision, exact phrase bonus, and token coverage
+            unit_score = (
+                (10.0 if exact_match else 0.0)
+                + (len(overlap_bigrams) * 3.0)
+                + (len(overlap_tokens) * 1.0)
+                + (token_recall * 2.0)
+            )
+
+            candidate_units.append({
+                "para_idx": p_idx,
+                "raw": u_raw,
+                "clean": u_clean,
+                "overlap_tokens": overlap_tokens,
+                "overlap_bigrams": overlap_bigrams,
+                "token_recall": token_recall,
+                "exact_match": exact_match,
+                "is_matched": is_matched,
+                "score": unit_score,
+            })
+
+    matched_units = [u for u in candidate_units if u["is_matched"]]
+
+    # Aggregate paragraph scores and overall chunk grounding score
+    para_scores: Dict[int, float] = {}
+    for u in (matched_units if matched_units else candidate_units):
+        para_scores[u["para_idx"]] = para_scores.get(u["para_idx"], 0.0) + u["score"]
+
+    if para_scores:
+        best_p_idx = max(para_scores.keys(), key=lambda idx: para_scores[idx])
+    else:
+        best_p_idx = 0
+
+    supporting_snippets: List[str] = []
+    seen_snips = set()
+    for u in matched_units:
+        snip = u["clean"]
+        if snip and snip not in seen_snips:
+            seen_snips.add(snip)
+            supporting_snippets.append(snip)
+
+    if matched_units:
+        clean_supporting_text = "\n".join(supporting_snippets)
+        covered_tokens = set().union(*(u["overlap_tokens"] for u in matched_units))
+        covered_bigrams = set().union(*(u["overlap_bigrams"] for u in matched_units))
+        grounding_score = sum(u["score"] for u in matched_units)
+    elif has_answer:
+        # Answer was provided and NO unit in this chunk grounded the answer
+        clean_supporting_text = ""
+        covered_tokens = set()
+        covered_bigrams = set()
+        grounding_score = 0.0
+    else:
+        # Query-only fallback (pre-answer metadata)
+        fallback = candidate_units[0]["clean"] if candidate_units else _clean_unit_text(raw_paras[0])
+        clean_supporting_text = fallback
+        if fallback:
+            supporting_snippets = [fallback]
+        covered_tokens = set()
+        covered_bigrams = set()
+        grounding_score = 0.0
 
     # 3. Line Number Pinpointing (1-based index)
-    search_terms = [w for w in re.findall(r'\b[a-zA-Z0-9_-]{3,}\b', clean_supporting_text)[:6]]
     line_start = 1
-    for l_idx, line in enumerate(lines):
-        line_lower = line.strip().lower()
-        if any(term.lower() in line_lower for term in search_terms):
-            line_start = l_idx + 1
-            break
+    line_end = 1
+    if supporting_snippets:
+        first_terms = _tokenize_content(supporting_snippets[0])[:6]
+        last_terms = _tokenize_content(supporting_snippets[-1])[:6]
+        matched_line_indices = []
+        for l_idx, line in enumerate(lines):
+            line_lower = line.strip().lower()
+            if not line_lower or _HEADER_LINE_RE.match(line.strip()):
+                continue
+            if any(term in line_lower for term in first_terms) or any(term in line_lower for term in last_terms):
+                matched_line_indices.append(l_idx + 1)
+        if matched_line_indices:
+            line_start = matched_line_indices[0]
+            line_end = matched_line_indices[-1]
 
-    sent_lines_count = max(1, len(clean_supporting_text.splitlines()))
-    line_end = min(len(lines), line_start + sent_lines_count - 1)
-    if line_end < line_start:
-        line_end = line_start
-
-    # Global paragraph calculation across document chunks
     global_para_num = (chunk_index * 2) + best_p_idx + 1
 
     return {
@@ -139,6 +304,10 @@ def extract_citation_evidence(
         "supporting_text": clean_supporting_text,
         "supporting_snippets": supporting_snippets,
         "snippet": clean_supporting_text[:300],
+        "matched_count": len(matched_units),
+        "grounding_score": grounding_score,
+        "covered_answer_tokens": covered_tokens,
+        "covered_answer_bigrams": covered_bigrams,
     }
 
 
@@ -153,8 +322,11 @@ def enrich_chunk_citations(
     - lines (line_start, line_end)
     - text (supporting_text, snippet, full chunk text)
     - metadata (page, section, score, source name, kb_id)
+
+    When `answer` is provided and substantive, filters out tangential/ungrounded
+    chunks that did not actually support the generated answer.
     """
-    results: List[Dict[str, Any]] = []
+    raw_entries: List[Dict[str, Any]] = []
     seen_chunk_ids = set()
 
     for idx, c in enumerate(chunks or []):
@@ -215,27 +387,78 @@ def enrich_chunk_citations(
             3
         )
 
-        results.append({
-            "id": chunk_id,
-            "chunk_id": chunk_id,
-            "source": clean_name,
-            "name": clean_name,
-            "kb_id": c_kb_id,
-            "score": score_val,
-            "position": c_pos,
-            "section": section_name,
-            "page": int(page_num) if isinstance(page_num, (int, str)) and str(page_num).isdigit() else 1,
-            "paragraph": evidence["paragraph"],
-            "paragraph_number": evidence["paragraph_number"],
-            "line_start": evidence["line_start"],
-            "line_end": evidence["line_end"],
-            "supporting_text": evidence["supporting_text"],
-            "supporting_snippets": evidence.get("supporting_snippets", []),
-            "snippet": evidence["snippet"],
-            "text": chunk_text,
-            "s3_path": getattr(c, "s3_path", None) or prov.get("s3_path"),
-            "content_type": getattr(c, "content_type", "original"),
-            "reason": getattr(c, "reason", "RELEVANT_CONTEXT")
+        raw_entries.append({
+            "citation": {
+                "id": chunk_id,
+                "chunk_id": chunk_id,
+                "source": clean_name,
+                "name": clean_name,
+                "kb_id": c_kb_id,
+                "score": score_val,
+                "position": c_pos,
+                "section": section_name,
+                "page": int(page_num) if isinstance(page_num, (int, str)) and str(page_num).isdigit() else 1,
+                "paragraph": evidence["paragraph"],
+                "paragraph_number": evidence["paragraph_number"],
+                "line_start": evidence["line_start"],
+                "line_end": evidence["line_end"],
+                "supporting_text": evidence["supporting_text"],
+                "supporting_snippets": evidence.get("supporting_snippets", []),
+                "snippet": evidence["snippet"],
+                "text": chunk_text,
+                "s3_path": getattr(c, "s3_path", None) or prov.get("s3_path"),
+                "content_type": getattr(c, "content_type", "original"),
+                "reason": getattr(c, "reason", "RELEVANT_CONTEXT")
+            },
+            "evidence": evidence,
         })
 
-    return results
+    has_answer = bool(answer and answer.strip() and not _is_refusal_answer(answer))
+    if not has_answer or not raw_entries:
+        return [entry["citation"] for entry in raw_entries]
+
+    # Filter to chunks that genuinely support the generated answer
+    grounded = [e for e in raw_entries if e["evidence"]["matched_count"] > 0 and e["evidence"]["grounding_score"] > 0]
+    if not grounded:
+        # Safety fallback if answer was heavily paraphrased: keep top chunk only
+        return [raw_entries[0]["citation"]]
+
+    # Prune tangential/incidental overlaps using Marginal Answer-Sentence Attribution:
+    # a secondary chunk is only kept if it meaningfully improves coverage of at least
+    # one answer sentence/bullet AND contributes >= 2 genuinely new uncovered answer tokens.
+    grounded_sorted = sorted(
+        grounded,
+        key=lambda e: (e["evidence"]["grounding_score"], e["citation"]["score"]),
+        reverse=True,
+    )
+    answer_units = _split_answer_units(answer)
+    best_unit_cov = [0.0] * len(answer_units)
+    covered_tokens_so_far = set()
+    selected: List[Dict[str, Any]] = []
+
+    for entry in grounded_sorted:
+        ev = entry["evidence"]
+        new_tokens = ev["covered_answer_tokens"] - covered_tokens_so_far
+        unit_covs, unit_meaningful = _compute_unit_coverages(answer_units, entry["citation"]["text"])
+
+        if selected:
+            if len(new_tokens) < 2:
+                continue
+            improves_any_unit = any(
+                unit_meaningful[i]
+                and (
+                    unit_covs[i] > best_unit_cov[i] + 0.05
+                    or (best_unit_cov[i] < 0.45 and unit_covs[i] >= 0.40)
+                )
+                for i in range(len(answer_units))
+            )
+            if not improves_any_unit:
+                continue
+
+        selected.append(entry["citation"])
+        covered_tokens_so_far |= ev["covered_answer_tokens"]
+        for i in range(len(answer_units)):
+            if unit_covs[i] > best_unit_cov[i]:
+                best_unit_cov[i] = unit_covs[i]
+
+    return selected if selected else [grounded_sorted[0]["citation"]]

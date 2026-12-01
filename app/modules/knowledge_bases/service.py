@@ -539,11 +539,12 @@ class KnowledgeBaseService:
         import time
         import json
         
+        audit_started_at = datetime.utcnow()
         audit_run = DocumentIngestionRun(
             tenant_id=self.tenant_id,
             document_id=uuid.UUID(kb_id),
             document_category=document_category,
-            started_at=datetime.utcnow(),
+            started_at=audit_started_at,
             status="IN_PROGRESS",
             chunk_count=0,
             entity_count=0,
@@ -1305,20 +1306,8 @@ class KnowledgeBaseService:
                 except Exception as sync_err:
                     logger.error(f"[NEO4J_SYNC] Failed | file={doc_filename} | kb_id={kb_id_str} | chunks={len(c_data)} | status=FAILED | error={str(sync_err)}", exc_info=True)
 
-            # Start Neo4j sync in background so user-facing request doesn't wait unnecessarily
+            # Capture label before commit expires ORM attributes; Neo4j sync starts after PG commit
             doc_file_label = getattr(kb, "name", None) or s3_path or source or str(kb_id)
-            asyncio.create_task(run_neo4j_sync_async(
-                self.neo4j_repo,
-                str(self.tenant_id),
-                str(kb_id),
-                doc_file_label,
-                chunk_data,
-                next_data,
-                similar_pairs,
-                mentions_data,
-                use_triplets,
-                triplet_results if use_triplets else []
-            ))
 
             # 9. FINAL UPDATE
             cleanup_stats = {"total_merges": 0, "relationships_deduplicated": 0}
@@ -1379,6 +1368,20 @@ class KnowledgeBaseService:
 
             await self.db.commit()
 
+            # Start Neo4j sync in background only after PostgreSQL commit succeeds
+            asyncio.create_task(run_neo4j_sync_async(
+                self.neo4j_repo,
+                str(self.tenant_id),
+                str(kb_id),
+                doc_file_label,
+                chunk_data,
+                next_data,
+                similar_pairs,
+                mentions_data,
+                use_triplets,
+                triplet_results if use_triplets else []
+            ))
+
             # Trigger background dynamic noisy words extraction
             from .tasks import generate_kb_noisy_words
             asyncio.create_task(generate_kb_noisy_words(kb_id, str(self.tenant_id)))
@@ -1396,6 +1399,29 @@ class KnowledgeBaseService:
 
 
         except Exception as e:
+            from sqlalchemy import inspect as sa_inspect
+
+            # Snapshot audit metrics before rollback() expires ORM attributes
+            expired_attrs = sa_inspect(audit_run).expired_attributes
+
+            def _safe_audit_val(attr: str, default):
+                if attr in expired_attrs:
+                    return default
+                val = getattr(audit_run, attr, default)
+                return default if val is None else val
+
+            audit_snapshot = {
+                "started_at": _safe_audit_val("started_at", audit_started_at),
+                "chunk_count": _safe_audit_val("chunk_count", 0),
+                "entity_count": _safe_audit_val("entity_count", 0),
+                "triplet_count": _safe_audit_val("triplet_count", 0),
+                "fallback_count": _safe_audit_val("fallback_count", 0),
+                "repair_count": _safe_audit_val("repair_count", 0),
+                "retry_count": _safe_audit_val("retry_count", 0),
+                "llm_calls": _safe_audit_val("llm_calls", 0),
+                "llm_input_tokens": _safe_audit_val("llm_input_tokens", 0),
+                "llm_output_tokens": _safe_audit_val("llm_output_tokens", 0),
+            }
 
             await self.db.rollback()
             try:
@@ -1405,17 +1431,8 @@ class KnowledgeBaseService:
                     document_id=uuid.UUID(kb_id),
                     status="FAILED",
                     error_message=str(e),
-                    started_at=audit_run.started_at,
                     completed_at=datetime.utcnow(),
-                    chunk_count=audit_run.chunk_count or 0,
-                    entity_count=audit_run.entity_count or 0,
-                    triplet_count=audit_run.triplet_count or 0,
-                    fallback_count=audit_run.fallback_count or 0,
-                    repair_count=audit_run.repair_count or 0,
-                    retry_count=audit_run.retry_count or 0,
-                    llm_calls=audit_run.llm_calls or 0,
-                    llm_input_tokens=audit_run.llm_input_tokens or 0,
-                    llm_output_tokens=audit_run.llm_output_tokens or 0
+                    **audit_snapshot,
                 )
                 self.db.add(fail_run)
                 await self.db.commit()

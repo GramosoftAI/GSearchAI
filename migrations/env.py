@@ -37,6 +37,16 @@ from app.modules.chats.models import ChatSession, ChatMessage
 from app.modules.personalities.models import Personality
 from app.modules.connectors.google.models import GmailMessage, GmailSyncState
 from app.modules.connectors.slack.models import SlackConnection, SlackEvent
+from app.modules.database_knowledgebase.models import (
+    DatabaseKnowledgebase,
+    DatabaseSchemaSnapshot,
+    DatabaseSchemaEmbedding,
+    DBSyncCheckpoint,
+    DBSyncRun,
+    DBReconcileStage,
+    DBStructuredRecord,
+    DBDuckDBTable,
+)
 
 target_metadata = Base.metadata
 

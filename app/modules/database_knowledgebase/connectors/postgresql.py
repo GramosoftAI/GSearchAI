@@ -48,29 +48,37 @@ class PostgreSQLConnector(DatabaseConnector):
     async def _get_raw_connection(self) -> asyncpg.Connection:
         """Create a dedicated direct asyncpg connection with configured timeouts."""
         ssl_val = self._resolve_ssl()
+        cfg_timeout = self.config.connection_timeout
+        effective_timeout: Optional[float] = (
+            None if (cfg_timeout is None or cfg_timeout <= 0) else float(cfg_timeout)
+        )
         try:
-            conn = await asyncio.wait_for(
-                asyncpg.connect(
-                    host=self.config.host,
-                    port=self.config.port,
-                    user=self.config.username,
-                    password=self.config.raw_password,
-                    database=self.config.database_name,
-                    ssl=ssl_val,
-                    timeout=self.config.connection_timeout,
-                    command_timeout=self.config.connection_timeout,
-                    server_settings={
-                        "application_name": "GSearchAI_DB_Introspector",
-                        "default_transaction_read_only": "on",
-                    },
-                ),
-                timeout=self.config.connection_timeout + 1.0,
+            connect_coro = asyncpg.connect(
+                host=self.config.host,
+                port=self.config.port,
+                user=self.config.username,
+                password=self.config.raw_password,
+                database=self.config.database_name,
+                ssl=ssl_val,
+                timeout=effective_timeout,
+                command_timeout=effective_timeout,
+                server_settings={
+                    "application_name": "GSearchAI_DB_Introspector",
+                    "default_transaction_read_only": "on",
+                },
             )
+            if effective_timeout is None:
+                conn = await connect_coro
+            else:
+                conn = await asyncio.wait_for(connect_coro, timeout=effective_timeout + 1.0)
             return conn
         except asyncio.TimeoutError as e:
             logger.warning(f"Connection timeout to {self.config.masked_dsn}")
             raise DatabaseTimeoutError(
-                detail=f"Connection to PostgreSQL host '{self.config.host}:{self.config.port}' timed out after {self.config.connection_timeout}s.",
+                detail=(
+                    f"Connection to PostgreSQL host '{self.config.host}:{self.config.port}' timed out after "
+                    f"{cfg_timeout}s. Check VPN/firewall/AWS Security Group access or try SSL Mode = Require / Timeout = 0."
+                ),
                 details={"host": self.config.host, "port": self.config.port},
             ) from e
         except asyncpg.InvalidPasswordError as e:
