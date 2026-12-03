@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request, status, Query, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List, Dict, Any
+import asyncio
 import uuid
 import logging
 from datetime import datetime
@@ -1245,6 +1246,12 @@ async def load_table_into_duckdb(
         return {"success": True, "table": _serialize_duckdb_table(rec), "preview": preview}
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+    except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError) as net_err:
+        logger.warning(f"Source database unreachable while loading DuckDB table: {net_err}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Cannot reach the source database server. Please check network/VPN connectivity, firewall rules, and database host/port.",
+        )
     except Exception as exc:
         logger.error(f"Failed loading table into DuckDB: {exc}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
@@ -1351,6 +1358,13 @@ async def sync_duckdb_table_now(
         return {"success": True, "table": _serialize_duckdb_table(rec), "preview": preview}
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+    except (TimeoutError, asyncio.TimeoutError, ConnectionError, OSError) as net_err:
+        await db.commit()
+        logger.warning(f"Source database unreachable while syncing DuckDB table {table_id}: {net_err}")
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Cannot reach the source database server. Please check network/VPN connectivity, firewall rules, and database host/port.",
+        )
     except Exception as exc:
         await db.commit()
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))

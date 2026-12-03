@@ -262,7 +262,7 @@ class SourceTableExtractor:
         elif cfg.ssl_mode.value == "prefer":
             ssl_val = "prefer"
 
-        timeout = None if (cfg.connection_timeout is None or cfg.connection_timeout <= 0) else float(cfg.connection_timeout)
+        timeout = float(cfg.connection_timeout) if (cfg.connection_timeout is not None and cfg.connection_timeout > 0) else 10.0
         conn = await asyncpg.connect(
             host=cfg.host,
             port=cfg.port,
@@ -360,7 +360,7 @@ class SourceTableExtractor:
         import aiomysql
 
         db_target = schema_name if schema_name and schema_name != "public" else cfg.database_name
-        timeout = None if (cfg.connection_timeout is None or cfg.connection_timeout <= 0) else float(cfg.connection_timeout)
+        timeout = float(cfg.connection_timeout) if (cfg.connection_timeout is not None and cfg.connection_timeout > 0) else 10.0
         conn = await aiomysql.connect(
             host=cfg.host,
             port=cfg.port or 3306,

@@ -963,12 +963,17 @@ async def init_db():
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_chunks_embedding_bge_hnsw ON document_chunks USING hnsw (embedding_bge vector_cosine_ops) WITH (m = 32, ef_construction = 128);"))
 
         async with engine.begin() as conn:
-            # Auto-migrate users columns
+            # Auto-migrate users columns (preferences + OAuth/SSO)
             user_cols = [
                 ("preferred_llm_model", "VARCHAR(255)"),
+                ("auth_provider", "VARCHAR(50) DEFAULT 'local' NOT NULL"),
+                ("google_id", "VARCHAR(255)"),
+                ("picture", "VARCHAR(1024)"),
             ]
             for col_n, col_t in user_cols:
                 await conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_n} {col_t}"))
+            await conn.execute(text("ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL"))
+            await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_id ON users (google_id)"))
 
             # Auto-migrate schema columns for document_ingestion_runs and analytics_query_logs
             dir_cols = [
