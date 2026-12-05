@@ -38,6 +38,7 @@ type SourceItem = {
   line_start?: number;
   line_end?: number;
   supporting_text?: string;
+  supporting_snippets?: string[];
   section?: string;
 };
 
@@ -308,6 +309,117 @@ function deduplicateSources(sources: SourceItem[]): SourceItem[] {
     return true;
   });
 }
+
+const highlightWidgetEvidenceText = (body: string, rawSnippets: Array<string | undefined | null>) => {
+  if (!body) return null;
+  const candidates = new Set<string>();
+  const addCandidate = (raw: string) => {
+    const clean = raw
+      .replace(/\r?\n/g, " ")
+      .replace(/\|+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (clean.length >= 4) candidates.add(clean);
+  };
+
+  for (const s of rawSnippets) {
+    if (!s || typeof s !== "string") continue;
+    addCandidate(s);
+    for (const line of s.split(/\r?\n|(?<=[.!?])\s+/)) {
+      const cleanedLine = line.replace(/^\|+|\|+$/g, "").trim();
+      if (/^[-:\s|]+$/.test(cleanedLine)) continue;
+      if (cleanedLine.includes("|")) {
+        for (const cell of cleanedLine.split("|")) {
+          if (cell.trim().length >= 4) addCandidate(cell);
+        }
+      }
+      addCandidate(cleanedLine);
+    }
+  }
+
+  const phrases = Array.from(candidates).sort((a, b) => b.length - a.length);
+  if (phrases.length === 0) return body;
+
+  const lowerBody = body.toLowerCase();
+  const matches: Array<{ start: number; end: number }> = [];
+
+  for (const phrase of phrases) {
+    const lowerPhrase = phrase.toLowerCase();
+    let pos = 0;
+    while (pos < lowerBody.length) {
+      const idx = lowerBody.indexOf(lowerPhrase, pos);
+      if (idx === -1) break;
+      matches.push({ start: idx, end: idx + phrase.length });
+      pos = idx + phrase.length;
+    }
+
+    const parts = phrase.replace(/[.,;:!?]+$/, "").split(/\s+/).filter(Boolean);
+    if (parts.length >= 2 && parts.length <= 200) {
+      const pattern =
+        "[*_`]{0,3}" +
+        parts
+          .map((p) =>
+            p
+              .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+              .replace(/[-–—]/g, "[-–—]")
+              .replace(/['’]/g, "['’]")
+          )
+          .join("[*_`]{0,3}(?:[,;:|]?\\s+[*_`]{0,3}|\\s*[-–—]\\s*)") +
+        "[*_`]{0,3}";
+      try {
+        const re = new RegExp(pattern, "gi");
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(body)) !== null) {
+          matches.push({ start: m.index, end: m.index + m[0].length });
+        }
+      } catch {
+        // Ignore malformed pattern
+      }
+    }
+  }
+
+  if (matches.length === 0) return body;
+
+  matches.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+  const merged: Array<{ start: number; end: number }> = [];
+  let curr = { ...matches[0] };
+  for (let i = 1; i < matches.length; i++) {
+    if (matches[i].start <= curr.end) {
+      curr.end = Math.max(curr.end, matches[i].end);
+    } else {
+      merged.push(curr);
+      curr = { ...matches[i] };
+    }
+  }
+  merged.push(curr);
+
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+  merged.forEach((range, i) => {
+    if (range.start > cursor) {
+      nodes.push(<span key={`t-${i}`}>{body.slice(cursor, range.start)}</span>);
+    }
+    nodes.push(
+      <mark
+        key={`m-${i}`}
+        style={{
+          background: "rgba(134, 239, 172, 0.85)",
+          color: "#064e3b",
+          fontWeight: 600,
+          padding: "1px 3px",
+          borderRadius: "4px",
+        }}
+      >
+        {body.slice(range.start, range.end)}
+      </mark>
+    );
+    cursor = range.end;
+  });
+  if (cursor < body.length) {
+    nodes.push(<span key="t-end">{body.slice(cursor)}</span>);
+  }
+  return <>{nodes}</>;
+};
 
 const renderBoldText = (text: string, key: any, isUser: boolean) => {
   if (!text) return null;
@@ -3585,7 +3697,20 @@ function WidgetContent() {
                     </div>
                   ) : (
                     <div style={{ whiteSpace: "pre-wrap" }}>
-                      {activeSourceModal.text || activeSourceModal.content || activeSourceModal.page_content || activeSourceModal.snippet || "Cited knowledge base reference used to generate the answer."}
+                      {highlightWidgetEvidenceText(
+                        activeSourceModal.text ||
+                          activeSourceModal.content ||
+                          activeSourceModal.page_content ||
+                          activeSourceModal.snippet ||
+                          "Cited knowledge base reference used to generate the answer.",
+                        [
+                          ...(Array.isArray(activeSourceModal.supporting_snippets)
+                            ? activeSourceModal.supporting_snippets
+                            : []),
+                          activeSourceModal.supporting_text,
+                          activeSourceModal.snippet,
+                        ]
+                      )}
                     </div>
                   )}
                 </div>

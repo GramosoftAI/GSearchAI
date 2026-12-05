@@ -1114,6 +1114,10 @@ export default function DatabaseKnowledgePage() {
   const [duckdbPreviewOffset, setDuckdbPreviewOffset] = useState<number>(0);
   const [duckdbPreviewLimit, setDuckdbPreviewLimit] = useState<number>(25);
   const [duckdbColumnSearch, setDuckdbColumnSearch] = useState<string>("");
+  const [duckdbPriorityFirst, setDuckdbPriorityFirst] = useState<boolean>(true);
+  const [selectedDuckdbRowKey, setSelectedDuckdbRowKey] = useState<string | null>(null);
+  const [selectedDuckdbRowRecord, setSelectedDuckdbRowRecord] = useState<Record<string, any> | null>(null);
+  const [duckdbRowDetailSearch, setDuckdbRowDetailSearch] = useState<string>("");
 
   const fetchSourceTablesAndDuckDB = async (kbId: string) => {
     setDuckdbLoading(true);
@@ -1161,6 +1165,9 @@ export default function DatabaseKnowledgePage() {
         setDuckdbPreview(json);
         setDuckdbPreviewOffset(offset);
         setDuckdbPreviewLimit(limit);
+        setSelectedDuckdbRowKey(null);
+        setSelectedDuckdbRowRecord(null);
+        setDuckdbRowDetailSearch("");
       }
     } catch (err) {
       console.error("Failed loading DuckDB preview:", err);
@@ -5543,16 +5550,53 @@ export default function DatabaseKnowledgePage() {
                         </Card>
 
                         {duckdbPreview && (() => {
-                          const priorityColSet = new Set(["action_taken_resolution", "subject", "description", "description_plain_text", "ticket_num", "ticket_code"]);
+                          const priorityColOrder = [
+                            "ticket_num",
+                            "ticket_code",
+                            "subject",
+                            "status_code",
+                            "action_taken_resolution",
+                            "description",
+                            "description_plain_text",
+                            "desc_text",
+                          ];
+                          const priorityColSet = new Set([
+                            "action_taken_resolution",
+                            "subject",
+                            "description",
+                            "description_plain_text",
+                            "desc_text",
+                            "ticket_num",
+                            "ticket_code",
+                          ]);
                           const colSearchQ = duckdbColumnSearch.trim().toLowerCase();
-                          const filteredCols = colSearchQ
+                          const matchedCols = colSearchQ
                             ? duckdbPreview.columns.filter(
                                 (c) =>
                                   c.name.toLowerCase().includes(colSearchQ) ||
                                   c.type.toLowerCase().includes(colSearchQ)
                               )
                             : duckdbPreview.columns;
+                          const filteredCols = duckdbPriorityFirst
+                            ? [...matchedCols].sort((a, b) => {
+                                const aPri = priorityColSet.has(a.name.toLowerCase());
+                                const bPri = priorityColSet.has(b.name.toLowerCase());
+                                if (aPri && !bPri) return -1;
+                                if (!aPri && bPri) return 1;
+                                if (aPri && bPri) {
+                                  const ai = priorityColOrder.indexOf(a.name.toLowerCase());
+                                  const bi = priorityColOrder.indexOf(b.name.toLowerCase());
+                                  if (ai !== -1 && bi !== -1) return ai - bi;
+                                }
+                                return 0;
+                              })
+                            : matchedCols;
                           const currentPage = Math.floor(duckdbPreviewOffset / duckdbPreviewLimit) + 1;
+                          const previewRowsWithKey = duckdbPreview.sample_rows.map((r, i) => ({
+                            ...r,
+                            __previewRowIndex: duckdbPreview.offset + i + 1,
+                            __previewRowKey: `${duckdbPreview.offset + i}:${String(r.id ?? r.ticket_num ?? "")}`,
+                          }));
 
                           return (
                             <Card
@@ -5578,7 +5622,7 @@ export default function DatabaseKnowledgePage() {
                                 <Spin />
                               ) : (
                                 <div className="flex flex-col gap-4">
-                                  {/* Column Search + Filter Bar */}
+                                  {/* Column Search + Priority First Toggle */}
                                   <div className="flex flex-wrap items-center justify-between gap-3">
                                     <Input
                                       prefix={<SearchOutlined style={{ color: "#94a3b8" }} />}
@@ -5588,14 +5632,24 @@ export default function DatabaseKnowledgePage() {
                                       onChange={(e) => setDuckdbColumnSearch(e.target.value)}
                                       style={{ maxWidth: 480 }}
                                     />
-                                    <span className="text-xs font-semibold text-slate-600">
-                                      Showing {filteredCols.length} of {duckdbPreview.columns.length} columns
-                                    </span>
+                                    <Space size="middle" wrap>
+                                      <label className="flex items-center gap-2 text-xs font-semibold text-teal-800 cursor-pointer select-none">
+                                        <Switch
+                                          size="small"
+                                          checked={duckdbPriorityFirst}
+                                          onChange={(checked) => setDuckdbPriorityFirst(checked)}
+                                        />
+                                        <span>★ Priority Columns First</span>
+                                      </label>
+                                      <span className="text-xs font-semibold text-slate-600">
+                                        Showing {filteredCols.length} of {duckdbPreview.columns.length} columns
+                                      </span>
+                                    </Space>
                                   </div>
 
                                   <div>
                                     <Text strong className="text-xs text-slate-600 block mb-2">
-                                      Loaded Schema & Data Types (Critical ticket fields highlighted in teal)
+                                      Loaded Schema & Data Types (Critical ticket fields highlighted in teal — click a field to filter)
                                     </Text>
                                     <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto p-2 rounded-lg bg-slate-50 border border-slate-200">
                                       {filteredCols.map((c) => {
@@ -5604,10 +5658,17 @@ export default function DatabaseKnowledgePage() {
                                           <Tag
                                             key={c.name}
                                             color={isPriority ? "teal" : "cyan"}
+                                            onClick={() =>
+                                              setDuckdbColumnSearch((prev) =>
+                                                prev.toLowerCase() === c.name.toLowerCase() ? "" : c.name
+                                              )
+                                            }
                                             style={{
+                                              cursor: "pointer",
                                               fontSize: 11,
                                               fontFamily: "ui-monospace, monospace",
                                               fontWeight: isPriority ? 700 : 500,
+                                              border: isPriority ? "1px solid #0d9488" : undefined,
                                             }}
                                           >
                                             {isPriority ? "★ " : ""}
@@ -5623,9 +5684,14 @@ export default function DatabaseKnowledgePage() {
 
                                   <div>
                                     <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                                      <Text strong className="text-xs text-slate-600">
-                                        Records ({duckdbPreview.total_rows === 0 ? 0 : duckdbPreview.offset + 1}–{Math.min(duckdbPreview.offset + duckdbPreview.sample_rows.length, duckdbPreview.total_rows)} of {duckdbPreview.total_rows.toLocaleString()} total records)
-                                      </Text>
+                                      <Space size="small" wrap>
+                                        <Text strong className="text-xs text-slate-600">
+                                          Records ({duckdbPreview.total_rows === 0 ? 0 : duckdbPreview.offset + 1}–{Math.min(duckdbPreview.offset + duckdbPreview.sample_rows.length, duckdbPreview.total_rows)} of {duckdbPreview.total_rows.toLocaleString()} total records)
+                                        </Text>
+                                        <Tag color="default" style={{ fontSize: 11 }}>
+                                          Click any row to highlight &amp; view all {duckdbPreview.columns.length} columns
+                                        </Tag>
+                                      </Space>
                                       <Pagination
                                         size="small"
                                         current={currentPage}
@@ -5649,31 +5715,96 @@ export default function DatabaseKnowledgePage() {
                                         size="small"
                                         pagination={false}
                                         rowKey={(rec) => String((rec as Record<string, unknown>).__previewRowKey)}
-                                        dataSource={duckdbPreview.sample_rows.map((r, i) => ({
-                                          ...r,
-                                          __previewRowKey: `${duckdbPreview.offset + i}:${String(r.id ?? r.ticket_num ?? "")}`,
-                                        }))}
+                                        dataSource={previewRowsWithKey}
                                         scroll={{ x: "max-content" }}
+                                        onRow={(record) => {
+                                          const rk = String((record as Record<string, unknown>).__previewRowKey);
+                                          const isRowSelected = selectedDuckdbRowKey === rk;
+                                          return {
+                                            onClick: () => {
+                                              if (isRowSelected) {
+                                                setSelectedDuckdbRowKey(null);
+                                                setSelectedDuckdbRowRecord(null);
+                                              } else {
+                                                setSelectedDuckdbRowKey(rk);
+                                                setSelectedDuckdbRowRecord(record as Record<string, any>);
+                                              }
+                                            },
+                                            style: {
+                                              cursor: "pointer",
+                                              backgroundColor: isRowSelected ? "#ccfbf1" : undefined,
+                                              boxShadow: isRowSelected
+                                                ? "inset 0 2px 0 #0d9488, inset 0 -2px 0 #0d9488"
+                                                : undefined,
+                                            },
+                                          };
+                                        }}
                                         columns={filteredCols.map((c) => {
                                           const isPriority = priorityColSet.has(c.name.toLowerCase());
                                           return {
                                             title: (
                                               <div className="text-[11px] font-mono">
-                                                <div className={isPriority ? "text-teal-700 font-bold" : ""}>
-                                                  {isPriority ? "★ " : ""}
-                                                  {c.name}
+                                                <div className="flex items-center gap-1.5">
+                                                  <span className={isPriority ? "text-teal-900 font-extrabold" : "text-slate-800 font-semibold"}>
+                                                    {isPriority ? "★ " : ""}
+                                                    {c.name}
+                                                  </span>
+                                                  {isPriority && (
+                                                    <span className="px-1.5 py-0.2 rounded bg-teal-600 text-white text-[9px] font-bold tracking-wide">
+                                                      PRIORITY
+                                                    </span>
+                                                  )}
                                                 </div>
-                                                <div className="text-[9px] text-teal-700 font-normal">{c.type}</div>
+                                                <div className={`text-[9px] font-normal mt-0.5 ${isPriority ? "text-teal-800 font-semibold" : "text-slate-500"}`}>
+                                                  {c.type}
+                                                </div>
                                               </div>
                                             ),
                                             dataIndex: c.name,
                                             key: c.name,
-                                            width: isPriority ? 260 : 180,
+                                            width: isPriority ? 280 : 180,
+                                            onHeaderCell: () => ({
+                                              style: isPriority
+                                                ? {
+                                                    backgroundColor: "#d9f5ef",
+                                                    borderBottom: "2px solid #0d9488",
+                                                    borderLeft: "1px solid #99f6e4",
+                                                    borderRight: "1px solid #99f6e4",
+                                                  }
+                                                : undefined,
+                                            }),
+                                            onCell: (record: Record<string, any>) => {
+                                              const isRowSelected =
+                                                selectedDuckdbRowKey !== null &&
+                                                String(record.__previewRowKey) === selectedDuckdbRowKey;
+                                              if (isRowSelected) {
+                                                return {
+                                                  style: {
+                                                    backgroundColor: isPriority ? "#b5f0e5" : "#ccfbf1",
+                                                    borderTop: "2px solid #0d9488",
+                                                    borderBottom: "2px solid #0d9488",
+                                                    fontWeight: 600,
+                                                  },
+                                                };
+                                              }
+                                              return {
+                                                style: isPriority
+                                                  ? {
+                                                      backgroundColor: "#f0fdfa",
+                                                      borderLeft: "1px solid #ccfbf1",
+                                                      borderRight: "1px solid #ccfbf1",
+                                                    }
+                                                  : undefined,
+                                              };
+                                            },
                                             render: (val: any) =>
                                               val === null || val === undefined ? (
                                                 <Tag color="default" style={{ fontSize: 10 }}>NULL</Tag>
                                               ) : (
-                                                <span className="text-xs font-mono break-all line-clamp-3" title={String(val)}>
+                                                <span
+                                                  className={`text-xs font-mono break-all line-clamp-3 ${isPriority ? "text-slate-900 font-medium" : "text-slate-700"}`}
+                                                  title={String(val)}
+                                                >
                                                   {String(val)}
                                                 </span>
                                               ),
@@ -5682,6 +5813,177 @@ export default function DatabaseKnowledgePage() {
                                       />
                                     </div>
                                   </div>
+
+                                  {/* Expanded Full-Row View for Selected Record */}
+                                  {selectedDuckdbRowRecord && (() => {
+                                    const rowSearchQ = duckdbRowDetailSearch.trim().toLowerCase();
+                                    const priorityDetailsCols = filteredCols.filter((c) =>
+                                      priorityColSet.has(c.name.toLowerCase())
+                                    );
+                                    const detailCols = duckdbPreview.columns.filter(
+                                      (c) =>
+                                        !rowSearchQ ||
+                                        c.name.toLowerCase().includes(rowSearchQ) ||
+                                        c.type.toLowerCase().includes(rowSearchQ) ||
+                                        String(selectedDuckdbRowRecord[c.name] ?? "").toLowerCase().includes(rowSearchQ)
+                                    );
+                                    const rowNum = selectedDuckdbRowRecord.__previewRowIndex;
+                                    const refTicket =
+                                      selectedDuckdbRowRecord.ticket_num ||
+                                      selectedDuckdbRowRecord.ticket_code ||
+                                      selectedDuckdbRowRecord.id;
+
+                                    const formatFullValue = (v: any) => {
+                                      if (v === null || v === undefined || v === "") return null;
+                                      if (typeof v === "object") {
+                                        try {
+                                          return JSON.stringify(v, null, 2);
+                                        } catch {
+                                          return String(v);
+                                        }
+                                      }
+                                      return String(v);
+                                    };
+
+                                    return (
+                                      <Card
+                                        size="small"
+                                        style={{
+                                          borderRadius: 12,
+                                          borderColor: "#0d9488",
+                                          backgroundColor: "#f8fffd",
+                                        }}
+                                        title={
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <Space wrap>
+                                              <Tag color="teal" style={{ fontWeight: 700, fontSize: 12 }}>
+                                                Selected Row #{rowNum}
+                                              </Tag>
+                                              {refTicket && (
+                                                <span className="font-mono font-bold text-slate-800 text-xs">
+                                                  {String(refTicket)}
+                                                </span>
+                                              )}
+                                              <span className="text-xs text-slate-500">
+                                                — Full Record View ({duckdbPreview.columns.length} columns)
+                                              </span>
+                                            </Space>
+                                            <Space wrap>
+                                              <Input
+                                                size="small"
+                                                prefix={<SearchOutlined style={{ color: "#94a3b8" }} />}
+                                                allowClear
+                                                placeholder="Filter fields or values in this row..."
+                                                value={duckdbRowDetailSearch}
+                                                onChange={(e) => setDuckdbRowDetailSearch(e.target.value)}
+                                                style={{ width: 250 }}
+                                              />
+                                              <Button
+                                                size="small"
+                                                onClick={() => {
+                                                  setSelectedDuckdbRowKey(null);
+                                                  setSelectedDuckdbRowRecord(null);
+                                                  setDuckdbRowDetailSearch("");
+                                                }}
+                                              >
+                                                Close Expanded View
+                                              </Button>
+                                            </Space>
+                                          </div>
+                                        }
+                                      >
+                                        <div className="flex flex-col gap-4">
+                                          {!rowSearchQ && priorityDetailsCols.length > 0 && (
+                                            <div>
+                                              <Text strong className="text-xs text-teal-900 block mb-2">
+                                                ★ Priority Columns Summary
+                                              </Text>
+                                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                                {priorityDetailsCols.map((c) => {
+                                                  const fullVal = formatFullValue(selectedDuckdbRowRecord[c.name]);
+                                                  return (
+                                                    <div
+                                                      key={c.name}
+                                                      className="p-2.5 rounded-lg border border-teal-200 bg-white shadow-xs"
+                                                    >
+                                                      <div className="flex items-center justify-between gap-2 mb-1">
+                                                        <span className="text-xs font-mono font-bold text-teal-800">
+                                                          ★ {c.name}
+                                                        </span>
+                                                        <Tag color="teal" style={{ fontSize: 10, margin: 0 }}>
+                                                          {c.type}
+                                                        </Tag>
+                                                      </div>
+                                                      {fullVal === null ? (
+                                                        <Tag color="default" style={{ fontSize: 10 }}>NULL</Tag>
+                                                      ) : (
+                                                        <div className="text-xs font-mono text-slate-800 whitespace-pre-wrap break-words max-h-40 overflow-y-auto">
+                                                          {fullVal}
+                                                        </div>
+                                                      )}
+                                                    </div>
+                                                  );
+                                                })}
+                                              </div>
+                                            </div>
+                                          )}
+
+                                          <div>
+                                            <Text strong className="text-xs text-slate-700 block mb-2">
+                                              All Columns &amp; Values ({detailCols.length} of {duckdbPreview.columns.length} fields)
+                                            </Text>
+                                            <div className="max-h-[420px] overflow-y-auto border border-slate-200 rounded-lg bg-white divide-y divide-slate-100">
+                                              {detailCols.map((c) => {
+                                                const isPriority = priorityColSet.has(c.name.toLowerCase());
+                                                const fullVal = formatFullValue(selectedDuckdbRowRecord[c.name]);
+                                                return (
+                                                  <div
+                                                    key={c.name}
+                                                    className={`grid grid-cols-1 sm:grid-cols-12 gap-2 px-3 py-2 text-xs ${
+                                                      isPriority ? "bg-teal-50/70" : ""
+                                                    }`}
+                                                  >
+                                                    <div className="sm:col-span-4 flex items-start justify-between gap-2">
+                                                      <span
+                                                        className={`font-mono break-all ${
+                                                          isPriority
+                                                            ? "text-teal-900 font-bold"
+                                                            : "text-slate-700 font-semibold"
+                                                        }`}
+                                                      >
+                                                        {isPriority ? "★ " : ""}
+                                                        {c.name}
+                                                      </span>
+                                                      <Tag
+                                                        color={isPriority ? "teal" : "default"}
+                                                        style={{ fontSize: 10, flexShrink: 0 }}
+                                                      >
+                                                        {c.type}
+                                                      </Tag>
+                                                    </div>
+                                                    <div className="sm:col-span-8">
+                                                      {fullVal === null ? (
+                                                        <Tag color="default" style={{ fontSize: 10 }}>NULL</Tag>
+                                                      ) : (
+                                                        <div className="font-mono text-slate-800 whitespace-pre-wrap break-words">
+                                                          {fullVal}
+                                                        </div>
+                                                      )}
+                                                    </div>
+                                                  </div>
+                                                );
+                                              })}
+                                              {detailCols.length === 0 && (
+                                                <div className="p-4 text-center text-xs text-slate-400 italic">
+                                                  No fields or values match &quot;{duckdbRowDetailSearch}&quot;
+                                                </div>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </div>
+                                      </Card>
+                                    );
+                                  })()}
                                 </div>
                               )}
                             </Card>

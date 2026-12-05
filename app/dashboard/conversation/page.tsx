@@ -20,6 +20,8 @@ import {
   FiCheckCircle,
   FiLayers,
   FiList,
+  FiChevronRight,
+  FiChevronDown,
 } from "react-icons/fi";
 import { MdBarChart as MdBarChartIcon } from "react-icons/md";
 import { PiGraphLight } from "react-icons/pi";
@@ -1005,7 +1007,17 @@ function cleanEvidenceUnit(text: string): string {
   return text
     .split(/[\r\n]+/)
     .map(l => l.trim())
-    .filter(l => l && l !== "---" && !/^(topic|section|source file|document [^:]+):\s*/i.test(l))
+    .filter(l => {
+      if (!l || l === "---" || /^(topic|section|source file|document [^:]+):\s*/i.test(l)) return false;
+      if (l.includes("|") && /^[|\-:\s]+$/.test(l)) return false;
+      return true;
+    })
+    .map(l => {
+      if (l.includes("|")) {
+        return l.replace(/^\|+|\|+$/g, "").split("|").map(c => c.trim()).filter(Boolean).join(" ");
+      }
+      return l;
+    })
     .join(" ")
     .replace(/\*\*([^*]+)\*\*/g, "$1")
     .replace(/__([^_]+)__/g, "$1")
@@ -1155,7 +1167,19 @@ function filterGroundedSources(sources: SourceMetadata[], responseContent?: stri
 
   const scored: ScoredEntry[] = [];
   for (const src of sources) {
-    const body = src.text || src.supporting_text || src.snippet || "";
+    const isTicket = src.source_type === "database_record" || src.source_type === "duckdb_table" || Boolean(src.ticket_num);
+    const body = isTicket
+      ? [
+          src.ticket_num,
+          src.subject,
+          src.cleaned_description,
+          src.action_taken_resolution,
+          src.supporting_text,
+          src.snippet,
+        ]
+          .filter(Boolean)
+          .join(" ")
+      : src.text || src.supporting_text || src.snippet || "";
     const units = extractCandidateUnits(body);
     let totalScore = 0;
     const coveredTokens = new Set<string>();
@@ -1244,11 +1268,32 @@ function extractEvidencePhrases(
     if (cleaned.length < 4 || cleaned === "...") return;
     if (!hasAnswer) {
       phraseSet.add(cleaned);
+      if (candidate.includes("|")) {
+        candidate
+          .replace(/^\|+|\|+$/g, "")
+          .split("|")
+          .map(c => cleanEvidenceUnit(c))
+          .filter(c => c.length >= 3 && !/^[|\-:\s]+$/.test(c))
+          .forEach(c => phraseSet.add(c));
+      }
       return;
     }
     const check = scoreUnitAgainstReference(cleaned, refNorm, refTokens, refBigrams);
     if (check.matched) {
       phraseSet.add(cleaned);
+      if (candidate.includes("|")) {
+        candidate
+          .replace(/^\|+|\|+$/g, "")
+          .split("|")
+          .map(c => cleanEvidenceUnit(c))
+          .filter(c => c.length >= 3 && !/^[|\-:\s]+$/.test(c))
+          .forEach(c => {
+            const cellToks = tokenizeEvidence(c);
+            if (cellToks.some(t => refTokens.has(t))) {
+              phraseSet.add(c);
+            }
+          });
+      }
     }
   };
 
@@ -1346,13 +1391,17 @@ function highlightDocumentParagraph(
     if (parts.length >= 2 && parts.length <= 200) {
       let pattern = "[*_`]{0,3}";
       for (let i = 0; i < parts.length; i++) {
-        const esc = parts[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const esc = parts[i]
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+          .replace(/[-–—]/g, "[-–—]")
+          .replace(/['’]/g, "['’]");
         if (i === 0) {
           pattern += esc;
         } else if (parts[i] === "/" || parts[i - 1] === "/") {
           pattern += `[*_\`]{0,3}\\s*[*_\`]{0,3}${esc}`;
         } else {
-          pattern += `[*_\`]{0,3}\\s+[*_\`]{0,3}${esc}`;
+          pattern += `[*_\`]{0,3}(?:[,;:]?\\s+[*_\`]{0,3}|\\s*[-–—]\\s*)`;
+          pattern += esc;
         }
       }
       pattern += "[*_`]{0,3}";
@@ -1364,6 +1413,32 @@ function highlightDocumentParagraph(
         }
       } catch {
         // ignore regex errors
+      }
+    }
+  }
+
+  // Fallback for primary evidence paragraph if minor formatting/line wrapping stopped regex hits
+  if (matches.length === 0 && assignScrollTarget && text.trim().length >= 8) {
+    const targetRef = targetPhrases.join(" ");
+    const refNorm = normalizeEvidenceForMatch(targetRef);
+    const refTokList = tokenizeEvidence(targetRef);
+    const refTokSet = new Set(refTokList);
+    const refBigrams = extractEvidenceBigrams(refTokList);
+    const sents = text.split(/(?<=[.!?])\s+|\n+/).map(s => s.trim()).filter(s => s.length >= 8);
+    let bestSent = "";
+    let bestScore = 0;
+    for (const sent of sents) {
+      const sc = scoreUnitAgainstReference(sent, refNorm, refTokSet, refBigrams);
+      if (sc.matched && sc.score > bestScore) {
+        bestScore = sc.score;
+        bestSent = sent;
+      }
+    }
+    const chosen = bestSent || sents[0] || "";
+    if (chosen) {
+      const idx = lowerText.indexOf(chosen.toLowerCase());
+      if (idx !== -1) {
+        matches.push({ start: idx, end: idx + chosen.length });
       }
     }
   }
@@ -1544,6 +1619,306 @@ const TicketEvidenceCard = ({ source }: { source: SourceMetadata }) => {
   );
 };
 
+function extractRelatedTicketViewData(
+  content: string,
+  rawSources?: SourceMetadata[]
+): { mainContent: string; relatedTickets: SourceMetadata[] } {
+  const safeContent = content || "";
+  const sourceList = Array.isArray(rawSources) ? rawSources : [];
+
+  const ticketMap = new Map<string, SourceMetadata>();
+  for (const src of sourceList) {
+    const tnum = String(src?.ticket_num || "").trim();
+    const isTicket =
+      Boolean(tnum) &&
+      (src?.source_type === "database_record" ||
+        src?.source_type === "duckdb_table" ||
+        src?.subject !== undefined ||
+        src?.cleaned_description !== undefined ||
+        src?.action_taken_resolution !== undefined);
+    if (isTicket) {
+      const key = tnum.toUpperCase();
+      if (!ticketMap.has(key)) {
+        ticketMap.set(key, src);
+      }
+    }
+  }
+
+  if (ticketMap.size === 0) {
+    return { mainContent: safeContent, relatedTickets: [] };
+  }
+
+  const refMatch = safeContent.match(
+    /(?:\*\*)?Reference Ticket(?:\*\*)?:\s*(?:\*\*)?([A-Za-z]+-\d+|[A-Za-z0-9_-]{4,})(?:\*\*)?/i
+  );
+  const explicitPrimary = refMatch ? refMatch[1].trim().toUpperCase() : null;
+
+  const relatedHeaderRegex =
+    /(?:^|\n)\s*(?:#{1,4}\s*|\*\*)?Related\s+(?:Matching\s+)?Tickets:?(?:\*\*)?\s*(?:\n|$)/i;
+  const headerMatch = safeContent.match(relatedHeaderRegex);
+  const anyTicketMentionedInContent =
+    Boolean(explicitPrimary) ||
+    Boolean(headerMatch) ||
+    /\b(?:INC|SR|CHG|PRB)-\d+\b/i.test(safeContent);
+
+  // Strict source separation: when the AI answer came purely from PDFs/documents and mentions
+  // no tickets at all, never show spurious Related Matching Tickets dropdowns.
+  if (!anyTicketMentionedInContent) {
+    return { mainContent: safeContent, relatedTickets: [] };
+  }
+
+  let mainContent = safeContent;
+  const orderedRelated: SourceMetadata[] = [];
+  const seenKeys = new Set<string>();
+
+  if (headerMatch && headerMatch.index !== undefined) {
+    const headerStart = headerMatch.index;
+    const beforeSection = safeContent.slice(0, headerStart).trimEnd();
+    const afterHeader = safeContent.slice(headerStart);
+
+    const mentionedIds = Array.from(
+      afterHeader.matchAll(/\b((?:INC|SR|CHG|PRB)-\d+)\b/gi)
+    ).map((m) => m[1].toUpperCase());
+
+    for (const tid of mentionedIds) {
+      if (tid === explicitPrimary) continue;
+      const found = ticketMap.get(tid);
+      if (found && !seenKeys.has(tid)) {
+        seenKeys.add(tid);
+        orderedRelated.push(found);
+      }
+    }
+
+    // Include any additional DB ticket citations beyond the primary reference ticket
+    for (const [key, ticket] of ticketMap.entries()) {
+      if (key === explicitPrimary || (!explicitPrimary && ticketMap.size > 1 && orderedRelated.length === 0 && key === Array.from(ticketMap.keys())[0])) {
+        continue;
+      }
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        orderedRelated.push(ticket);
+      }
+    }
+
+    if (orderedRelated.length > 0) {
+      mainContent = beforeSection;
+    }
+  } else {
+    const allKeys = Array.from(ticketMap.keys());
+    const primaryKey = explicitPrimary && ticketMap.has(explicitPrimary) ? explicitPrimary : allKeys[0];
+    for (const key of allKeys) {
+      if (key !== primaryKey && !seenKeys.has(key)) {
+        seenKeys.add(key);
+        orderedRelated.push(ticketMap.get(key)!);
+      }
+    }
+  }
+
+  return { mainContent, relatedTickets: orderedRelated };
+}
+
+const getTicketStatusBadgeMeta = (ticket: SourceMetadata) => {
+  const rawMapped = String(ticket.mapped_status || "").trim();
+  const state = String(ticket.effective_state || "").toUpperCase();
+  const statusCode = String(ticket.status_code || "").trim();
+  const label = rawMapped || statusCode || "Unknown";
+  const low = label.toLowerCase();
+
+  if (low === "resolved" || low === "closed" || state === "VERIFIED_RESOLVED") {
+    return {
+      label,
+      cls: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/60",
+    };
+  }
+  if (low.includes("progress") || state === "IN_PROGRESS") {
+    return {
+      label,
+      cls: "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800/60",
+    };
+  }
+  if (low.includes("disputed") || low.includes("pending") || state === "DISPUTED_PENDING") {
+    return {
+      label,
+      cls: "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60",
+    };
+  }
+  return {
+    label,
+    cls: "bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800/70 dark:text-slate-300 dark:border-slate-700",
+  };
+};
+
+const RelatedMatchingTicketsSection = ({ tickets }: { tickets: SourceMetadata[] }) => {
+  const [sectionOpen, setSectionOpen] = useState(false);
+  const [expandedTickets, setExpandedTickets] = useState<Record<string, boolean>>({});
+
+  if (!tickets || tickets.length === 0) return null;
+
+  const toggleTicket = (ticketKey: string) => {
+    setExpandedTickets((prev) => ({
+      ...prev,
+      [ticketKey]: !prev[ticketKey],
+    }));
+  };
+
+  return (
+    <div className="mt-3 pt-2.5 border-t border-[var(--app-border)]/50">
+      <button
+        type="button"
+        aria-expanded={sectionOpen}
+        onClick={() => setSectionOpen((prev) => !prev)}
+        className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-[var(--app-border)]/70 bg-[var(--app-surface)]/80 hover:border-[#0fb5a1]/70 hover:bg-[#0fb5a1]/5 transition-all cursor-pointer text-left"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {sectionOpen ? (
+            <FiChevronDown className="w-4 h-4 text-[#0fb5a1] shrink-0" />
+          ) : (
+            <FiChevronRight className="w-4 h-4 text-[#0fb5a1] shrink-0" />
+          )}
+          <span className="text-xs font-extrabold text-[var(--app-text)]">
+            Related Matching Tickets
+          </span>
+          <span className="px-2 py-0.5 rounded-full bg-[#0fb5a1]/15 text-[#0f766e] dark:text-[#34d399] text-[10px] font-bold">
+            {tickets.length}
+          </span>
+          {!sectionOpen && (
+            <span className="text-[11px] text-[var(--app-text-muted)] truncate hidden sm:inline">
+              ({tickets.map((t) => t.ticket_num || t.source).join(", ")})
+            </span>
+          )}
+        </div>
+        <span className="text-[11px] font-semibold text-[#0fb5a1] shrink-0">
+          {sectionOpen ? "Hide" : "Show"}
+        </span>
+      </button>
+
+      {sectionOpen && (
+        <div className="mt-2 flex flex-col gap-2">
+          {tickets.map((ticket, idx) => {
+            const tKey = String(ticket.ticket_num || ticket.id || idx);
+            const isTicketOpen = !!expandedTickets[tKey];
+            const statusMeta = getTicketStatusBadgeMeta(ticket);
+            const subjectVal = ticket.subject?.trim() || "Not available";
+            const descriptionVal = ticket.cleaned_description?.trim() || "Not available";
+            const resolutionVal = ticket.action_taken_resolution?.trim() || "No resolution recorded";
+
+            return (
+              <div
+                key={tKey}
+                className="rounded-xl border border-[var(--app-border)]/70 bg-[var(--app-surface)] overflow-hidden transition-all"
+              >
+                <button
+                  type="button"
+                  aria-expanded={isTicketOpen}
+                  onClick={() => toggleTicket(tKey)}
+                  className="w-full flex items-center justify-between gap-2 px-3 py-2 hover:bg-[var(--app-surface-muted)]/70 transition-colors cursor-pointer text-left"
+                >
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    {isTicketOpen ? (
+                      <FiChevronDown className="w-3.5 h-3.5 text-[#0fb5a1] shrink-0" />
+                    ) : (
+                      <FiChevronRight className="w-3.5 h-3.5 text-[var(--app-text-soft)] shrink-0" />
+                    )}
+                    <span className="px-2 py-0.5 rounded-md bg-[#0fb5a1]/12 text-[#0f766e] dark:text-[#34d399] font-mono text-xs font-extrabold">
+                      {ticket.ticket_num || ticket.source}
+                    </span>
+                    <span className="text-[var(--app-text-soft)] text-xs">—</span>
+                    <span className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${statusMeta.cls}`}>
+                      {statusMeta.label}
+                    </span>
+                  </div>
+                  <span className="text-[10px] font-semibold text-[var(--app-text-muted)] shrink-0">
+                    {isTicketOpen ? "Collapse" : "Details"}
+                  </span>
+                </button>
+
+                {isTicketOpen && (
+                  <div className="px-3.5 py-3 border-t border-[var(--app-border)]/50 bg-[var(--app-surface-muted)]/40 flex flex-col gap-2 text-xs">
+                    <div>
+                      <span className="font-bold text-[var(--app-text)]">Subject: </span>
+                      <span className="text-[var(--app-text)]">{subjectVal}</span>
+                    </div>
+                    <div>
+                      <span className="font-bold text-[var(--app-text)]">Description: </span>
+                      <span className="text-[var(--app-text)] whitespace-pre-wrap break-words">
+                        {descriptionVal}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="font-bold text-[var(--app-text)]">Action Taken / Resolution: </span>
+                      <span
+                        className={
+                          ticket.action_taken_resolution?.trim()
+                            ? "text-[#0f766e] dark:text-[#34d399] font-semibold whitespace-pre-wrap break-words"
+                            : "text-[var(--app-text-muted)] italic"
+                        }
+                      >
+                        {resolutionVal}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
+
+function isDocumentTableRowMatch(
+  rowCells: string[],
+  phrases: string[],
+  answerUnits: string[]
+): boolean {
+  const rowText = cleanEvidenceUnit(rowCells.join(" "));
+  const rowNorm = normalizeEvidenceForMatch(rowText);
+  if (rowNorm.length < 3) return false;
+
+  // 1. Direct normalized phrase containment (either phrase inside row or row inside longer phrase)
+  for (const phrase of phrases) {
+    const pNorm = normalizeEvidenceForMatch(phrase);
+    if (pNorm.length >= 4 && (rowNorm.includes(pNorm) || (pNorm.length >= 10 && pNorm.includes(rowNorm)))) {
+      return true;
+    }
+  }
+
+  // 2. Token + numeric consistency against multi-word phrases and response units
+  const rowTokens = tokenizeEvidence(rowText);
+  if (rowTokens.length === 0) return false;
+  const rowNums: string[] = Array.from(rowText.match(/\d+(?:[.,]\d+)?/g) || []);
+
+  const candidates = [...phrases, ...answerUnits];
+  for (const cand of candidates) {
+    const cClean = cleanEvidenceUnit(cand);
+    const cTokens = tokenizeEvidence(cClean);
+    if (cTokens.length < 2) continue;
+
+    const cNorm = normalizeEvidenceForMatch(cClean);
+    const cTokSet = new Set(cTokens);
+    const cBigrams = extractEvidenceBigrams(cTokens);
+    const sc = scoreUnitAgainstReference(rowText, cNorm, cTokSet, cBigrams);
+    if (!sc.matched) continue;
+
+    // Guard numeric table rows so rows with conflicting numbers don't cross-match
+    if (rowNums.length > 0) {
+      const cNums: string[] = Array.from(cClean.match(/\d+(?:[.,]\d+)?/g) || []);
+      if (cNums.length > 0) {
+        const numOverlap = rowNums.filter(n => cNums.includes(n)).length;
+        const requiredNums = rowNums.length >= 2 ? 2 : 1;
+        if (numOverlap < requiredNums) continue;
+      }
+    }
+
+    if (sc.score >= 2.0 || (sc.overlapBigrams.size >= 1 && sc.overlapTokens.size >= 2)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 const GroundedEvidenceDocumentViewer = ({
   parsedContent,
   source,
@@ -1580,6 +1955,10 @@ const GroundedEvidenceDocumentViewer = ({
     return groundedSources[0] || source;
   }, [source, groundedSources]);
 
+  const answerUnits = React.useMemo(() => {
+    return responseContent ? splitAnswerUnits(responseContent) : [];
+  }, [responseContent]);
+
   const primaryPhrases = React.useMemo(() => {
     return extractEvidencePhrases(primarySource, primarySource ? [primarySource] : [], false, responseContent);
   }, [primarySource, responseContent]);
@@ -1587,6 +1966,17 @@ const GroundedEvidenceDocumentViewer = ({
   const targetPhrases = React.useMemo(() => {
     return extractEvidencePhrases(primarySource, groundedSources, isAllMode, responseContent);
   }, [primarySource, groundedSources, isAllMode, responseContent]);
+
+  const groundedCellMatcher = React.useMemo(() => {
+    const combined = `${targetPhrases.join(" ")} ${responseContent || ""}`;
+    const refTokens = tokenizeEvidence(combined);
+    return {
+      refNorm: normalizeEvidenceForMatch(combined),
+      refTokSet: new Set(refTokens),
+      refBigrams: extractEvidenceBigrams(refTokens),
+      refNumSet: new Set(combined.match(/\d+(?:[.,]\d+)?/g) || []),
+    };
+  }, [targetPhrases, responseContent]);
 
   const documentData = React.useMemo(() => {
     let content = (parsedContent || "").trim();
@@ -1717,6 +2107,20 @@ const GroundedEvidenceDocumentViewer = ({
           hitCount++;
         }
       }
+      if (block.type === "table") {
+        const tbl = parseMarkdownTable(block.text);
+        if (tbl) {
+          let matchedRows = 0;
+          for (const row of tbl.rows) {
+            if (isDocumentTableRowMatch(row, phrasesToCheck, answerUnits)) {
+              matchedRows++;
+            }
+          }
+          if (matchedRows > 0) {
+            hitCount += matchedRows * 15;
+          }
+        }
+      }
       if (hitCount > 0) {
         const inTargetSection =
           primarySectionNorm.length >= 4 &&
@@ -1731,7 +2135,7 @@ const GroundedEvidenceDocumentViewer = ({
     });
 
     return bestIdx;
-  }, [documentData, primaryPhrases, targetPhrases, primarySource]);
+  }, [documentData, primaryPhrases, targetPhrases, primarySource, answerUnits]);
 
   React.useEffect(() => {
     if (!loading && documentData.blocks.length > 0) {
@@ -1812,11 +2216,7 @@ const GroundedEvidenceDocumentViewer = ({
                       </thead>
                       <tbody className="divide-y divide-gray-200 dark:divide-gray-800 font-normal">
                         {tableData.rows.map((row, rIdx) => {
-                          const rowNorm = normalizeEvidenceForMatch(row.join(" "));
-                          const isRowMatched = targetPhrases.some(p => {
-                            const pNorm = normalizeEvidenceForMatch(p);
-                            return pNorm.length >= 4 && rowNorm.includes(pNorm);
-                          });
+                          const isRowMatched = isDocumentTableRowMatch(row, targetPhrases, answerUnits);
                           const isRowScrollTarget = idx === primaryTargetBlockIdx && isRowMatched && !assignedTableRowTarget;
                           if (isRowScrollTarget) assignedTableRowTarget = true;
 
@@ -1830,16 +2230,45 @@ const GroundedEvidenceDocumentViewer = ({
                                   : "hover:bg-gray-50 dark:hover:bg-gray-800/40"
                               }`}
                             >
-                              {row.map((cell, cIdx) => (
-                                <td
-                                  key={cIdx}
-                                  className={`px-4 py-3 border-r border-gray-200/40 dark:border-gray-800/60 last:border-r-0 align-top ${
-                                    isRowMatched ? "text-gray-900 dark:text-gray-100 font-medium" : "text-gray-700 dark:text-gray-300"
-                                  }`}
-                                >
-                                  {highlightDocumentParagraph(cell, targetPhrases, false)}
-                                </td>
-                              ))}
+                              {row.map((cell, cIdx) => {
+                                const trimmedCell = cell.trim();
+                                let cellPhrases = targetPhrases;
+                                let isShortGroundedCell = false;
+                                if (isRowMatched && trimmedCell.length >= 1) {
+                                  const cellNums = trimmedCell.match(/\d+(?:[.,]\d+)?/g) || [];
+                                  const cellScore = scoreUnitAgainstReference(
+                                    trimmedCell,
+                                    groundedCellMatcher.refNorm,
+                                    groundedCellMatcher.refTokSet,
+                                    groundedCellMatcher.refBigrams
+                                  );
+                                  const allCellNumsGrounded =
+                                    cellNums.length > 0 && cellNums.every(n => groundedCellMatcher.refNumSet.has(n));
+                                  if (cellScore.matched || allCellNumsGrounded) {
+                                    if (trimmedCell.length < 4) {
+                                      isShortGroundedCell = true;
+                                    } else {
+                                      cellPhrases = [...targetPhrases, trimmedCell];
+                                    }
+                                  }
+                                }
+                                return (
+                                  <td
+                                    key={cIdx}
+                                    className={`px-4 py-3 border-r border-gray-200/40 dark:border-gray-800/60 last:border-r-0 align-top ${
+                                      isRowMatched ? "text-gray-900 dark:text-gray-100 font-medium" : "text-gray-700 dark:text-gray-300"
+                                    }`}
+                                  >
+                                    {isShortGroundedCell ? (
+                                      <mark className="bg-[#86efac]/85 dark:bg-emerald-900/60 text-emerald-950 dark:text-emerald-100 font-medium px-1 py-0.5 rounded leading-relaxed box-decoration-clone inline transition-all shadow-[0_0_0_2px_rgba(134,239,172,0.3)]">
+                                        {cell}
+                                      </mark>
+                                    ) : (
+                                      highlightDocumentParagraph(cell, cellPhrases, false)
+                                    )}
+                                  </td>
+                                );
+                              })}
                             </tr>
                           );
                         })}
@@ -3072,11 +3501,19 @@ export default function ChatPlaygroundPage() {
     setActiveSources(enhanced);
     setIsSourcesDrawerOpen(true);
     setIsAllEvidenceMode(Boolean(forceAll));
+    const isTicketSrc = (s: SourceMetadata) =>
+      Boolean(s.source_type === "database_record" || s.source_type === "duckdb_table" || s.ticket_num);
     if (preferredSource) {
       const match = enhanced.find(e => (e.chunk_id && e.chunk_id === preferredSource.chunk_id) || (e.id && e.id === preferredSource.id)) || preferredSource;
-      handleSelectSourceForPreview(match);
+      if (forceAll && isTicketSrc(match)) {
+        const firstDoc = enhanced.find(e => !isTicketSrc(e));
+        handleSelectSourceForPreview(firstDoc || match);
+      } else {
+        handleSelectSourceForPreview(match);
+      }
     } else if (enhanced.length > 0) {
-      handleSelectSourceForPreview(enhanced[0]);
+      const firstDoc = forceAll ? enhanced.find(e => !isTicketSrc(e)) : undefined;
+      handleSelectSourceForPreview(firstDoc || enhanced[0]);
     }
   };
 
@@ -3675,12 +4112,22 @@ export default function ChatPlaygroundPage() {
                                 </Button>
                               </div>
                             </div>
-                          ) : (
+                          ) : (() => {
                             // Normal Display Mode
-                            <div className="mr-2 leading-7 flex flex-col gap-1.5">
-                              {renderFormattedContent(msg.content, isUser)}
-                            </div>
-                          )}
+                            const rawMsgSources = msg.sources || msg.metadata?.sources || [];
+                            const { mainContent, relatedTickets } = !isUser
+                              ? extractRelatedTicketViewData(msg.content, rawMsgSources)
+                              : { mainContent: msg.content, relatedTickets: [] };
+
+                            return (
+                              <div className="mr-2 leading-7 flex flex-col gap-1.5">
+                                {renderFormattedContent(mainContent, isUser)}
+                                {!isUser && relatedTickets.length > 0 && (
+                                  <RelatedMatchingTicketsSection tickets={relatedTickets} />
+                                )}
+                              </div>
+                            );
+                          })()}
 
                         </div>}
 
@@ -4304,16 +4751,29 @@ export default function ChatPlaygroundPage() {
                         ))}
                     </div>
                   )}
-                  {(!isAllEvidenceMode || activeSources.some((s) => s.source_type !== "database_record" && s.source_type !== "duckdb_table" && !s.ticket_num)) && (
-                    <GroundedEvidenceDocumentViewer
-                      parsedContent={parsedTextContent}
-                      source={selectedSourceForPreview}
-                      allSources={activeSources}
-                      isAllMode={isAllEvidenceMode}
-                      responseContent={activeMessageContent}
-                      loading={parsedTextLoading}
-                    />
-                  )}
+                  {(() => {
+                    const docOnlySources = isAllEvidenceMode
+                      ? activeSources.filter((s) => s.source_type !== "database_record" && s.source_type !== "duckdb_table" && !s.ticket_num)
+                      : activeSources;
+                    if (isAllEvidenceMode && docOnlySources.length === 0) return null;
+                    const primaryDocSource =
+                      selectedSourceForPreview &&
+                      selectedSourceForPreview.source_type !== "database_record" &&
+                      selectedSourceForPreview.source_type !== "duckdb_table" &&
+                      !selectedSourceForPreview.ticket_num
+                        ? selectedSourceForPreview
+                        : docOnlySources[0] || selectedSourceForPreview;
+                    return (
+                      <GroundedEvidenceDocumentViewer
+                        parsedContent={parsedTextContent}
+                        source={primaryDocSource}
+                        allSources={docOnlySources}
+                        isAllMode={isAllEvidenceMode}
+                        responseContent={activeMessageContent}
+                        loading={parsedTextLoading}
+                      />
+                    );
+                  })()}
                 </div>
               )}
             </div>
