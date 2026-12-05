@@ -1119,7 +1119,21 @@ class DuckDBTableKBService:
                                 matched_stems.add(qst)
                         return sc
 
+                    _LOW_SIGNAL_MODIFIERS = {
+                        "current", "revised", "new", "old", "same", "greater", "less",
+                        "equal", "following", "mentioned", "regarding", "between",
+                        "detail", "details", "value", "values", "compared", "respectively",
+                    }
+                    substantive_q_stems = {
+                        qst for qst in q_norm_stems if qst not in _LOW_SIGNAL_MODIFIERS
+                    } or set(q_norm_stems)
                     total_q_idf = max(sum(idf_map.get(st, default_rare_idf) for st in q_norm_stems), 1e-6)
+                    rare_q_stems = {
+                        qst for qst in substantive_q_stems
+                        if idf_map.get(qst, default_rare_idf) >= 0.45
+                    }
+                    # Track per-row deep match telemetry so shortlisting filters subject-only traps
+                    scored_meta: Dict[int, Dict[str, Any]] = {}
                     scored_rows: List[Tuple[float, Tuple[Any, ...]]] = []
 
                     for item in prepared_rows:
@@ -1134,11 +1148,32 @@ class DuckDBTableKBService:
                             ) * 2.0
                             ngram_sim = _cosine_counter(q_ngrams, _char_ngrams(item["all_txt"][:800])) * 4.0
                             total_score = overlap + ngram_sim
+                            if (overlap > 0 or ngram_sim >= 0.65) and total_score > 0.25:
+                                scored_rows.append((total_score, raw_row))
                         else:
                             subj_idf = _idf_field_score(item["subj_toks"], item["subj_stems"])
                             desc_idf = _idf_field_score(item["desc_toks"], item["desc_stems"])
                             res_idf = _idf_field_score(item["res_toks"], item["res_stems"])
                             supp_idf = _idf_field_score(item["supp_toks"], item["supp_stems"])
+
+                            # Analyze Description alignment specifically vs Subject-only similarity
+                            matched_desc_stems = {qst for qst in q_norm_stems if qst in item["desc_stems"]}
+                            matched_subj_stems = {qst for qst in q_norm_stems if qst in item["subj_stems"]}
+                            desc_cov = (
+                                sum(idf_map.get(qst, default_rare_idf) for qst in matched_desc_stems)
+                                / total_q_idf
+                            )
+                            rare_desc_bonus = sum(
+                                idf_map.get(qst, default_rare_idf)
+                                for qst in rare_q_stems
+                                if qst in item["desc_stems"]
+                            ) * 2.5
+                            is_subject_only = bool(
+                                subj_idf > 0
+                                and desc_idf == 0
+                                and res_idf == 0
+                                and bool(item["clean_desc"])
+                            )
 
                             # Paraphrase coverage across priority fields
                             union_toks = item["subj_toks"] | item["desc_toks"] | item["res_toks"]
@@ -1149,8 +1184,7 @@ class DuckDBTableKBService:
                                 if pt in union_toks or _stem_token(pt) in union_stems
                             )
 
-                            # Distinct query concept coverage weighted by IDF (rewards tickets matching
-                            # both generic category AND specific symptoms like 'antivirus' + 'fix')
+                            # Distinct query concept coverage weighted by IDF across subject + description + resolution
                             matched_q_idf = sum(
                                 idf_map.get(qst, default_rare_idf)
                                 for qst in q_norm_stems
@@ -1160,24 +1194,32 @@ class DuckDBTableKBService:
 
                             tnum_str = item["tnum_str"]
                             tnum_boost = 10.0 if (tnum_str and tnum_str.lower() in query.lower()) else 0.0
-                            combined_issue_text = f"{item['subj_str']} {item['clean_desc'][:1000]} {item['clean_res'][:500]}".strip()
+                            combined_issue_text = f"{item['subj_str']} {item['clean_desc'][:1500]} {item['clean_res'][:500]}".strip()
                             ngram_sim = _cosine_counter(q_ngrams, _char_ngrams(combined_issue_text)) * 1.5
 
+                            # Description is weighted >2x higher than Subject so deep problem context
+                            # dominates broad or similar-looking subjects.
                             base_relevance = (
                                 tnum_boost
-                                + (subj_idf * 3.5)
-                                + (desc_idf * 4.5)
+                                + (desc_idf * 5.5)
+                                + (desc_cov * 6.0)
+                                + rare_desc_bonus
+                                + (subj_idf * 2.5)
                                 + (res_idf * 2.5)
                                 + (supp_idf * 1.0)
                                 + para_score
-                                + (concept_cov * 5.0)
+                                + (concept_cov * 4.0)
                                 + ngram_sim
                             )
 
-                            # Resolution & Resolved-State ranking priority when issue relevance is substantive:
-                            # elevates resolved/actionable tickets above duplicate EMPTY/unmapped boilerplate rows.
+                            # Strict penalty when subject matches but non-empty description discusses a different problem
+                            if is_subject_only and not tnum_boost:
+                                base_relevance *= 0.35
+
+                            # Resolution & Resolved-State ranking priority ONLY when issue description or exact ID aligns:
+                            # prevents subject-only unrelated tickets with GSLSTRES from outranking true matches.
                             quality_bonus = 0.0
-                            if base_relevance >= 0.45 and (concept_cov >= 0.10 or desc_idf > 0 or subj_idf > 0):
+                            if not is_subject_only and base_relevance >= 0.45 and (desc_idf > 0 or tnum_boost > 0 or subj_idf > 0):
                                 clean_res = item["clean_res"]
                                 st_code = item["status_code"].upper()
                                 st_def = ticket_profile.status_mapping.get(st_code)
@@ -1186,7 +1228,7 @@ class DuckDBTableKBService:
                                     or st_code in {"RESOLVED", "CLOSED", "GSLSTRES", "GSLSTCLS"}
                                 )
                                 rq = TicketEvidenceVerifier.classify_resolution_quality(clean_res, is_res_st)
-                                cov_gate = min(1.0, 0.35 + concept_cov)
+                                cov_gate = min(1.0, 0.35 + max(desc_cov, concept_cov))
                                 if rq == ResolutionQuality.ACTIONABLE_SPECIFIC:
                                     quality_bonus = (2.25 if is_res_st else 1.5) * cov_gate
                                 elif rq == ResolutionQuality.CONFIRMATION_ONLY:
@@ -1195,18 +1237,98 @@ class DuckDBTableKBService:
                                     quality_bonus = 0.25 * cov_gate
 
                             total_score = base_relevance + quality_bonus
+                            matched_substantive = substantive_q_stems & union_stems
+                            max_substantive_idf = max(
+                                (idf_map.get(st, 0.0) for st in matched_substantive),
+                                default=0.0,
+                            )
+                            sufficient_substantive_match = (
+                                tnum_boost > 0
+                                or (
+                                    len(substantive_q_stems) <= 2
+                                    and len(matched_substantive) >= 1
+                                    and total_score >= 1.25
+                                )
+                                or (
+                                    len(matched_substantive) >= 2
+                                    and total_score >= 1.5
+                                )
+                                or (
+                                    len(matched_substantive) == 1
+                                    and max_substantive_idf >= 1.6
+                                    and total_score >= 3.0
+                                )
+                            )
 
-                        if total_score > 0.25:
-                            scored_rows.append((total_score, raw_row))
+                            has_lexical_evidence = (
+                                tnum_boost > 0
+                                or desc_idf > 0
+                                or subj_idf > 0
+                                or res_idf > 0
+                                or para_score > 0
+                            )
+                            if has_lexical_evidence and sufficient_substantive_match:
+                                matched_fields = []
+                                if subj_idf > 0:
+                                    matched_fields.append("subject")
+                                if desc_idf > 0:
+                                    matched_fields.append("description")
+                                if res_idf > 0:
+                                    matched_fields.append("action_taken_resolution")
+                                if not matched_fields:
+                                    matched_fields.append("metadata_or_ngram")
+                                missing_rare = sorted(
+                                    qst for qst in rare_q_stems
+                                    if qst not in union_stems
+                                )
+                                scored_meta[id(raw_row)] = {
+                                    "score": round(total_score, 3),
+                                    "desc_cov": round(desc_cov, 3),
+                                    "desc_hits": len(matched_desc_stems),
+                                    "is_subject_only": is_subject_only,
+                                    "matched_fields": matched_fields,
+                                    "description_matched_terms": sorted(matched_desc_stems),
+                                    "missing_rare_terms": missing_rare,
+                                }
+                                scored_rows.append((total_score, raw_row))
 
                     scored_rows.sort(key=lambda pair: pair[0], reverse=True)
-                    matched_raw = [pair[1] for pair in scored_rows[:top_k]]
+                    if is_generic_table or not scored_rows:
+                        matched_raw = [pair[1] for pair in scored_rows[:top_k]]
+                    else:
+                        top_score = scored_rows[0][0]
+                        strong_desc_exists = any(
+                            scored_meta.get(id(r), {}).get("desc_hits", 0) > 0
+                            and not scored_meta.get(id(r), {}).get("is_subject_only", False)
+                            for _, r in scored_rows[:top_k]
+                        )
+                        shortlisted: List[Tuple[Any, ...]] = []
+                        if strong_desc_exists:
+                            # Stage 1.5 Contextual Shortlist: exclude subject-only false positives and
+                            # weakly-overlapping noise (< 55% of top contextual score).
+                            for sc, r in scored_rows:
+                                meta = scored_meta.get(id(r), {})
+                                if meta.get("is_subject_only") and not (
+                                    meta.get("tnum_str") and meta["tnum_str"].lower() in query.lower()
+                                ):
+                                    continue
+                                if sc >= top_score * 0.55 or len(shortlisted) == 0:
+                                    shortlisted.append(r)
+                                if len(shortlisted) >= min(top_k, 5):
+                                    break
+                        else:
+                            # Only weak/subject-level candidates found: keep at most 3 and surface warning metadata
+                            shortlisted = [r for _, r in scored_rows[:min(top_k, 3)]]
+                        matched_raw = shortlisted
 
                 rows_dicts = [
                     {safe_cols[i]: _serialize_preview_val(row[i]) for i in range(len(safe_cols))}
                     for row in matched_raw
                 ]
-                return {"rows": rows_dicts, "agg": agg_info, "columns": safe_cols}
+                match_diagnostics = [
+                    scored_meta.get(id(row), {}) for row in matched_raw
+                ] if not explicit_ids and "scored_meta" in locals() else [{} for _ in matched_raw]
+                return {"rows": rows_dicts, "agg": agg_info, "columns": safe_cols, "diagnostics": match_diagnostics}
             finally:
                 con.close()
 
@@ -1269,7 +1391,7 @@ class DuckDBTableKBService:
                             source_pk=str(cleaned_row.get("id") or cleaned_row.get("ticket_id") or idx),
                             ticket_num=str(tnum),
                             subject=subj_txt,
-                            cleaned_description=desc_txt[:1500],
+                            cleaned_description=desc_txt[:3000],
                             status_code=st_code,
                             resolution_text=res_txt,
                             raw_row=cleaned_row,
@@ -1277,6 +1399,7 @@ class DuckDBTableKBService:
                                 cleaned_row.get("attachment_file_paths")
                             ),
                         )
+                        row_diag = (res.get("diagnostics") or [])[idx] if idx < len(res.get("diagnostics") or []) else {}
                         all_citations.append(
                             {
                                 "id": f"duckdb_ticket_{ver.ticket_num}",
@@ -1310,6 +1433,14 @@ class DuckDBTableKBService:
                             "mapped_status": ver.mapped_status,
                             "subject": ver.subject,
                             "cleaned_description": ver.cleaned_description,
+                            "matched_fields": row_diag.get("matched_fields") or ["subject", "description"],
+                            "description_matched_terms": row_diag.get("description_matched_terms") or [],
+                            "missing_rare_terms_in_description": row_diag.get("missing_rare_terms") or [],
+                            "relevance_warning": (
+                                "Matched on subject only; ticket description covers a different issue — verify relevance carefully and do NOT treat similar subject alone as proof."
+                                if row_diag.get("is_subject_only")
+                                else None
+                            ),
                             "verification_notes": ver.verification_notes,
                             "supporting_metadata": {
                                 k: cleaned_row.get(k)

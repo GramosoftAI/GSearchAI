@@ -33,6 +33,7 @@ class GraphState(TypedDict):
     excel_kbs: List[Any]
     csv_kbs: List[Any]
     db_kbs: List[Any]
+    has_structured_sources: bool
     routing_plan: Optional[Any]
     target_kb_id: Optional[str]
     

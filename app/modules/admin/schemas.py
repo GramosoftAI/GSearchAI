@@ -83,3 +83,15 @@ class AdminOverviewResponse(BaseModel):
     announcements: List[AnnouncementResponse] = []
     last_updated: str
 
+
+class DisposableEmailCleanupResponse(BaseModel):
+    success: bool = True
+    dry_run: bool = False
+    disposable_users_count: int = 0
+    duplicate_users_count: int = 0
+    removed_users_count: int = 0
+    removed_otps_count: int = 0
+    removed_tenants_count: int = 0
+    disposable_emails: List[str] = []
+    duplicate_emails: List[str] = []
+

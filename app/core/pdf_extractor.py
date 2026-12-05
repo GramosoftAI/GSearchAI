@@ -34,6 +34,7 @@ import re
 import io
 import asyncio
 import tempfile
+import time
 import os
 from typing import Optional
 
@@ -348,7 +349,15 @@ class PDFExtractor:
                 raw_markdown = await PDFExtractor._extract_gdocz(
                     pdf_bytes, filename
                 )
-                if raw_markdown and raw_markdown.strip():
+                meaningful_gdocz = re.sub(
+                    r"(?:<----\s*Page\s+\d+\s*---->|^\s*Page\s+\d+\s*$|\[OCR extraction failed for this page\])",
+                    "",
+                    raw_markdown or "",
+                    flags=re.IGNORECASE | re.MULTILINE,
+                ).strip()
+                if raw_markdown and meaningful_gdocz:
+                    if "[OCR extraction failed for this page]" in raw_markdown:
+                        logger.warning(f"Gdocz returned partial OCR failures for {filename}; continuing with extracted pages.")
                     logger.info(
                         f" Gdocz extraction success: {filename} "
                         f"({len(raw_markdown)} chars raw markdown)"
@@ -373,10 +382,14 @@ class PDFExtractor:
                     )
                     return ExtractedText(cleaned, raw_markdown_clean, is_markdown=True, extraction_method="gdocz")
                 else:
-                    gdocz_error = "Gdocz returned empty result."
+                    gdocz_error = (
+                        "Gdocz returned only [OCR extraction failed for this page] placeholders."
+                        if raw_markdown and "[OCR extraction failed for this page]" in raw_markdown
+                        else "Gdocz returned empty result."
+                    )
                     logger.warning(
-                        f" Gdocz returned empty result for {filename}. "
-                        f"Falling back to pdfplumber."
+                        f" Gdocz produced unusable content for {filename} ({gdocz_error}). "
+                        f"Falling back to local/Vision OCR extraction."
                     )
             except Exception as e:
                 gdocz_error = str(e)
@@ -498,7 +511,7 @@ class PDFExtractor:
                 
             try:
                 client = GdoczaiClient(api_key=api_key)
-                options = ConvertOptions(mode="olmocr")
+                options = ConvertOptions(mode="accurate")
                 
                 max_retries = 2
                 last_err = None
@@ -772,7 +785,12 @@ class PDFExtractor:
                             doc_page_no = docling_page_idx + 1
                             try:
                                 docling_md = res.document.export_to_markdown(page_no=doc_page_no)
-                                page_contents[original_page_idx] = docling_md + "\n\n"
+                                if not docling_md or len(docling_md.strip()) < 15:
+                                    logger.warning(f"Docling returned empty text for page {original_page_idx+1} of {filename}; queueing Vision OCR.")
+                                    page_contents[original_page_idx] = ""
+                                    failed_pages.append(original_page_idx)
+                                else:
+                                    page_contents[original_page_idx] = docling_md + "\n\n"
                             except Exception as e:
                                 logger.error(f"Failed to export page {doc_page_no} (original page {original_page_idx+1}) to markdown: {e}")
                                 page_contents[original_page_idx] = ""
@@ -786,25 +804,80 @@ class PDFExtractor:
                         if os.path.exists(temp_path):
                             os.remove(temp_path)
 
-            document_text = ""
-            for i in range(total_pages):
-                if i in page_contents:
-                    document_text += page_contents[i]
-
-            total_elapsed = time.perf_counter() - start_time_total
-            logger.info(f" [Timing] Total fallback extraction (pdfplumber + Docling) completed in {total_elapsed:.2f}s for {filename}")
-
-            return ExtractedText(
-                clean_text=document_text, 
-                raw_content=document_text, 
-                is_markdown=True, 
-                extraction_method="pdfplumber",
-                extraction_incomplete=len(failed_pages) > 0, 
-                failed_pages=failed_pages
-            )
+            return page_contents, total_pages, failed_pages, start_time_total
 
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _sync_extract)
+        page_contents, total_pages, failed_pages, start_time_total = await loop.run_in_executor(None, _sync_extract)
+
+        # AI-OCR via Vision LLM for any scanned/empty pages where Docling (do_ocr=False) returned no text
+        remaining_failed: list[int] = []
+        if failed_pages:
+            try:
+                import pypdfium2 as pdfium
+                from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+
+                def _render_pages_jpeg(idxs: list[int]) -> dict[int, bytes]:
+                    rendered: dict[int, bytes] = {}
+                    pdf_doc = pdfium.PdfDocument(pdf_bytes)
+                    try:
+                        for p_idx in idxs:
+                            page = pdf_doc[p_idx]
+                            pil_img = page.render(scale=2.0).to_pil()
+                            if pil_img.mode != "RGB":
+                                pil_img = pil_img.convert("RGB")
+                            buf = io.BytesIO()
+                            pil_img.save(buf, format="JPEG", quality=88)
+                            rendered[p_idx] = buf.getvalue()
+                    finally:
+                        pdf_doc.close()
+                    return rendered
+
+                rendered_images = await loop.run_in_executor(None, _render_pages_jpeg, failed_pages)
+                llm_client = DeepInfraLLMClient.get_instance()
+                sem = asyncio.Semaphore(4)
+
+                async def _ocr_one(p_idx: int) -> None:
+                    img_bytes = rendered_images.get(p_idx)
+                    if not img_bytes:
+                        remaining_failed.append(p_idx)
+                        return
+                    async with sem:
+                        try:
+                            ocr_txt = await llm_client.vision_ocr(
+                                img_bytes,
+                                tenant_id=tenant_id,
+                                agent_id=agent_id,
+                            )
+                            if ocr_txt and ocr_txt.strip():
+                                page_contents[p_idx] = ocr_txt.strip() + "\n\n"
+                                logger.info(f"Vision OCR extracted {len(ocr_txt)} chars for page {p_idx+1} of {filename}")
+                            else:
+                                remaining_failed.append(p_idx)
+                        except Exception as vis_err:
+                            logger.warning(f"Vision OCR failed for page {p_idx+1} of {filename}: {vis_err}")
+                            remaining_failed.append(p_idx)
+
+                await asyncio.gather(*(_ocr_one(p) for p in failed_pages))
+            except Exception as ocr_setup_err:
+                logger.warning(f"Vision OCR fallback unavailable for {filename}: {ocr_setup_err}")
+                remaining_failed = list(failed_pages)
+
+        document_text = ""
+        for i in range(total_pages):
+            if i in page_contents:
+                document_text += page_contents[i]
+
+        total_elapsed = time.perf_counter() - start_time_total
+        logger.info(f" [Timing] Total fallback extraction (pdfplumber + Docling + Vision OCR) completed in {total_elapsed:.2f}s for {filename}")
+
+        return ExtractedText(
+            clean_text=document_text,
+            raw_content=document_text,
+            is_markdown=True,
+            extraction_method="pdfplumber",
+            extraction_incomplete=len(remaining_failed) > 0,
+            failed_pages=remaining_failed,
+        )
 
     # ========================================================================
     # MARKDOWN CLEANING (GraphRAG-Friendly)

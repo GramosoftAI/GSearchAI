@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GSearchAI Chat Widget Test Page</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      max-width: 680px;
+      width: 100%;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 32px;
+      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.06);
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #ccfbf1;
+      color: #0f766e;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+    h1 {
+      font-size: 24px;
+      font-weight: 800;
+      margin-bottom: 10px;
+    }
+    p {
+      font-size: 15px;
+      line-height: 1.6;
+      color: #475569;
+      margin-bottom: 16px;
+    }
+    .meta {
+      background: #f1f5f9;
+      border: 1px solid #e2e8f0;
+      border-radius: 10px;
+      padding: 14px 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.7;
+      color: #1e293b;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">Local Widget Test</span>
+    <h1>GSearchAI Embed Widget Test Page</h1>
+    <p>
+      This page embeds your local GSearchAI chat widget script. Once the Next.js frontend
+      (<code>localhost:3002</code>) and FastAPI backend (<code>localhost:4915</code>) are running,
+      the chat launcher appears automatically on this page.
+    </p>
+    <div class="meta">
+      <div><strong>Widget Script:</strong> http://localhost:3002/chat.js</div>
+      <div><strong>Agent ID:</strong> 04ec21d9-244a-46f5-96ef-c4ab9fd954d4</div>
+      <div><strong>Tenant ID:</strong> cbbc2d57-a03f-41d3-8ae4-0b0be43c3e80</div>
+      <div><strong>API Host:</strong> http://localhost:4915</div>
+    </div>
+  </main>
+
+  <!-- GSearchAI Chat Widget Embed Snippet -->
+  <script src='http://localhost:3002/chat.js'
+    data-agent-id="04ec21d9-244a-46f5-96ef-c4ab9fd954d4"
+    data-tenant-id="cbbc2d57-a03f-41d3-8ae4-0b0be43c3e80"
+    data-api-host="http://localhost:4915"
+  >
+  </script>
+</body>
+</html>

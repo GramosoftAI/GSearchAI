@@ -308,21 +308,61 @@ async def generation_node(state: GraphState) -> dict:
     structured_context_text = state.get("structured_context_text") or ""
     structured_sources = list(state.get("structured_sources") or [])
     db_kbs = state.get("db_kbs") or []
-    if db_kbs and not reranked_chunks and not structured_context_text and not tabular_results:
+    has_structured_sources = bool(db_kbs) or bool(state.get("has_structured_sources"))
+    top_doc_score = max(
+        (
+            float(
+                getattr(c, "final_relevance_score", 0.0)
+                or getattr(c, "rerank_score", 0.0)
+                or getattr(c, "hybrid_score", 0.0)
+                or 0.0
+            )
+            for c in reranked_chunks
+        ),
+        default=0.0,
+    )
+    routing_plan = state.get("routing_plan")
+    is_strict_doc_only = bool(
+        routing_plan
+        and getattr(routing_plan, "sources", []) == ["DOCUMENT_KB"]
+        and getattr(routing_plan, "confidence", 0.0) >= 0.85
+        and getattr(routing_plan, "safety_override_applied", None) is None
+    )
+    if (
+        has_structured_sources
+        and not structured_context_text
+        and not tabular_results
+        and (not reranked_chunks or (top_doc_score < 0.55 and not is_strict_doc_only))
+    ):
         try:
             from app.core.database import get_db_with_tenant
             from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
                 GroundedPromptAndCitationContract,
+                RoutingPlan,
+                ExtractedEntities,
                 UnifiedHybridExecutionService,
             )
             async with get_db_with_tenant(state["tenant_id"]) as rescue_db:
                 rescue_svc = UnifiedHybridExecutionService(db=rescue_db, tenant_id=state["tenant_id"])
-                rescue_res = await rescue_svc.structured_service.retrieve(
-                    query=state["query"],
+                rescue_plan = RoutingPlan(
+                    resolved_query=state["query"],
+                    intent="ISSUE_INVESTIGATION",
+                    sources=["STRUCTURED_DB"],
+                    entities=ExtractedEntities(issue_summary=state["query"]),
+                    operations=["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"],
+                    confidence=0.75,
+                    safety_override_applied="low_evidence_secondary_rescue",
+                )
+                rescue_res = await rescue_svc.retrieve_structured_for_plan(
+                    plan=rescue_plan,
                     agent_id=state["agent_id"],
                     user_id=state.get("user_id"),
                 )
-                if rescue_res.ticket_evidence or rescue_res.freshness_warnings:
+                if rescue_res and (
+                    rescue_res.ticket_evidence
+                    or rescue_res.duckdb_context_text
+                    or rescue_res.freshness_warnings
+                ):
                     structured_context_text = GroundedPromptAndCitationContract.format_structured_context(rescue_res)
                     structured_sources = rescue_res.source_citations
         except Exception as rescue_err:
@@ -440,11 +480,22 @@ async def generation_node(state: GraphState) -> dict:
                     "snippet": tab_text[:280],
                 })
 
-        for st_src in structured_sources:
-            src_label = st_src.get("source") or f"Ticket {st_src.get('ticket_num', '')}"
-            if src_label and src_label not in sources:
-                sources.append(src_label)
-            source_documents.append(st_src)
+        plan_intent = getattr(state.get("routing_plan"), "intent", None)
+        answer_cites_ticket = bool(
+            re.search(r"\b(?:INC|SR|CHG|PRB)-\d+\b", final_answer_text, re.IGNORECASE)
+        ) or ("reference ticket:" in final_answer_text.lower())
+        doc_answered_only = (
+            bool(enriched_docs)
+            and not answer_cites_ticket
+            and plan_intent != "ANALYTICAL_SQL"
+            and not state.get("used_sql_fallback")
+        )
+        if not doc_answered_only:
+            for st_src in structured_sources:
+                src_label = st_src.get("source") or f"Ticket {st_src.get('ticket_num', '')}"
+                if src_label and src_label not in sources:
+                    sources.append(src_label)
+                source_documents.append(st_src)
             
     return {
         "system_prompt": system_prompt,

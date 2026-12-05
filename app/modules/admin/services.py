@@ -11,6 +11,7 @@ from sqlalchemy import select, func, text, not_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.disposable_email import is_disposable_email
 from app.modules.users.services import count_users, is_anonymous_or_widget_user
 from app.modules.auth.models import Tenant, User
 from app.modules.knowledge_bases.models import KnowledgeBase, DocumentChunk
@@ -41,6 +42,11 @@ _CACHED_ENDPOINTS_TIME: float = 0.0
 # In-memory high-performance cache for Admin Overview metrics (15-second real-time TTL)
 _OVERVIEW_METRICS_CACHE: Dict[str, Tuple[float, AdminOverviewResponse]] = {}
 _OVERVIEW_CACHE_TTL: float = 15.0
+
+
+def invalidate_overview_cache() -> None:
+    """Clear cached Admin Overview metrics so subsequent requests recalculate immediately."""
+    _OVERVIEW_METRICS_CACHE.clear()
 
 
 def _extract_app_endpoints(fastapi_app: Any) -> List[EndpointItem]:
@@ -236,19 +242,34 @@ async def get_admin_overview_metrics(
         if (now_ts - cached_time) < _OVERVIEW_CACHE_TTL:
             return cached_response
 
-    # Subquery representing all valid, verified platform workspaces (excluding synthetic benchmark/widget users)
-    valid_tenants_subquery = (
-        select(Tenant.id)
-        .join(User, User.tenant_id == Tenant.id)
-        .where(not_(is_anonymous_or_widget_user()))
+    # Resolve authorized users and tenants (excluding anonymous, widget, benchmark, and disposable email accounts)
+    auth_rows = (
+        await db.execute(
+            select(User.id, User.email, User.tenant_id).where(
+                not_(is_anonymous_or_widget_user())
+            )
+        )
+    ).all()
+    authorized_user_ids = [
+        uid for uid, email, _tid in auth_rows if not is_disposable_email(email)
+    ]
+    authorized_tenant_ids = list(
+        {
+            tid
+            for _uid, email, tid in auth_rows
+            if tid is not None and not is_disposable_email(email)
+        }
     )
 
-    # 1. Total Registered Users (Platform-wide real users, excluding anonymous, widget, and synthetic benchmark accounts)
-    total_users = await count_users(
-        db,
-        tenant_id=str(tenant_id) if tenant_id else None,
-        is_platform_admin=True if not tenant_id else False,
-    )
+    # 1. Total Registered Users (Platform-wide real users, excluding anonymous, widget, benchmark, and disposable email accounts)
+    if tenant_id:
+        total_users = await count_users(
+            db,
+            tenant_id=str(tenant_id),
+            is_platform_admin=False,
+        )
+    else:
+        total_users = len(authorized_user_ids)
 
     # 2. Total Knowledgebases (Document + Database KBs)
     doc_kbs = 0
@@ -262,12 +283,12 @@ async def get_admin_overview_metrics(
             db_kb_q = select(func.count(DatabaseKnowledgebase.id)).where(DatabaseKnowledgebase.tenant_id == tenant_id)
             db_kb_res = await db.execute(db_kb_q)
             db_kbs = db_kb_res.scalar_one_or_none() or 0
-        else:
-            doc_q = select(func.count(KnowledgeBase.id)).where(KnowledgeBase.tenant_id.in_(valid_tenants_subquery))
+        elif authorized_tenant_ids:
+            doc_q = select(func.count(KnowledgeBase.id)).where(KnowledgeBase.tenant_id.in_(authorized_tenant_ids))
             doc_res = await db.execute(doc_q)
             doc_kbs = doc_res.scalar_one_or_none() or 0
 
-            db_kb_q = select(func.count(DatabaseKnowledgebase.id)).where(DatabaseKnowledgebase.tenant_id.in_(valid_tenants_subquery))
+            db_kb_q = select(func.count(DatabaseKnowledgebase.id)).where(DatabaseKnowledgebase.tenant_id.in_(authorized_tenant_ids))
             db_kb_res = await db.execute(db_kb_q)
             db_kbs = db_kb_res.scalar_one_or_none() or 0
     except Exception as e:
@@ -280,29 +301,27 @@ async def get_admin_overview_metrics(
     try:
         if tenant_id:
             agent_q = select(func.count(Agent.id)).where(Agent.tenant_id == tenant_id)
-        else:
-            agent_q = select(func.count(Agent.id)).where(
-                or_(
-                    Agent.tenant_id.in_(valid_tenants_subquery),
-                    Agent.user_id.in_(select(User.id).where(not_(is_anonymous_or_widget_user())))
-                )
-            )
-        agent_res = await db.execute(agent_q)
-        active_agents = agent_res.scalar_one_or_none() or 0
+            agent_res = await db.execute(agent_q)
+            active_agents = agent_res.scalar_one_or_none() or 0
+        elif authorized_tenant_ids or authorized_user_ids:
+            agent_filters = []
+            if authorized_tenant_ids:
+                agent_filters.append(Agent.tenant_id.in_(authorized_tenant_ids))
+            if authorized_user_ids:
+                agent_filters.append(Agent.user_id.in_(authorized_user_ids))
+            agent_q = select(func.count(Agent.id)).where(or_(*agent_filters))
+            agent_res = await db.execute(agent_q)
+            active_agents = agent_res.scalar_one_or_none() or 0
     except Exception as e:
         logger.error(f"Error counting agents: {e}")
 
-    # 4. Total Organizations / Tenants (Real active platform workspaces with verified users)
+    # 4. Total Organizations / Tenants (Real active platform workspaces with verified, authorized users)
     total_tenants = 0
     try:
         if tenant_id:
             total_tenants = 1
-        else:
-            tenant_q = (
-                select(func.count(func.distinct(Tenant.id)))
-                .join(User, User.tenant_id == Tenant.id)
-                .where(not_(is_anonymous_or_widget_user()))
-            )
+        elif authorized_tenant_ids:
+            tenant_q = select(func.count(Tenant.id)).where(Tenant.id.in_(authorized_tenant_ids))
             tenant_res = await db.execute(tenant_q)
             total_tenants = tenant_res.scalar_one_or_none() or 0
     except Exception as e:
@@ -316,13 +335,15 @@ async def get_admin_overview_metrics(
                 KnowledgeBase.tenant_id == tenant_id,
                 KnowledgeBase.source != "database"
             )
-        else:
+            files_res = await db.execute(files_q)
+            files_processed = files_res.scalar_one_or_none() or 0
+        elif authorized_tenant_ids:
             files_q = select(func.count(KnowledgeBase.id)).where(
-                KnowledgeBase.tenant_id.in_(valid_tenants_subquery),
+                KnowledgeBase.tenant_id.in_(authorized_tenant_ids),
                 KnowledgeBase.source != "database"
             )
-        files_res = await db.execute(files_q)
-        files_processed = files_res.scalar_one_or_none() or 0
+            files_res = await db.execute(files_q)
+            files_processed = files_res.scalar_one_or_none() or 0
     except Exception as e:
         logger.error(f"Error counting files processed: {e}")
 
@@ -331,10 +352,12 @@ async def get_admin_overview_metrics(
     try:
         if tenant_id:
             chat_q = select(func.count(ChatSession.id)).where(ChatSession.tenant_id == tenant_id)
-        else:
-            chat_q = select(func.count(ChatSession.id)).where(ChatSession.tenant_id.in_(valid_tenants_subquery))
-        chat_res = await db.execute(chat_q)
-        total_chats = chat_res.scalar_one_or_none() or 0
+            chat_res = await db.execute(chat_q)
+            total_chats = chat_res.scalar_one_or_none() or 0
+        elif authorized_tenant_ids:
+            chat_q = select(func.count(ChatSession.id)).where(ChatSession.tenant_id.in_(authorized_tenant_ids))
+            chat_res = await db.execute(chat_q)
+            total_chats = chat_res.scalar_one_or_none() or 0
     except Exception as e:
         logger.error(f"Error counting chat sessions: {e}")
 
@@ -343,10 +366,12 @@ async def get_admin_overview_metrics(
     try:
         if tenant_id:
             chunk_q = select(func.count(DocumentChunk.id)).where(DocumentChunk.tenant_id == tenant_id)
-        else:
-            chunk_q = select(func.count(DocumentChunk.id)).where(DocumentChunk.tenant_id.in_(valid_tenants_subquery))
-        chunk_res = await db.execute(chunk_q)
-        total_chunks = chunk_res.scalar_one_or_none() or 0
+            chunk_res = await db.execute(chunk_q)
+            total_chunks = chunk_res.scalar_one_or_none() or 0
+        elif authorized_tenant_ids:
+            chunk_q = select(func.count(DocumentChunk.id)).where(DocumentChunk.tenant_id.in_(authorized_tenant_ids))
+            chunk_res = await db.execute(chunk_q)
+            total_chunks = chunk_res.scalar_one_or_none() or 0
     except Exception as e:
         logger.error(f"Error counting document chunks: {e}")
 

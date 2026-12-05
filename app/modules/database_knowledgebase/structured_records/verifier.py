@@ -158,6 +158,12 @@ class TicketEvidenceVerifier:
         "ok",
         "okay",
         "updated",
+        "test",
+        "tested",
+        "testing",
+        "check",
+        "nil",
+        "-",
         "na",
         "n/a",
     }

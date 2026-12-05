@@ -61,12 +61,24 @@ async def kb_resolution_node(state: GraphState) -> GraphState:
                 agent_id=agent_id,
                 has_doc_kbs=bool(doc_kbs or excel_kbs),
                 has_db_kbs=True,
+                doc_kbs=doc_kbs + excel_kbs,
                 chat_history=state.get("chat_history"),
+                use_llm=True,
             )
 
-    updates = {"db_kbs": db_kbs, "routing_plan": routing_plan}
-    if has_structured and routing_plan and "DOCUMENT_KB" not in routing_plan.sources and doc_kbs:
-        # Skip unstructured retrieval cleanly when router selects STRUCTURED_DB only
+    updates = {
+        "db_kbs": db_kbs,
+        "has_structured_sources": has_structured,
+        "routing_plan": routing_plan,
+    }
+    if (
+        has_structured
+        and routing_plan
+        and "DOCUMENT_KB" not in routing_plan.sources
+        and routing_plan.confidence >= 0.75
+        and doc_kbs
+    ):
+        # Skip unstructured retrieval cleanly ONLY when router confidently selects STRUCTURED_DB alone
         doc_kbs = []
     if effective_target_kb_id:
         selected_kb = next((k for k in excel_kbs if str(k.id) == effective_target_kb_id), None)

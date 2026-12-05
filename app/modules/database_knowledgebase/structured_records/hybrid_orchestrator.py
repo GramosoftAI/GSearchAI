@@ -96,6 +96,43 @@ class AgentSourceInventory:
         duck_tables = await AgentSourceInventory.list_agent_duckdb_tables(db, tenant_id, agent_id)
         return len(duck_tables) > 0
 
+    @staticmethod
+    async def build_source_summaries(
+        db: AsyncSession,
+        tenant_id: str | uuid.UUID,
+        agent_id: str | uuid.UUID,
+        doc_kbs: Optional[Sequence[Any]] = None,
+    ) -> Tuple[str, str]:
+        """Build concise summaries of uploaded Document KBs and connected DB/DuckDB tables for routing."""
+        doc_items: List[str] = []
+        for dk in (doc_kbs or []):
+            name = getattr(dk, "name", None) or getattr(dk, "filename", None) or str(getattr(dk, "id", ""))
+            desc = getattr(dk, "description", "") or ""
+            if desc and desc != "excel_parquet":
+                doc_items.append(f"{name} ({desc[:120]})")
+            elif name:
+                doc_items.append(str(name))
+        doc_summary = "Uploaded Documents/Files: " + (", ".join(doc_items) if doc_items else "None")
+
+        db_items: List[str] = []
+        try:
+            db_kbs = await AgentSourceInventory.list_agent_db_kbs(db, tenant_id, agent_id)
+            for db_kb in db_kbs:
+                db_items.append(f"Live DB '{db_kb.name}' ({db_kb.database_type})")
+            duck_tables = await AgentSourceInventory.list_agent_duckdb_tables(db, tenant_id, agent_id)
+            for dt in duck_tables:
+                cols = [c.get("name") for c in (dt.column_schema or []) if isinstance(c, dict) and c.get("name")]
+                priority_preview = [
+                    c for c in ("ticket_num", "subject", "description", "action_taken_resolution", "status_code", "category", "branch_name")
+                    if c in {col.lower() for col in cols}
+                ]
+                col_hint = ", ".join(priority_preview or cols[:8])
+                db_items.append(f"DuckDB Table {dt.schema_name}.{dt.table_name} ({dt.row_count} rows; fields: {col_hint})")
+        except Exception as exc:
+            logger.debug(f"[AgentSourceInventory] Summary build partial skip: {exc}")
+        db_summary = "Connected Databases & Tables: " + (", ".join(db_items) if db_items else "None")
+        return doc_summary, db_summary
+
 
 class ConversationContextResolver:
     """Normalizes both REST augmented queries and WebSocket chat_history strings."""
@@ -140,8 +177,50 @@ class ConversationContextResolver:
 class SourceRouter:
     """Context-aware structured router with 5 deterministic safety guards."""
 
+    _CONFIDENCE_SINGLE_SOURCE_THRESHOLD = 0.75
+
     def __init__(self, llm_route_fn: Optional[RouteLLMFn] = None):
         self.llm_route_fn = llm_route_fn
+
+    @staticmethod
+    async def _default_llm_route_fn(
+        query: str,
+        doc_summary: str,
+        db_summary: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Lightweight confidence-scored LLM router classifying between Uploaded Documents and Structured DB."""
+        api_key = getattr(settings, "deepinfra_api_key", None) or getattr(settings, "openai_api_key", None)
+        if not api_key:
+            return None
+        model_name = getattr(settings, "model_intent", None) or "meta-llama/Meta-Llama-3.1-8B-Instruct"
+        base_url = getattr(settings, "deepinfra_api_url", None) or "https://api.deepinfra.com/v1/openai"
+        client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=4.5)
+        system_msg = (
+            "You are a fast query router for a dual-source AI agent with BOTH uploaded documents (DOCUMENT_KB) "
+            "and structured database/ticket tables (STRUCTURED_DB).\n"
+            "Classify the user query into JSON ONLY with keys: "
+            '{"intent": "POLICY_OR_DOC_LOOKUP|ISSUE_INVESTIGATION|EXACT_TICKET_LOOKUP|ANALYTICAL_SQL|HYBRID_INVESTIGATION", '
+            '"sources": ["DOCUMENT_KB"] | ["STRUCTURED_DB"] | ["DOCUMENT_KB", "STRUCTURED_DB"], '
+            '"confidence": <float 0.0 to 1.0>}.\n'
+            "- Pick STRUCTURED_DB for support tickets, IT/hardware/software requests, incidents, error messages, issue history, or DB lookups.\n"
+            "- Pick DOCUMENT_KB for company policies, allowances, guidelines, SOPs, manuals, rules, or topics matching uploaded PDF/DOC filenames.\n"
+            "- Pick both [\"DOCUMENT_KB\", \"STRUCTURED_DB\"] or set confidence < 0.75 whenever the query might span both or is ambiguous."
+        )
+        user_msg = f"{doc_summary}\n{db_summary}\n\nUser Query: {query}"
+        resp = await client.chat.completions.create(
+            model=model_name,
+            temperature=0.0,
+            max_tokens=120,
+            messages=[
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        m = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not m:
+            return None
+        return json.loads(m.group(0))
 
     async def route(
         self,
@@ -183,24 +262,32 @@ class SourceRouter:
                 base_plan.operations.append("RUN_SQL_AGGREGATION")
             base_plan.intent = "ANALYTICAL_SQL"
 
-        # Optional LLM refinement when both sources exist and no strong override locked
-        if use_llm and has_doc_kbs and has_db_kbs and self.llm_route_fn and base_plan.safety_override_applied is None:
+        # Confidence-based LLM classification when both sources exist and heuristics did not lock an override
+        if use_llm and has_doc_kbs and has_db_kbs and base_plan.safety_override_applied is None and base_plan.intent != "ANALYTICAL_SQL":
+            route_fn = self.llm_route_fn or self._default_llm_route_fn
             try:
-                llm_raw = await self.llm_route_fn(resolved_q, doc_summary, db_summary)
+                llm_raw = await route_fn(resolved_q, doc_summary, db_summary)
                 if isinstance(llm_raw, dict) and llm_raw.get("sources"):
                     llm_sources = [s for s in llm_raw["sources"] if s in ("DOCUMENT_KB", "STRUCTURED_DB")]
                     if llm_sources:
-                        base_plan.sources = llm_sources  # type: ignore[assignment]
-                        base_plan.confidence = float(llm_raw.get("confidence", base_plan.confidence))
-                        if llm_raw.get("intent") in {
-                            "ISSUE_INVESTIGATION",
-                            "EXACT_TICKET_LOOKUP",
-                            "ANALYTICAL_SQL",
-                            "POLICY_OR_DOC_LOOKUP",
-                            "HYBRID_INVESTIGATION",
-                            "CHITCHAT",
-                        }:
-                            base_plan.intent = llm_raw["intent"]
+                        llm_conf = float(llm_raw.get("confidence", base_plan.confidence))
+                        base_plan.confidence = llm_conf
+                        if llm_conf >= self._CONFIDENCE_SINGLE_SOURCE_THRESHOLD:
+                            base_plan.sources = llm_sources  # type: ignore[assignment]
+                            if llm_raw.get("intent") in {
+                                "ISSUE_INVESTIGATION",
+                                "EXACT_TICKET_LOOKUP",
+                                "ANALYTICAL_SQL",
+                                "POLICY_OR_DOC_LOOKUP",
+                                "HYBRID_INVESTIGATION",
+                                "CHITCHAT",
+                            }:
+                                base_plan.intent = llm_raw["intent"]
+                        else:
+                            # Low confidence (< 0.75): fan out to both sources instead of risking missed retrieval
+                            base_plan.sources = ["DOCUMENT_KB", "STRUCTURED_DB"]
+                            base_plan.intent = "HYBRID_INVESTIGATION"
+                            base_plan.safety_override_applied = "low_confidence_hybrid_fanout"
             except Exception as exc:
                 logger.debug(f"[SourceRouter] LLM classification skipped: {exc}")
 
@@ -227,6 +314,20 @@ class SourceRouter:
             base_plan.sources.append("DOCUMENT_KB")
             base_plan.safety_override_applied = "dual_source_policy_and_ticket_guard"
 
+        # Final Confidence Guard on hybrid agents: if neither heuristics nor LLM reached >= 0.75 confidence,
+        # query BOTH sources rather than silently dropping DuckDB/Database records.
+        if (
+            has_doc_kbs
+            and has_db_kbs
+            and base_plan.intent != "CHITCHAT"
+            and base_plan.confidence < self._CONFIDENCE_SINGLE_SOURCE_THRESHOLD
+            and set(base_plan.sources) != {"DOCUMENT_KB", "STRUCTURED_DB"}
+        ):
+            base_plan.sources = ["DOCUMENT_KB", "STRUCTURED_DB"]
+            base_plan.intent = "HYBRID_INVESTIGATION"
+            if base_plan.safety_override_applied is None:
+                base_plan.safety_override_applied = "low_confidence_hybrid_fanout"
+
         return base_plan
 
 
@@ -238,16 +339,46 @@ class GroundedPromptAndCitationContract:
 STRUCTURED SUPPORT TICKET GROUNDING RULES (STRICT)
 ==================================================
 When `[STRUCTURED TICKET EVIDENCE]` is provided:
-1. TRACEABILITY: Always cite exact ticket identifiers (e.g., `INC-0515`, `INC-1506`) for every ticket claim.
-2. OUTCOME VS. ACTION: Distinguish between:
+1. DEEP ISSUE & DESCRIPTION VERIFICATION (CRITICAL): Before generating an answer, compare BOTH `subject` AND `cleaned_description` (errors, symptoms, system/product context) against the user's question. NEVER treat a similar `subject` alone as proof that two tickets represent the same issue.
+   - If a candidate has `"matched_fields": ["subject_only"]` or a `"relevance_warning"`, OR its `cleaned_description` describes a different root problem/application than the user asked about, DO NOT present its `action_taken_resolution` as a fix for the user's issue. Explicitly state that while the subject looks similar, the historical ticket describes a different problem and no exact matching resolution exists.
+2. TRACEABILITY: Always cite exact ticket identifiers (e.g., `INC-0515`, `INC-1506`) for every ticket claim.
+3. OUTCOME VS. ACTION: Distinguish between:
    - Confirmed outcome (`CONFIRMATION_ONLY`, e.g. "Please check now the IRN has been generated"): quote the recorded confirmation, explicitly note that the exact technical corrective steps were not logged, and advise the user to verify in their system.
-   - Specific corrective action (`ACTIONABLE_SPECIFIC`): present it strictly as a **previously recorded historical resolution**, recommending verification rather than guaranteeing it will fix the new issue.
-3. ZERO FABRICATION: When a ticket is `OPEN`, `IN_PROGRESS`, `EMPTY`, or `GENERIC_NON_ACTIONABLE` ("Resolved"), clearly report its current status and explicitly state that no completed/actionable resolution is recorded. NEVER invent troubleshooting steps.
-4. CONTRADICTIONS: If a ticket is flagged `DISPUTED_PENDING` / `CONTRADICTORY` (e.g., status code says Resolved while resolution text says "Its Pending only."), explicitly warn the user of the conflict and do NOT report it as resolved.
-5. FRESHNESS: If a `[FRESHNESS WARNING]` is present (`STALE_FALLBACK`), state clearly that live database verification was unavailable and include the `last_synced_at` timestamp.
-6. CITATION FORMAT: Keep citations clean at the end of your answer on one line:
+   - Specific corrective action (`ACTIONABLE_SPECIFIC`): present the documented `action_taken_resolution` clearly as actionable steps derived strictly from the historical resolution, explain why it is relevant to the matched ticket description, and recommend verification before applying.
+4. ZERO FABRICATION: When a ticket is `OPEN`, `IN_PROGRESS`, `EMPTY`, or `GENERIC_NON_ACTIONABLE` ("Resolved", "test"), clearly report its current status and explicitly state that no completed/actionable troubleshooting steps are recorded. NEVER invent steps.
+5. CONTRADICTIONS: If a ticket is flagged `DISPUTED_PENDING` / `CONTRADICTORY` (e.g., status code says Resolved while resolution text says "Its Pending only."), explicitly warn the user of the conflict and do NOT report it as resolved.
+6. FRESHNESS: If a `[FRESHNESS WARNING]` is present (`STALE_FALLBACK`), state clearly that live database verification was unavailable and include the `last_synced_at` timestamp.
+7. CITATION FORMAT: Keep citations clean at the end of your answer on one line:
    [Source: <document filename(s) if used>, Ticket <ticket_num if used>]
-7. PRIORITIZE RESOLVED EVIDENCE: When both resolved actionable tickets (`ACTIONABLE_SPECIFIC` or `CONFIRMATION_ONLY` with `VERIFIED_RESOLVED`) and empty/open/unmapped tickets are present for the same issue, lead clearly with the resolved ticket's recorded resolution and ticket number first, then briefly summarize unresolved/open tickets without inventing steps.
+8. PRIORITIZE RELEVANT RESOLVED EVIDENCE: Shortlist and lead with tickets that match BOTH the user's actual description/symptoms AND have verified `ACTIONABLE_SPECIFIC` / `CONFIRMATION_ONLY` outcomes. Exclude unrelated tickets that only match generic subject words.
+9. EXPECTED RESPONSE STANDARD (MANDATORY STRUCTURE — DO NOT MERGE INTO ONE DENSE PARAGRAPH):
+   Always format structured-ticket answers cleanly with clear headings/labels (unless answering a numeric SQL aggregation table):
+
+   The ticket that closely matches your issue (**<concise summary of user problem>**) based on both its **subject** and **description** is **<ticket_num>**:
+
+   **Reference Ticket:** <ticket_num (or record UUID only if ticket_num is unavailable)>
+   **Ticket Status:** <status_code> (<mapped_status>)
+   **Identified Issue:** <Explain the actual problem identified from both the ticket's subject and technical context/symptoms in its description.>
+   **Matching Ticket Context:** "<Include the complete, relevant cleaned_description from the matched historical ticket so the user can see the similarity to their issue.>"
+   **Resolution Note (`action_taken_resolution`):** "<exact documented resolution text, or `None recorded.` if null/empty>"
+
+   **Recommended Resolution & Relevance:**
+   <Provide the documented `action_taken_resolution` with clear, actionable steps and explain how it relates to the matched issue description. If `CONFIRMATION_ONLY` or `GENERIC_NON_ACTIONABLE` (e.g., "The issue has been resolved." or "test"), state clearly that the historical record does not contain detailed technical troubleshooting steps—only the confirmation/status—and advise contacting the support team that handled the ticket for handover. If `OPEN`/`IN_PROGRESS`/`EMPTY`/`DISPUTED_PENDING`, clearly state the current status or conflict without inventing steps.>
+
+   (Optional — include only if additional closely matching tickets were retrieved:)
+   **Related Matching Tickets:**
+   - **<ticket_num>** — <mapped_status>
+
+   (Do NOT print full Subject/Description/Resolution paragraphs under Related Matching Tickets — list only compact `<ticket_num> — <mapped_status>` bullets because the interactive UI expands the exact database record details on demand.)
+
+   [Source: <document filename(s) if used>, Ticket <ticket_num if used>]
+   Formatting note: Put the colon INSIDE bold markers (`**Reference Ticket:** value`), keep each metadata field on its own single line, and separate sections with blank lines.
+10. STRICT SOURCE SEPARATION & UNIFIED MERGE (CRITICAL): When BOTH uploaded document chunks (`Document: ...`) AND `[STRUCTURED TICKET EVIDENCE]` are provided for the same query:
+   - **If the question is answered by an uploaded document / PDF** (e.g., policy rules, grades, durations, current/revised allowances, SOPs, procedures) and retrieved tickets are unrelated or not required:
+     1. Answer **strictly and exclusively from the relevant document** using clear tables/bullets showing exact grades, durations, and values.
+     2. **DO NOT** use the Ticket Response Format (`Reference Ticket`, `Ticket Status`, `Identified Issue`, `Matching Ticket Context`, `Recommended Resolution`), **DO NOT** write `"The ticket that closely matches your issue is not directly available..."`, and **DO NOT** mention or cite unrelated support tickets or `Related Matching Tickets`.
+   - **If the question IS answered by support ticket records** (or explicitly requests ticket details/issues): follow Rule 9 cleanly.
+   - **If BOTH sources genuinely contribute verified facts**: combine both cleanly without mixing unrelated records, and cite ONLY the sources actually used.
 """.strip()
 
     @classmethod
@@ -288,7 +419,7 @@ When `[STRUCTURED TICKET EVIDENCE]` is provided:
                     "resolution_quality": ev.resolution_quality.value,
                     "freshness_status": ev.freshness_status.value,
                     "last_synced_at": ev.last_synced_at.isoformat() if ev.last_synced_at else None,
-                    "cleaned_description": ev.cleaned_description[:1200],
+                    "cleaned_description": ev.cleaned_description[:2500],
                     "action_taken_resolution": ev.action_taken_resolution or None,
                     "resolve_date": ev.resolve_date,
                     "reopen_date": ev.reopen_date,
@@ -352,18 +483,63 @@ class UnifiedHybridExecutionService:
         agent_id: str | uuid.UUID,
         has_doc_kbs: bool,
         has_db_kbs: Optional[bool] = None,
+        doc_kbs: Optional[Sequence[Any]] = None,
         chat_history: Optional[Any] = None,
         use_llm: bool = False,
     ) -> RoutingPlan:
         if has_db_kbs is None:
             has_db_kbs = await self.has_structured_sources(agent_id)
-        return await self.router.route(
+        doc_summary, db_summary = ("", "")
+        if has_doc_kbs and has_db_kbs:
+            doc_summary, db_summary = await AgentSourceInventory.build_source_summaries(
+                self.db,
+                self.tenant_id,
+                agent_id,
+                doc_kbs=doc_kbs,
+            )
+        plan = await self.router.route(
             query=query,
             has_doc_kbs=has_doc_kbs,
             has_db_kbs=has_db_kbs,
             chat_history=chat_history,
+            doc_summary=doc_summary,
+            db_summary=db_summary,
             use_llm=use_llm,
         )
+        # Fast (<5ms) in-process DuckDB evidence probe on hybrid agents: ensures real ticket requests
+        # (even without exact regex keywords) are never dropped when PDFs are also uploaded.
+        if (
+            has_db_kbs
+            and has_doc_kbs
+            and plan.intent != "CHITCHAT"
+            and ("STRUCTURED_DB" not in plan.sources or plan.safety_override_applied == "low_confidence_hybrid_fanout")
+            and not Phase0SourceRouter._POLICY_RE.search(plan.resolved_query)
+        ):
+            try:
+                duck_tables = await AgentSourceInventory.list_agent_duckdb_tables(self.db, self.tenant_id, agent_id)
+                if duck_tables:
+                    from .duckdb_table_service import DuckDBTableKBService
+
+                    duck_svc = DuckDBTableKBService(self.db, self.tenant_id)
+                    probe_res = await duck_svc.query_agent_duckdb_tables(
+                        query=plan.resolved_query,
+                        agent_id=agent_id,
+                        ticket_ids=plan.entities.ticket_ids,
+                        top_k=3,
+                    )
+                    if probe_res.get("rows"):
+                        if "STRUCTURED_DB" not in plan.sources:
+                            plan.sources.append("STRUCTURED_DB")
+                        if "SEARCH_SIMILAR_TICKETS" not in plan.operations:
+                            plan.operations.append("SEARCH_SIMILAR_TICKETS")
+                        plan.confidence = max(plan.confidence, 0.85)
+                        if plan.intent == "POLICY_OR_DOC_LOOKUP":
+                            plan.intent = "HYBRID_INVESTIGATION"
+                        if plan.safety_override_applied is None:
+                            plan.safety_override_applied = "duckdb_evidence_probe_guard"
+            except Exception as probe_err:
+                logger.debug(f"[plan_query] DuckDB probe skipped: {probe_err}")
+        return plan
 
     async def retrieve_structured_for_plan(
         self,

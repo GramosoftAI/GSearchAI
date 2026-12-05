@@ -4,7 +4,7 @@
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 import uuid
 
@@ -44,6 +44,7 @@ from ...utils.formatters import format_error
 from .models import User, Tenant, APIKey, PasswordResetToken, TokenBlacklist, RegistrationOTP
 
 from ...core.email import EmailService
+from ...core.disposable_email import normalize_email, validate_authorized_email
 
 from . import schemas
 
@@ -61,10 +62,15 @@ from fastapi import BackgroundTasks
 
 async def send_registration_otp(request: schemas.SendRegistrationOTPRequest, background_tasks: BackgroundTasks, db: AsyncSession) -> dict:
     """Generate OTP, store raw OTP, and send email."""
-    email = request.email
-    
-    # Check if email is already registered
-    existing_user = await db.execute(select(User).where(User.email == email))
+    email = normalize_email(request.email)
+
+    is_authorized, email_error = validate_authorized_email(email)
+    if not is_authorized:
+        logger.warning(f"Blocked disposable/invalid registration OTP request: {email}")
+        return {"success": False, "error": email_error}
+
+    # Check if email is already registered (case-insensitive)
+    existing_user = await db.execute(select(User).where(func.lower(User.email) == email))
     if existing_user.scalar_one_or_none():
         return {"success": False, "error": "Email already registered"}
         
@@ -78,7 +84,7 @@ async def send_registration_otp(request: schemas.SendRegistrationOTPRequest, bac
     now = datetime.now(timezone.utc)
     recent_otp_result = await db.execute(
         select(RegistrationOTP)
-        .where(RegistrationOTP.email == email)
+        .where(func.lower(RegistrationOTP.email) == email)
         .order_by(RegistrationOTP.created_at.desc())
     )
     recent_otp = recent_otp_result.scalars().first()
@@ -124,26 +130,36 @@ async def register_user(request: schemas.RegisterRequest, db: AsyncSession) -> d
     Returns:
         Dict with user, tenant, tokens
     """
-    logger.info(f" Signup attempt: {request.email}")
+    email = normalize_email(request.email)
+    logger.info(f" Signup attempt: {email}")
     try:
+        # ============= VALIDATE AUTHORIZED EMAIL =============
+        is_authorized, email_error = validate_authorized_email(email)
+        if not is_authorized:
+            logger.warning(f"   Blocked disposable/invalid email registration: {email}")
+            return {
+                "success": False,
+                "error": email_error,
+            }
+
         # ============= VERIFY EMAIL UNIQUENESS =============
-        logger.debug(f"  Checking if email '{request.email}' is already registered...")
+        logger.debug(f"  Checking if email '{email}' is already registered...")
         existing_user = await db.execute(
-            select(User).where(User.email == request.email)
+            select(User).where(func.lower(User.email) == email)
         )
         if existing_user.scalar_one_or_none():
-            logger.warning(f"   Email '{request.email}' already exists")
+            logger.warning(f"   Email '{email}' already exists")
             return {
                 "success": False,
                 "error": "Email already registered",
             }
 
         # ============= VERIFY OTP =============
-        logger.debug(f"  Verifying OTP for '{request.email}'...")
+        logger.debug(f"  Verifying OTP for '{email}'...")
         # Get latest OTP for this email (do not filter by valid/unused so we can track attempts on it)
         otp_result = await db.execute(
             select(RegistrationOTP)
-            .where(RegistrationOTP.email == request.email)
+            .where(func.lower(RegistrationOTP.email) == email)
             .order_by(RegistrationOTP.created_at.desc())
         )
         latest_otp = otp_result.scalars().first()
@@ -213,14 +229,14 @@ async def register_user(request: schemas.RegisterRequest, db: AsyncSession) -> d
         logger.info(f"   Created isolated tenant: {tenant.id} ({tenant.name})")
 
         # ============= CREATE USER =============
-        logger.debug(f"  Creating user: {request.email}...")
+        logger.debug(f"  Creating user: {email}...")
         user_id = uuid.uuid4()
         hashed_pwd = hash_password(request.password)
 
         user = User(
             id=user_id,
             tenant_id=tenant_id,
-            email=request.email,
+            email=email,
             first_name=request.first_name,
             last_name=request.last_name,
             hashed_password=hashed_pwd,
@@ -289,15 +305,16 @@ async def login_user(request: schemas.LoginRequest, db: AsyncSession) -> dict:
 
     """
 
-    logger.info(f" Login attempt: {request.email}")
+    email = normalize_email(request.email)
+    logger.info(f" Login attempt: {email}")
 
 
 
     # ============= FIND USER =============
 
-    logger.debug(f"  Looking up user: {request.email}...")
+    logger.debug(f"  Looking up user: {email}...")
 
-    result = await db.execute(select(User).where(User.email == request.email))
+    result = await db.execute(select(User).where(func.lower(User.email) == email))
 
     user = result.scalar_one_or_none()
 
@@ -661,9 +678,14 @@ async def authenticate_google_user(request: schemas.GoogleAuthRequest, db: Async
             logger.warning(f"⚠️ Google token audience mismatch: {id_info.get('aud')} not in {allowed_audiences}")
             return {"success": False, "error": "Invalid token audience"}
 
-        email = id_info.get("email")
+        email = normalize_email(id_info.get("email"))
         if not email:
             return {"success": False, "error": "Email not provided by Google"}
+
+        is_authorized, email_error = validate_authorized_email(email)
+        if not is_authorized:
+            logger.warning(f"Blocked disposable/invalid Google OAuth email: {email}")
+            return {"success": False, "error": email_error}
 
         google_id = id_info.get("sub")
         first_name = id_info.get("given_name") or id_info.get("name") or "User"
@@ -672,8 +694,8 @@ async def authenticate_google_user(request: schemas.GoogleAuthRequest, db: Async
 
         logger.info(f"🔑 Google OAuth verified for email: {email}")
 
-        # Check if user already exists
-        result = await db.execute(select(User).where(User.email == email))
+        # Check if user already exists (case-insensitive)
+        result = await db.execute(select(User).where(func.lower(User.email) == email))
         user = result.scalar_one_or_none()
 
         if user:

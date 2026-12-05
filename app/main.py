@@ -177,6 +177,18 @@ async def lifespan(app: FastAPI):
 
         logger.info("[STARTUP] PostgreSQL initialized successfully (RLS ENFORCED)")
 
+        # Purge any pre-existing disposable/bot or duplicate email records from DB
+        try:
+            from app.core.database import AsyncSessionLocal
+            from app.core.disposable_email import purge_disposable_and_duplicate_emails
+
+            async with AsyncSessionLocal() as cleanup_db:
+                cleanup_summary = await purge_disposable_and_duplicate_emails(cleanup_db, dry_run=False)
+                if cleanup_summary["removed_users_count"] or cleanup_summary["removed_otps_count"]:
+                    logger.info(f"[STARTUP] Disposable email cleanup summary: {cleanup_summary}")
+        except Exception as e:
+            logger.warning(f"[STARTUP] Disposable email cleanup skipped/failed: {e}")
+
 
 
         # Initialize Neo4j graph database

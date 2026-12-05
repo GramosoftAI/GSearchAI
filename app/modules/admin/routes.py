@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.core.database import get_db
+from app.core.disposable_email import purge_disposable_and_duplicate_emails
 from app.modules.auth.models import User
 from .schemas import (
     AdminOverviewResponse,
@@ -17,6 +18,7 @@ from .schemas import (
     AnnouncementCreate,
     AnnouncementUpdate,
     AnnouncementResponse,
+    DisposableEmailCleanupResponse,
 )
 from .services import (
     get_admin_overview_metrics,
@@ -26,6 +28,7 @@ from .services import (
     create_announcement,
     update_announcement,
     delete_announcement,
+    invalidate_overview_cache,
 )
 
 logger = logging.getLogger(__name__)
@@ -277,4 +280,26 @@ async def remove_announcement(
             detail="Announcement not found",
         )
     return {"success": True, "message": "Announcement deleted successfully"}
+
+
+@router.post(
+    "/disposable-emails/cleanup",
+    response_model=DisposableEmailCleanupResponse,
+    summary="Audit or remove disposable/bot and duplicate email records from the database",
+)
+async def cleanup_disposable_emails(
+    request: Request,
+    dry_run: bool = Query(False, description="If true, report matching records without deleting them"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Scan users and registration_otps tables for disposable/bot email domains and
+    case-duplicate accounts, removing them when dry_run=False and refreshing
+    Admin Overview metrics.
+    """
+    await _verify_admin_access(request, db)
+    summary = await purge_disposable_and_duplicate_emails(db, dry_run=dry_run)
+    if not dry_run:
+        invalidate_overview_cache()
+    return DisposableEmailCleanupResponse(**summary)
 

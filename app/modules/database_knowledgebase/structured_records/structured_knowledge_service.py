@@ -654,13 +654,15 @@ class StructuredKnowledgeService:
             # Re-verify using LIVE fields from client PostgreSQL
             pii_blocked = {c.lower() for c in profile.pii_blocked_columns}
             sanitized_live = {k: v for k, v in live_row.items() if k and k.lower() not in pii_blocked}
-            subject = HTMLNormalizer._clean_plain_text(str(sanitized_live.get(profile.subject_column) or ""))
+            raw_subj = str(sanitized_live.get(profile.subject_column) or "")
+            subject = HTMLNormalizer.clean_html(raw_subj) if ("<" in raw_subj and ">" in raw_subj) else HTMLNormalizer._clean_plain_text(raw_subj)
             cleaned_desc = HTMLNormalizer.coalesce_description(sanitized_live, profile)
             res_col = profile.resolution_columns[0]
             raw_res = sanitized_live.get(res_col) or ""
+            raw_res_str = str(raw_res)
             cleaned_res = (
-                "" if str(raw_res).strip().upper() == "NULL"
-                else HTMLNormalizer._clean_plain_text(str(raw_res))
+                "" if raw_res_str.strip().upper() == "NULL"
+                else (HTMLNormalizer.clean_html(raw_res_str) if ("<" in raw_res_str and ">" in raw_res_str) else HTMLNormalizer._clean_plain_text(raw_res_str))
             )
             status_code = str(sanitized_live.get(profile.status_column) or "").strip()
             attachments = HTMLNormalizer.extract_attachment_filenames(sanitized_live.get("attachment_file_paths"))
