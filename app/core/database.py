@@ -376,6 +376,8 @@ async def init_rls_policies():
         "db_reconcile_stage",
         "db_structured_records",
         "db_duckdb_tables",
+        "k2b_semantic_metrics",
+        "k2b_unmatched_terms",
         "user_profiles",
     ]
 
@@ -642,6 +644,8 @@ async def verify_rls_enabled():
         "db_reconcile_stage",
         "db_structured_records",
         "db_duckdb_tables",
+        "k2b_semantic_metrics",
+        "k2b_unmatched_terms",
         "user_profiles",
     ]
 
@@ -785,6 +789,11 @@ async def init_db():
             DatabaseKnowledgebase,
             DatabaseSchemaSnapshot,
             DatabaseSchemaEmbedding,
+            KBUserMapping,
+            KBTableAlias,
+            KBColumnAlias,
+            KBSemanticMetric,
+            KBUnmatchedTerm,
             DBSyncCheckpoint,
             DBSyncRun,
             DBReconcileStage,
@@ -952,6 +961,37 @@ async def init_db():
             await conn.execute(text("ALTER TABLE db_schema_snapshots ADD COLUMN IF NOT EXISTS relationship_count INTEGER DEFAULT 0 NOT NULL"))
             await conn.execute(text("ALTER TABLE db_schema_snapshots ADD COLUMN IF NOT EXISTS column_count INTEGER DEFAULT 0 NOT NULL"))
             await conn.execute(text("ALTER TABLE db_schema_snapshots ADD COLUMN IF NOT EXISTS table_count INTEGER DEFAULT 0 NOT NULL"))
+
+            # Auto-migrate k2b_column_aliases & k2b_user_mapping for Column Mapping & Approved Joins
+            target_vec_type = f"vector({settings.embedding_dimension})"
+            col_alias_migrations = [
+                ("business_name", "VARCHAR(255)"),
+                ("status", "VARCHAR(30) DEFAULT 'needs_review' NOT NULL"),
+                ("data_type", "VARCHAR(100)"),
+                ("is_nullable", "BOOLEAN DEFAULT TRUE"),
+                ("is_primary_key", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("is_foreign_key", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("null_rate", "DOUBLE PRECISION"),
+                ("distinct_count", "INTEGER"),
+                ("sample_values", "JSONB DEFAULT '[]'::jsonb NOT NULL"),
+                ("is_sensitive", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("verified_by", "UUID"),
+                ("verified_at", "TIMESTAMPTZ"),
+                ("tsv", "TSVECTOR"),
+                ("embedding", target_vec_type),
+            ]
+            for col_n, col_t in col_alias_migrations:
+                await conn.execute(text(f"ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS {col_n} {col_t}"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_k2b_column_aliases_tsv ON k2b_column_aliases USING gin(tsv)"))
+            await conn.execute(text("ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS value_matching_method VARCHAR(30) DEFAULT 'auto' NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS auto_apply_threshold DOUBLE PRECISION DEFAULT 0.85 NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS ask_user_min_threshold DOUBLE PRECISION DEFAULT 0.50 NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_user_mapping ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'approved' NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_user_mapping ADD COLUMN IF NOT EXISTS source VARCHAR(30) DEFAULT 'user' NOT NULL"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS meaning TEXT"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS synonyms JSONB DEFAULT '[]'::jsonb NOT NULL"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS is_new BOOLEAN DEFAULT FALSE NOT NULL"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'new' NOT NULL"))
 
         # Ensure HNSW index exists (created by Alembic migration)
         async with engine.begin() as conn:

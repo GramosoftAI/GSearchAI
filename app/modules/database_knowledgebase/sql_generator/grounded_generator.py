@@ -261,6 +261,80 @@ Rules:
                     f"  Query table '{table}', but NEVER use '{alias}' as a filter value in WHERE conditions.\n"
                 )
 
+        shortlist_columns = kwargs.get("shortlist_columns")
+        if shortlist_columns:
+            user_content += "\n\nRESOLVED COLUMN SHORTLIST (Use ONLY these exact catalog columns):\n"
+            for col in shortlist_columns:
+                t_n = col.get("table_name", "")
+                c_n = col.get("column_name", "")
+                b_n = col.get("business_name") or ""
+                desc = col.get("description") or ""
+                dt = col.get("data_type") or ""
+                syns = ", ".join(col.get("synonyms") or [])
+                line = f"- `{t_n}.{c_n}`"
+                if dt:
+                    line += f" ({dt})"
+                if b_n:
+                    line += f" — {b_n}"
+                if desc and desc.lower() != b_n.lower():
+                    line += f": {desc}"
+                if syns:
+                    line += f" [Synonyms: {syns}]"
+                user_content += line + "\n"
+
+        matching_metrics = kwargs.get("matching_metrics")
+        if matching_metrics:
+            user_content += "\n\nMATCHING NAMED METRICS / FORMULAS (Use exact formula):\n"
+            for m in matching_metrics:
+                m_name = m.get("name", "")
+                m_formula = m.get("formula_sql", "")
+                m_tbl = m.get("table_name") or ""
+                m_desc = m.get("description") or ""
+                user_content += f"- **{m_name}**"
+                if m_tbl:
+                    user_content += f" (table `{m_tbl}`)"
+                user_content += f": `{m_formula}`"
+                if m_desc:
+                    user_content += f" — {m_desc}"
+                user_content += "\n"
+
+        approved_joins = kwargs.get("approved_joins")
+        if approved_joins:
+            user_content += "\n\nAPPROVED JOINS ONLY (Never invent a join outside this list):\n"
+            for j in approved_joins:
+                user_content += (
+                    f"- `{j.get('source_table')}.{j.get('source_column')}` = "
+                    f"`{j.get('target_table')}.{j.get('target_column')}`\n"
+                )
+
+        resolved_value_filters = kwargs.get("resolved_value_filters")
+        if resolved_value_filters:
+            user_content += "\n\nRESOLVED FIXED FILTER VALUES (Use these exact stored values):\n"
+            for vf in resolved_value_filters:
+                if vf.get("normalized_identifier"):
+                    user_content += (
+                        f"- `{vf.get('table_name')}.{vf.get('column_name')}`: "
+                        f"REGEXP_REPLACE({vf.get('column_name')}, '[^a-zA-Z0-9]', '', 'g') ILIKE '{vf.get('stored_value')}'\n"
+                    )
+                else:
+                    user_content += (
+                        f"- `{vf.get('table_name')}.{vf.get('column_name')}` = '{vf.get('stored_value')}' "
+                        f"(from user term '{vf.get('literal')}')\n"
+                    )
+
+        resolved_date_ranges = kwargs.get("resolved_date_ranges")
+        if resolved_date_ranges:
+            user_content += "\n\nCONVERTED DATE RANGES (Use exact ISO dates):\n"
+            for dr in resolved_date_ranges:
+                user_content += f"- '{dr.get('phrase')}': >= DATE '{dr.get('start_date')}' AND < DATE '{dr.get('end_date')}'\n"
+
+        resolved_numbers = kwargs.get("resolved_numbers")
+        if resolved_numbers:
+            user_content += "\n\nCONVERTED BUSINESS NUMBERS:\n"
+            for rn in resolved_numbers:
+                op = f"{rn.get('operator')} " if rn.get('operator') else ""
+                user_content += f"- '{rn.get('phrase')}' -> {op}{rn.get('value')}\n"
+
         user_content += "\nSQL:"
 
         chosen_model = model or getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")

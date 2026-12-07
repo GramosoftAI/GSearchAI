@@ -73,17 +73,18 @@ class AgentSourceInventory:
         tenant_id: str | uuid.UUID,
         agent_id: str | uuid.UUID,
     ) -> List[DBDuckDBTable]:
-        try:
-            t_uuid = uuid.UUID(str(tenant_id))
-            a_uuid = uuid.UUID(str(agent_id))
-            stmt = select(DBDuckDBTable).where(
-                DBDuckDBTable.tenant_id == t_uuid,
-                DBDuckDBTable.agent_id == a_uuid,
-            )
-            return list((await db.execute(stmt)).scalars().all())
-        except Exception as exc:
-            logger.debug(f"[AgentSourceInventory] Skipping DuckDB table lookup: {exc}")
-            return []
+        # DuckDB backend storage/querying disabled.
+        # try:
+        #     t_uuid = uuid.UUID(str(tenant_id))
+        #     a_uuid = uuid.UUID(str(agent_id))
+        #     stmt = select(DBDuckDBTable).where(
+        #         DBDuckDBTable.tenant_id == t_uuid,
+        #         DBDuckDBTable.agent_id == a_uuid,
+        #     )
+        #     return list((await db.execute(stmt)).scalars().all())
+        # except Exception as exc:
+        #     logger.debug(f"[AgentSourceInventory] Skipping DuckDB table lookup: {exc}")
+        return []
 
     @staticmethod
     async def has_structured_sources(
@@ -425,7 +426,17 @@ When `[STRUCTURED TICKET EVIDENCE]` is provided:
                     "reopen_date": ev.reopen_date,
                     "verification_notes": ev.verification_notes,
                 }
-                ticket_blocks.append(json.dumps(block, ensure_ascii=False))
+                if ev.matched_fields:
+                    block["matched_fields"] = ev.matched_fields
+                if ev.description_matched_terms:
+                    block["description_matched_terms"] = ev.description_matched_terms
+                if ev.missing_rare_terms_in_description:
+                    block["missing_rare_terms_in_description"] = ev.missing_rare_terms_in_description
+                if ev.relevance_warning:
+                    block["relevance_warning"] = ev.relevance_warning
+                if ev.supporting_metadata:
+                    block["supporting_metadata"] = ev.supporting_metadata
+                ticket_blocks.append(json.dumps(block, default=str, ensure_ascii=False))
             parts.append(
                 "[STRUCTURED TICKET EVIDENCE]\n"
                 + wrap_untrusted_metadata("\n".join(ticket_blocks))
@@ -506,7 +517,7 @@ class UnifiedHybridExecutionService:
             db_summary=db_summary,
             use_llm=use_llm,
         )
-        # Fast (<5ms) in-process DuckDB evidence probe on hybrid agents: ensures real ticket requests
+        # Fast live PostgreSQL evidence probe on hybrid agents: ensures real ticket requests
         # (even without exact regex keywords) are never dropped when PDFs are also uploaded.
         if (
             has_db_kbs
@@ -516,29 +527,25 @@ class UnifiedHybridExecutionService:
             and not Phase0SourceRouter._POLICY_RE.search(plan.resolved_query)
         ):
             try:
-                duck_tables = await AgentSourceInventory.list_agent_duckdb_tables(self.db, self.tenant_id, agent_id)
-                if duck_tables:
-                    from .duckdb_table_service import DuckDBTableKBService
-
-                    duck_svc = DuckDBTableKBService(self.db, self.tenant_id)
-                    probe_res = await duck_svc.query_agent_duckdb_tables(
-                        query=plan.resolved_query,
-                        agent_id=agent_id,
-                        ticket_ids=plan.entities.ticket_ids,
-                        top_k=3,
-                    )
-                    if probe_res.get("rows"):
-                        if "STRUCTURED_DB" not in plan.sources:
-                            plan.sources.append("STRUCTURED_DB")
-                        if "SEARCH_SIMILAR_TICKETS" not in plan.operations:
-                            plan.operations.append("SEARCH_SIMILAR_TICKETS")
-                        plan.confidence = max(plan.confidence, 0.85)
-                        if plan.intent == "POLICY_OR_DOC_LOOKUP":
-                            plan.intent = "HYBRID_INVESTIGATION"
-                        if plan.safety_override_applied is None:
-                            plan.safety_override_applied = "duckdb_evidence_probe_guard"
+                probe_res = await self.structured_service.retrieve(
+                    query=plan.resolved_query,
+                    agent_id=agent_id,
+                    operations=["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"],
+                    ticket_ids=plan.entities.ticket_ids,
+                    top_k=3,
+                )
+                if probe_res and probe_res.ticket_evidence:
+                    if "STRUCTURED_DB" not in plan.sources:
+                        plan.sources.append("STRUCTURED_DB")
+                    if "SEARCH_SIMILAR_TICKETS" not in plan.operations:
+                        plan.operations.append("SEARCH_SIMILAR_TICKETS")
+                    plan.confidence = max(plan.confidence, 0.85)
+                    if plan.intent == "POLICY_OR_DOC_LOOKUP":
+                        plan.intent = "HYBRID_INVESTIGATION"
+                    if plan.safety_override_applied is None:
+                        plan.safety_override_applied = "live_pg_evidence_probe_guard"
             except Exception as probe_err:
-                logger.debug(f"[plan_query] DuckDB probe skipped: {probe_err}")
+                logger.debug(f"[plan_query] Live PostgreSQL probe skipped: {probe_err}")
         return plan
 
     async def retrieve_structured_for_plan(
@@ -560,31 +567,10 @@ class UnifiedHybridExecutionService:
             top_k=top_k,
         )
 
-        # Also query any agent-exclusive DuckDB table snapshots (isolated to tenant_id + agent_id)
-        duck_tables = await AgentSourceInventory.list_agent_duckdb_tables(self.db, self.tenant_id, agent_id)
-        if duck_tables:
-            from .duckdb_table_service import DuckDBTableKBService
-
-            duck_svc = DuckDBTableKBService(self.db, self.tenant_id)
-            duck_res = await duck_svc.query_agent_duckdb_tables(
-                query=plan.resolved_query,
-                agent_id=agent_id,
-                operations=plan.operations,
-                ticket_ids=plan.entities.ticket_ids,
-                top_k=max(top_k, 8),
-            )
-            if result is None:
-                result = StructuredEvidenceResult(
-                    query=plan.resolved_query,
-                    agent_id=str(agent_id),
-                    tenant_id=self.tenant_id,
-                )
-            if duck_res.get("context_text"):
-                result.duckdb_context_text = duck_res["context_text"]
-            seen_ids = {str(s.get("id") or s.get("source")) for s in (result.source_citations or [])}
-            for cit in duck_res.get("citations", []):
-                cid = str(cit.get("id") or cit.get("source"))
-                if cid not in seen_ids:
-                    seen_ids.add(cid)
-                    result.source_citations.append(cit)
+        # DuckDB backend querying disabled (live PostgreSQL direct query is used instead).
+        # duck_tables = await AgentSourceInventory.list_agent_duckdb_tables(self.db, self.tenant_id, agent_id)
+        # if duck_tables:
+        #     from .duckdb_table_service import DuckDBTableKBService
+        #     duck_svc = DuckDBTableKBService(self.db, self.tenant_id)
+        #     duck_res = await duck_svc.query_agent_duckdb_tables(...)
         return result

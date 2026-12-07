@@ -90,6 +90,11 @@ class TicketEvidence(BaseModel):
     verification_notes: List[str] = Field(default_factory=list)
     similarity_score: float = 0.0
     combined_rank_score: float = 0.0
+    matched_fields: List[str] = Field(default_factory=list)
+    description_matched_terms: List[str] = Field(default_factory=list)
+    missing_rare_terms_in_description: List[str] = Field(default_factory=list)
+    relevance_warning: Optional[str] = None
+    supporting_metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
 class EvidenceSet(BaseModel):

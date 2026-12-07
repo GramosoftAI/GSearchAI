@@ -35,6 +35,9 @@ class SQLGenerator:
         target_user: Optional[Dict[str, Any]] = None,
         resolved_users: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
+        shortlist_columns: Optional[List[Dict[str, Any]]] = None,
+        matching_metrics: Optional[List[Dict[str, Any]]] = None,
+        approved_joins: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """
         Generate grounded PostgreSQL SQL from schema Markdown docs and entity context.
@@ -105,6 +108,36 @@ Rules:
                 "NEVER use the same user ID for both author and assignee unless the user specifically asked for self-authored / self-assigned tasks!\n"
                 "3. If multiple people are mentioned under the SAME role (e.g. 'authored by X or Y'), use `IN` or `OR` (e.g. `wp.author_id IN (<X_id>, <Y_id>)`).\n"
             )
+
+        if shortlist_columns:
+            user_content += "\n\nRESOLVED COLUMN SHORTLIST (Use ONLY these exact catalog columns):\n"
+            for col in shortlist_columns:
+                t_n = col.get("table_name", "")
+                c_n = col.get("column_name", "")
+                b_n = col.get("business_name") or ""
+                desc = col.get("description") or ""
+                syns = ", ".join(col.get("synonyms") or [])
+                line = f"- `{t_n}.{c_n}`"
+                if b_n:
+                    line += f" — {b_n}"
+                if desc and desc.lower() != b_n.lower():
+                    line += f": {desc}"
+                if syns:
+                    line += f" [Synonyms: {syns}]"
+                user_content += line + "\n"
+
+        if matching_metrics:
+            user_content += "\n\nMATCHING NAMED METRICS / FORMULAS:\n"
+            for m in matching_metrics:
+                user_content += f"- **{m.get('name')}**: `{m.get('formula_sql')}` ({m.get('description') or ''})\n"
+
+        if approved_joins:
+            user_content += "\n\nAPPROVED JOINS ONLY (Never invent a join outside this list):\n"
+            for j in approved_joins:
+                user_content += (
+                    f"- `{j.get('source_table')}.{j.get('source_column')}` = "
+                    f"`{j.get('target_table')}.{j.get('target_column')}`\n"
+                )
 
         user_content += "\nSQL:"
 

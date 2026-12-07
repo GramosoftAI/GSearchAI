@@ -258,6 +258,50 @@ class NewDBService:
             schema=canonical_schema,
         )
 
+        # 4.1 Profile columns (null rate, distinct count, 5-10 samples) & seed approved joins + index column catalog
+        try:
+            from app.modules.database_knowledgebase.resolution import TableColumnProfiler, ColumnCatalogIndexer
+            tables_payload = [
+                {
+                    "schema_name": t.schema_name,
+                    "table_name": t.table_name,
+                    "columns": [
+                        {
+                            "name": c.name,
+                            "data_type": c.data_type,
+                            "is_nullable": c.is_nullable,
+                            "is_primary_key": c.is_primary_key,
+                            "is_foreign_key": c.is_foreign_key,
+                            "description": c.description,
+                            "sample_values": c.sample_values or [],
+                        }
+                        for c in t.columns
+                    ],
+                    "foreign_keys": [
+                        {
+                            "column_name": fk.column_name,
+                            "target_table": fk.target_table,
+                            "target_column": fk.target_column,
+                        }
+                        for fk in t.foreign_keys
+                    ],
+                }
+                for t in canonical_schema.tables
+            ]
+            await TableColumnProfiler.profile_kb(
+                session=self.db,
+                tenant_id=self.tenant_id,
+                kb_id=kb_id,
+                tables_info=tables_payload,
+                conn_config=config,
+            )
+            await ColumnCatalogIndexer.index_columns(
+                session=self.db,
+                kb_id=kb_id,
+            )
+        except Exception as prof_err:
+            logger.warning(f"[NEW_DB] Column profiling/indexing warning (non-fatal): {prof_err}")
+
         # 5. Update KB state
         kb.status = "ready"
         kb.schema_version = canonical_schema.fingerprint
@@ -346,16 +390,117 @@ class NewDBService:
             except Exception as e:
                 logger.debug(f"[NEW_DB] User entity resolution skipped: {e}")
 
+        # 2.5 Hybrid Column & Metric Resolution (Steps 1-3 + Edge Cases)
+        shortlist_columns_dicts: Optional[List[Dict[str, Any]]] = None
+        matching_metrics_dicts: Optional[List[Dict[str, Any]]] = None
+        approved_joins_list: Optional[List[Dict[str, Any]]] = None
+        try:
+            from app.modules.database_knowledgebase.resolution import ColumnResolutionService
+            col_resolver = ColumnResolutionService(db=self.db, tenant_id=self.tenant_id)
+            active_tbls = {
+                d.get("table_name", "")
+                for d in retrieved_docs
+                if d.get("table_name") and d.get("table_name", "").lower() in user_query.lower()
+            }
+            col_outcome = await col_resolver.resolve_question_columns(
+                kb_id=kb_id,
+                question=user_query,
+                active_tables=active_tbls or None,
+                resolved_column_choices=resolved_entities,
+                top_k_columns=15,
+            )
+            if col_outcome.has_catalog:
+                if col_outcome.ambiguous_term and not disambig_options:
+                    amb = col_outcome.ambiguous_term
+                    return QueryResponse(
+                        success=False,
+                        query=user_query,
+                        answer=amb["message"],
+                        sql="",
+                        rows=[],
+                        columns=[],
+                        row_count=0,
+                        truncated=False,
+                        execution_time_ms=0.0,
+                        candidate_tables=candidate_table_names,
+                        disambiguation_notice=amb["message"],
+                        disambiguation_options=[
+                            {
+                                "id": f"{c['table_name']}.{c['column_name']}",
+                                "type": "column",
+                                "table": c["table_name"],
+                                "column": c["column_name"],
+                                "matched_term": amb["term"],
+                                "save_synonym": True,
+                                "label": f"{c['table_name']}.{c['column_name']} — {c.get('business_name') or c['column_name']} ({c['match_pct']}% match)",
+                                "description": c.get("description"),
+                                "match_pct": c.get("match_pct"),
+                            }
+                            for c in amb.get("candidates", [])
+                        ],
+                    )
+                if col_outcome.no_matching_data:
+                    return QueryResponse(
+                        success=True,
+                        query=user_query,
+                        answer=col_outcome.no_matching_reason or "The requested data is not available in the connected database catalog.",
+                        sql="",
+                        rows=[],
+                        columns=[],
+                        row_count=0,
+                        truncated=False,
+                        execution_time_ms=0.0,
+                        candidate_tables=candidate_table_names,
+                        disambiguation_notice=col_outcome.no_matching_reason,
+                    )
+                if col_outcome.shortlist_columns:
+                    shortlist_columns_dicts = [c.to_dict() for c in col_outcome.shortlist_columns]
+                if col_outcome.matching_metrics:
+                    matching_metrics_dicts = [m.to_dict() for m in col_outcome.matching_metrics]
+                if col_outcome.approved_joins:
+                    approved_joins_list = col_outcome.approved_joins
+        except Exception as col_res_err:
+            logger.debug(f"[NEW_DB] Column resolution skipped: {col_res_err}")
+
         # 3. Grounded SQL Generation
         generated_sql_raw = await SQLGenerator.generate_sql(
             question=user_query,
             retrieved_docs=retrieved_docs,
             resolved_users=resolved_users_list,
             model=model,
+            shortlist_columns=shortlist_columns_dicts,
+            matching_metrics=matching_metrics_dicts,
+            approved_joins=approved_joins_list,
         )
 
-        # 4. AST Validation & Read-Only Policy Enforcement
+        # 4. AST Validation & Read-Only Policy Enforcement + Catalog Validation (Step 5)
         validated_sql = SQLValidator.validate_and_sanitize(generated_sql_raw)
+        try:
+            from app.modules.database_knowledgebase.resolution import SQLCatalogValidator
+            from app.modules.database_knowledgebase.models.column_alias import KBColumnAlias
+            cat_res = await self.db.execute(
+                select(KBColumnAlias.table_name, KBColumnAlias.column_name).where(
+                    KBColumnAlias.db_knowledgebase_id == kb_id
+                )
+            )
+            catalog_by_table: Dict[str, set] = {}
+            for r_tbl, r_col in cat_res.all():
+                catalog_by_table.setdefault(r_tbl.lower(), set()).add(r_col.lower())
+            # Also include columns from retrieved_docs
+            for d in retrieved_docs:
+                t_n = (d.get("table_name") or "").lower()
+                if t_n:
+                    catalog_by_table.setdefault(t_n, set()).update(c.lower() for c in (d.get("column_names") or []))
+            if catalog_by_table:
+                SQLCatalogValidator.validate_sql_against_catalog(
+                    sql=validated_sql,
+                    catalog_columns_by_table=catalog_by_table,
+                    dialect=kb.database_type or "postgres",
+                )
+        except ValueError:
+            raise
+        except Exception as cat_err:
+            logger.debug(f"[NEW_DB] Catalog check notice: {cat_err}")
 
         # 5. Read-Only Database Execution (with Zero-Row recovery)
         rows, columns, row_count, exec_ms, truncated, temporal_notice = await QueryExecutor.execute_query(

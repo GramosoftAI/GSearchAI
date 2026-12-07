@@ -53,6 +53,8 @@ class KBUserMapping(Base):
     # Relationship metadata & pipeline controls
     relationship_type = Column(String(50), default="many_to_one", nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    status = Column(String(30), default="approved", server_default="approved", nullable=False)  # approved | rejected | suggested
+    source = Column(String(30), default="user", server_default="user", nullable=False)  # fk_discovered | user | ai_suggested
     sync_status = Column(String(50), default="SUCCESS", nullable=False)  # 'SUCCESS' or 'FAILED'
     sync_error = Column(Text, nullable=True)
     description = Column(Text, nullable=True)

@@ -13,6 +13,7 @@ class DisambiguationRequiredError(Exception):
         candidate_tables: Optional[List[Dict[str, Any]]] = None,
         all_tables: Optional[List[str]] = None,
         table_aliases: Optional[Dict[str, List[str]]] = None,
+        matched_term: Optional[str] = None,
     ):
         self.message = message
         self.options = options
@@ -20,5 +21,6 @@ class DisambiguationRequiredError(Exception):
         self.candidate_tables = candidate_tables or []
         self.all_tables = all_tables or []
         self.table_aliases = table_aliases or {}
+        self.matched_term = matched_term
         super().__init__(self.message)
 

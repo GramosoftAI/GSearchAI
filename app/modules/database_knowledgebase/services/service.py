@@ -335,6 +335,50 @@ class DatabaseKnowledgebaseService:
             except Exception as index_err:
                 logger.warning(f"Non-fatal warning: background schema indexing encountered error: {index_err}")
 
+            # 3.1 Profile columns (null rate, distinct count, 5-10 samples) & seed approved joins + index column catalog
+            try:
+                from ..resolution import TableColumnProfiler, ColumnCatalogIndexer
+                tables_payload = [
+                    {
+                        "schema_name": t.schema_name or "public",
+                        "table_name": t.table_name,
+                        "columns": [
+                            {
+                                "name": c.name,
+                                "data_type": c.raw_data_type or str(c.data_type.value if hasattr(c.data_type, "value") else c.data_type),
+                                "is_nullable": c.is_nullable,
+                                "is_primary_key": c.is_primary_key,
+                                "is_foreign_key": c.is_foreign_key,
+                                "description": c.comment,
+                                "sample_values": (c.extra_metadata or {}).get("sample_values", []),
+                            }
+                            for c in t.columns.values()
+                        ],
+                        "foreign_keys": [
+                            {
+                                "column_name": (fk.constrained_columns or [None])[0],
+                                "target_table": fk.referred_table,
+                                "target_column": (fk.referred_columns or [None])[0],
+                            }
+                            for fk in t.foreign_keys
+                        ],
+                    }
+                    for t in canonical_schema.all_tables
+                ]
+                await TableColumnProfiler.profile_kb(
+                    session=self.db,
+                    tenant_id=uuid.UUID(str(self.tenant_id)),
+                    kb_id=kb_id,
+                    tables_info=tables_payload,
+                    conn_config=config,
+                )
+                await ColumnCatalogIndexer.index_columns(
+                    session=self.db,
+                    kb_id=kb_id,
+                )
+            except Exception as prof_err:
+                logger.warning(f"Non-fatal warning: column profiling/indexing encountered error: {prof_err}")
+
             # 4. Update DatabaseKnowledgebase status and version
             await self.repo.update_db_kb(
                 kb_id=kb_id,
@@ -2084,6 +2128,190 @@ class DatabaseKnowledgebaseService:
                     if c_clean and c_clean not in target_column_names:
                         target_column_names.append(c_clean)
 
+            # Hybrid Column & Metric Resolution (Question-time Steps 1-3 + Edge Cases)
+            shortlist_columns_dicts: Optional[List[Dict[str, Any]]] = None
+            matching_metrics_dicts: Optional[List[Dict[str, Any]]] = None
+            approved_joins_list: Optional[List[Dict[str, Any]]] = None
+            try:
+                from ..resolution import ColumnResolutionService
+                col_resolver = ColumnResolutionService(db=self.db, tenant_id=tenant_uuid)
+                active_tbls_for_col: Set[str] = set()
+                if effective_selected_tables:
+                    active_tbls_for_col.update(t.lower().split(".")[-1] for t in effective_selected_tables)
+                for m in resolved_table_alias_mappings:
+                    if m.get("table"):
+                        active_tbls_for_col.add(m["table"].lower().split(".")[-1])
+                for ent in resolved_dimension_entities:
+                    if ent.get("table"):
+                        active_tbls_for_col.add(str(ent["table"]).lower().split(".")[-1])
+                for t_n in table_names:
+                    if t_n and len(t_n) >= 4 and t_n.lower() in user_query.lower():
+                        active_tbls_for_col.add(t_n.lower())
+
+                entity_toks: Set[str] = set()
+                for ent in resolved_dimension_entities:
+                    for part in re.findall(r"[a-zA-Z0-9_]+", str(ent.get("name") or "").lower()):
+                        entity_toks.add(part)
+
+                col_outcome = await col_resolver.resolve_question_columns(
+                    kb_id=kb_id,
+                    question=user_query,
+                    active_tables=active_tbls_for_col or None,
+                    resolved_column_choices=resolved_entities,
+                    known_entity_tokens=entity_toks or None,
+                    canonical_schema=canonical_schema,
+                    top_k_columns=15,
+                )
+
+                if col_outcome.has_catalog:
+                    if col_outcome.ambiguous_term:
+                        amb = col_outcome.ambiguous_term
+                        col_options = [
+                            {
+                                "id": f"{c['table_name']}.{c['column_name']}",
+                                "type": "column",
+                                "table": c["table_name"],
+                                "column": c["column_name"],
+                                "matched_term": amb["term"],
+                                "save_synonym": True,
+                                "label": f"{c['table_name']}.{c['column_name']} — {c.get('business_name') or c['column_name']} ({c['match_pct']}% match)",
+                                "description": c.get("description"),
+                                "match_pct": c.get("match_pct"),
+                            }
+                            for c in amb.get("candidates", [])
+                        ]
+                        raise DisambiguationRequiredError(
+                            message=amb["message"],
+                            options=col_options,
+                            entity_type="column",
+                            matched_term=amb["term"],
+                        )
+
+                    if col_outcome.no_matching_data:
+                        no_data_msg = col_outcome.no_matching_reason or (
+                            "The requested data is not available in the connected database catalog."
+                        )
+                        empty_ev = EvidenceModel(
+                            query_id=query_id,
+                            database_knowledgebase_id=kb_id,
+                            schema_version=entity.schema_version or "grounded_docs",
+                            columns=[],
+                            rows=[],
+                            row_count=0,
+                            execution_time_ms=0.0,
+                        )
+                        no_data_ans = GroundedDatabaseAnswer(
+                            query_id=query_id,
+                            database_knowledgebase_id=kb_id,
+                            schema_version=entity.schema_version or "grounded_docs",
+                            answer_text=no_data_msg,
+                            answer_type=AnswerType.EMPTY,
+                            evidence=empty_ev,
+                            source_columns=[],
+                            row_count=0,
+                            truncated=False,
+                            grounding_status=GroundingStatus.FALLBACK_DETERMINISTIC,
+                            verification_status=VerificationStatus.PASSED,
+                            warnings=[no_data_msg],
+                            rows=[],
+                            columns=[],
+                            status="no_relevant_data",
+                            candidate_tables=table_names,
+                            rephrased_query=user_query,
+                            generation_metadata={
+                                "pipeline_mode": "grounded_docs",
+                                "no_matching_column": True,
+                                "unmatched_terms": col_outcome.unmatched_terms,
+                            },
+                            pipeline_trace=tracer.finalize(),
+                        )
+                        if event_sink:
+                            await event_sink.emit(
+                                DatabaseStreamEventType.ANSWER_COMPLETED,
+                                stage="ANSWER",
+                                status="completed",
+                                data={
+                                    "status": "no_relevant_data",
+                                    "answer_text": no_data_ans.answer_text,
+                                    "answer_type": "EMPTY",
+                                    "candidate_tables": table_names,
+                                    "generation_metadata": no_data_ans.generation_metadata,
+                                    "row_count": 0,
+                                    "grounding_status": "FALLBACK_DETERMINISTIC",
+                                    "verification_status": "PASSED",
+                                    "rows": [],
+                                    "columns": [],
+                                    "source_columns": [],
+                                    "truncated": False,
+                                    "warnings": no_data_ans.warnings,
+                                },
+                            )
+                            await event_sink.emit(
+                                DatabaseStreamEventType.STREAM_COMPLETED,
+                                stage="STREAM",
+                                status="completed",
+                                data={"total_duration_ms": event_sink.get_total_elapsed_ms(), "final_status": "NO_RELEVANT_DATA", "events_emitted": event_sink._seq},
+                            )
+                        return no_data_ans
+
+                    if col_outcome.shortlist_columns:
+                        shortlist_columns_dicts = [c.to_dict() for c in col_outcome.shortlist_columns]
+                    if col_outcome.matching_metrics:
+                        matching_metrics_dicts = [m.to_dict() for m in col_outcome.matching_metrics]
+                    if col_outcome.approved_joins:
+                        approved_joins_list = col_outcome.approved_joins
+            except DisambiguationRequiredError:
+                raise
+            except Exception as col_res_err:
+                logger.debug(f"[GROUNDED_PIPELINE] Column resolution notice: {col_res_err}")
+
+            # Phase 2: Value Resolution (Exact -> Synonym -> Fuzzy -> Vector + Dates/Numbers/Identifiers)
+            resolved_value_filters: Optional[List[Dict[str, Any]]] = None
+            resolved_date_ranges: Optional[List[Dict[str, Any]]] = None
+            resolved_numbers: Optional[List[Dict[str, Any]]] = None
+            try:
+                from ..resolution import ValueResolutionService
+                val_resolver = ValueResolutionService(db=self.db, tenant_id=tenant_uuid)
+                val_outcome = await val_resolver.resolve_question_values(
+                    kb_id=kb_id,
+                    question=user_query,
+                    shortlist_columns=shortlist_columns_dicts,
+                    resolved_value_choices=resolved_entities,
+                )
+                if val_outcome.ambiguous_value:
+                    amb_v = val_outcome.ambiguous_value
+                    val_options = [
+                        {
+                            "id": f"{c['table_name']}.{c['column_name']}:{c['stored_value']}",
+                            "type": "value",
+                            "table": c["table_name"],
+                            "column": c["column_name"],
+                            "stored_value": c["stored_value"],
+                            "matched_term": amb_v["literal"],
+                            "save_synonym": True,
+                            "label": f"{c['table_name']}.{c['column_name']}: {c.get('meaning') or c['stored_value']} ({c['match_pct']}% match)",
+                        }
+                        for c in amb_v.get("candidates", [])
+                    ]
+                    raise DisambiguationRequiredError(
+                        message=amb_v["message"],
+                        options=val_options,
+                        entity_type="value",
+                        matched_term=amb_v["literal"],
+                    )
+                if val_outcome.resolved_filters:
+                    resolved_value_filters = val_outcome.resolved_filters
+                if val_outcome.date_ranges:
+                    resolved_date_ranges = val_outcome.date_ranges
+                if val_outcome.converted_numbers:
+                    resolved_numbers = val_outcome.converted_numbers
+                if val_outcome.notices:
+                    disambiguation_notices.extend(val_outcome.notices)
+            except DisambiguationRequiredError:
+                raise
+            except Exception as val_err:
+                logger.debug(f"[GROUNDED_PIPELINE] Value resolution notice: {val_err}")
+
             # Dynamic Schema-Aware Query Enrichment (Rewrites ambiguous/informal questions using actual schema)
             from ..sql_generator.query_enricher import DynamicQueryEnricher
             enriched_user_query = await DynamicQueryEnricher.enrich_query(
@@ -2107,6 +2335,12 @@ class DatabaseKnowledgebaseService:
                 selected_tables=effective_selected_tables,
                 dialect=effective_dialect,
                 available_columns=target_column_names if target_column_names else None,
+                shortlist_columns=shortlist_columns_dicts,
+                matching_metrics=matching_metrics_dicts,
+                approved_joins=approved_joins_list,
+                resolved_value_filters=resolved_value_filters,
+                resolved_date_ranges=resolved_date_ranges,
+                resolved_numbers=resolved_numbers,
             )
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
 
@@ -2225,6 +2459,59 @@ class DatabaseKnowledgebaseService:
                     alias_words_for_strip,
                     dialect=effective_dialect,
                 )
+
+            # Question-time Step 5: Parse SQL and reject if it uses any column/table outside the catalog
+            try:
+                from ..resolution import SQLCatalogValidator, SQLCatalogValidationError
+                catalog_by_table: Dict[str, Set[str]] = {}
+                if canonical_schema and hasattr(canonical_schema, "all_tables"):
+                    for t_obj in canonical_schema.all_tables:
+                        catalog_by_table[t_obj.table_name.lower().split(".")[-1]] = {
+                            c.lower() for c in t_obj.columns.keys()
+                        }
+                for doc in docs_for_sql:
+                    dt_name = (doc.get("table_name") or "").lower().split(".")[-1]
+                    if dt_name:
+                        catalog_by_table.setdefault(dt_name, set()).update(
+                            str(c).lower() for c in (doc.get("column_names") or [])
+                        )
+                if catalog_by_table:
+                    try:
+                        SQLCatalogValidator.validate_sql_against_catalog(
+                            sql=candidate_sql_clean,
+                            catalog_columns_by_table=catalog_by_table,
+                            dialect=effective_dialect,
+                        )
+                    except SQLCatalogValidationError as cat_err:
+                        logger.warning(f"[CATALOG_VALIDATOR] Rejecting initial SQL: {cat_err}. Attempting 1 targeted repair...")
+                        repaired_cat_sql = await GroundedSQLGenerator.repair_sql(
+                            question=enriched_user_query,
+                            failed_sql=candidate_sql_clean,
+                            error_message=f"{cat_err}. Use ONLY valid columns from the schema shortlist.",
+                            retrieved_docs=docs_for_sql,
+                            resolved_entities=resolved_dimension_entities,
+                            dialect=effective_dialect,
+                        )
+                        repaired_cat_sql = GroundedSQLValidator.validate_readonly_sql(
+                            repaired_cat_sql,
+                            dialect=effective_dialect,
+                            table_alias_words=alias_words_for_strip if alias_words_for_strip else None,
+                            available_columns=target_column_names if target_column_names else None,
+                            user_query=user_query,
+                        )
+                        repaired_cat_sql = _apply_limit_policy(repaired_cat_sql)
+                        SQLCatalogValidator.validate_sql_against_catalog(
+                            sql=repaired_cat_sql,
+                            catalog_columns_by_table=catalog_by_table,
+                            dialect=effective_dialect,
+                        )
+                        candidate_sql_clean = repaired_cat_sql
+            except SQLCatalogValidationError as final_cat_err:
+                raise SQLValidationError(f"Catalog validation rejection: {final_cat_err}")
+            except SQLValidationError:
+                raise
+            except Exception as cat_notice:
+                logger.debug(f"[CATALOG_VALIDATOR] Non-fatal notice: {cat_notice}")
 
             logger.info(f"[GROUNDED_PIPELINE] Generated SQL: {candidate_sql_clean}")
             print(f"[GROUNDED_PIPELINE] Generated SQL: {candidate_sql_clean}")
@@ -4428,6 +4715,19 @@ class DatabaseKnowledgebaseService:
 
         saved = await self.repo.save_column_aliases(kb_id=kb_id, column_aliases_map=incoming_map)
 
+        # Re-index updated columns in pgvector + tsvector (Setup Step 7)
+        try:
+            from ..resolution import ColumnCatalogIndexer
+            for tbl_k, cols_v in incoming_map.items():
+                await ColumnCatalogIndexer.index_columns(
+                    session=self.db,
+                    kb_id=kb_id,
+                    table_name=tbl_k,
+                    column_names=list(cols_v.keys()),
+                )
+        except Exception as idx_err:
+            logger.debug(f"Column alias re-indexing notice: {idx_err}")
+
         # Invalidate retrieval caches
         try:
             from ..retrieval.cache import SchemaRetrievalCache
@@ -4577,6 +4877,822 @@ class DatabaseKnowledgebaseService:
             resolved_entities=resolved_entities,
             table_alias_mappings=table_alias_mappings if table_alias_mappings else None,
         )
+
+    # ============= COLUMN MAPPING, PROFILING, METRICS & APPROVED JOINS (SECTION 1) =============
+
+    async def _load_schema_tables_info(self, kb_id: uuid.UUID) -> List[Dict[str, Any]]:
+        """Load table & column list from the latest schema snapshot (supporting NEW_DB & canonical)."""
+        snapshot = await self.repo.get_latest_schema_snapshot(kb_id)
+        if not snapshot or not snapshot.schema_data:
+            return []
+
+        from ..schemas.canonical import DatabaseSchema
+        if isinstance(snapshot.schema_data, dict) and "tables" in snapshot.schema_data and "schemas" not in snapshot.schema_data:
+            from ...NEW_DB.service import convert_canonical_to_database_schema
+            canonical_schema = convert_canonical_to_database_schema(snapshot.schema_data)
+        else:
+            canonical_schema = DatabaseSchema(**snapshot.schema_data)
+
+        tables_info: List[Dict[str, Any]] = []
+        for t in canonical_schema.all_tables:
+            tables_info.append({
+                "schema_name": t.schema_name or "public",
+                "table_name": t.table_name,
+                "columns": [
+                    {
+                        "name": c.name,
+                        "data_type": c.raw_data_type or str(c.data_type.value if hasattr(c.data_type, "value") else c.data_type),
+                        "is_nullable": c.is_nullable,
+                        "is_primary_key": c.is_primary_key,
+                        "is_foreign_key": c.is_foreign_key,
+                        "description": c.comment,
+                        "sample_values": (c.extra_metadata or {}).get("sample_values", []),
+                    }
+                    for c in t.columns.values()
+                ],
+                "foreign_keys": [
+                    {
+                        "column_name": (fk.constrained_columns or [None])[0],
+                        "target_table": fk.referred_table,
+                        "target_column": (fk.referred_columns or [None])[0],
+                    }
+                    for fk in t.foreign_keys
+                ],
+            })
+        return tables_info
+
+    async def get_column_mappings(
+        self, kb_id: uuid.UUID, table_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Return enriched column mappings merged with schema snapshot columns."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+        from sqlalchemy import select, and_, func
+        from ..models.column_alias import KBColumnAlias
+
+        conds = [KBColumnAlias.db_knowledgebase_id == kb_id]
+        if table_name:
+            conds.append(func.lower(KBColumnAlias.table_name) == table_name.lower())
+        res = await self.db.execute(select(KBColumnAlias).where(and_(*conds)))
+        existing_records = {
+            (r.table_name.lower(), r.column_name.lower()): r
+            for r in res.scalars().all()
+        }
+
+        tables_info = await self._load_schema_tables_info(kb_id)
+        mappings_by_table: Dict[str, List[Dict[str, Any]]] = {}
+        total_cols = 0
+        verified_cols = 0
+        ai_draft_cols = 0
+        needs_review_cols = 0
+
+        for tbl in tables_info:
+            t_n = tbl["table_name"]
+            if table_name and t_n.lower() != table_name.lower():
+                continue
+            col_items: List[Dict[str, Any]] = []
+            for col in tbl["columns"]:
+                c_n = col["name"]
+                rec = existing_records.get((t_n.lower(), c_n.lower()))
+                status_val = (rec.status if rec else None) or "needs_review"
+                item = {
+                    "table_name": t_n,
+                    "column_name": c_n,
+                    "data_type": (rec.data_type if rec else None) or col.get("data_type"),
+                    "is_nullable": rec.is_nullable if (rec and rec.is_nullable is not None) else col.get("is_nullable", True),
+                    "is_primary_key": bool(rec.is_primary_key if rec else col.get("is_primary_key", False)),
+                    "is_foreign_key": bool(rec.is_foreign_key if rec else col.get("is_foreign_key", False)),
+                    "null_rate": rec.null_rate if rec else None,
+                    "distinct_count": rec.distinct_count if rec else None,
+                    "sample_values": (rec.sample_values if (rec and isinstance(rec.sample_values, list)) else col.get("sample_values")) or [],
+                    "is_sensitive": bool(rec.is_sensitive if rec else False),
+                    "business_name": rec.business_name if rec else None,
+                    "description": (rec.description if rec else None) or col.get("description"),
+                    "synonyms": (rec.aliases if (rec and isinstance(rec.aliases, list)) else []) or [],
+                    "status": status_val,
+                    "verified_at": rec.verified_at.isoformat() if (rec and rec.verified_at) else None,
+                }
+                col_items.append(item)
+                total_cols += 1
+                if status_val == "verified":
+                    verified_cols += 1
+                elif status_val == "ai_draft":
+                    ai_draft_cols += 1
+                else:
+                    needs_review_cols += 1
+            mappings_by_table[t_n] = col_items
+
+        return {
+            "success": True,
+            "db_knowledgebase_id": str(kb_id),
+            "summary": {
+                "total_columns": total_cols,
+                "verified_count": verified_cols,
+                "ai_draft_count": ai_draft_cols,
+                "needs_review_count": needs_review_cols,
+            },
+            "tables": mappings_by_table,
+        }
+
+    async def profile_column_mappings(
+        self, kb_id: uuid.UUID, table_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Setup Step 1: Profile tables (null rate, distinct values, 5-10 samples)."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+        config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
+        tables_info = await self._load_schema_tables_info(kb_id)
+        from ..resolution import TableColumnProfiler, ColumnCatalogIndexer
+
+        stats = await TableColumnProfiler.profile_kb(
+            session=self.db,
+            tenant_id=uuid.UUID(str(self.tenant_id)),
+            kb_id=kb_id,
+            tables_info=tables_info,
+            conn_config=config,
+            target_table=table_name,
+        )
+        indexed = await ColumnCatalogIndexer.index_columns(
+            session=self.db,
+            kb_id=kb_id,
+            table_name=table_name,
+        )
+        return {"success": True, "indexed_columns": indexed, **stats}
+
+    async def draft_column_mappings(
+        self,
+        kb_id: uuid.UUID,
+        table_name: Optional[str] = None,
+        overwrite_verified: bool = False,
+    ) -> Dict[str, Any]:
+        """Setup Steps 2 & 3: Draft business names, descriptions, and synonyms with LLM."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+        from sqlalchemy import select, func
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from ..models.column_alias import KBColumnAlias
+        from ..resolution import TableColumnProfiler, ColumnDescriptionDrafter, ColumnCatalogIndexer
+
+        # Ensure columns are profiled first if catalog is empty for target table
+        current = await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
+        tables_dict = current.get("tables", {})
+        if any(not cols or all(c.get("null_rate") is None and not c.get("sample_values") for c in cols) for cols in tables_dict.values()):
+            try:
+                config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
+                tables_info = await self._load_schema_tables_info(kb_id)
+                await TableColumnProfiler.profile_kb(
+                    session=self.db,
+                    tenant_id=uuid.UUID(str(self.tenant_id)),
+                    kb_id=kb_id,
+                    tables_info=tables_info,
+                    conn_config=config,
+                    target_table=table_name,
+                )
+                current = await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
+                tables_dict = current.get("tables", {})
+            except Exception as p_err:
+                logger.debug(f"[DraftColumns] Pre-profile skipped: {p_err}")
+
+        tenant_uuid = uuid.UUID(str(self.tenant_id))
+        drafted_count = 0
+        for tbl_n, cols in tables_dict.items():
+            target_cols = [
+                c for c in cols
+                if overwrite_verified or c.get("status") != "verified"
+            ]
+            if not target_cols:
+                continue
+
+            drafts = await ColumnDescriptionDrafter.draft_table_columns(
+                table_name=tbl_n,
+                columns=target_cols,
+            )
+            by_col = {d["column_name"].lower(): d for d in drafts}
+            for c in target_cols:
+                d = by_col.get(c["column_name"].lower())
+                if not d:
+                    continue
+                existing_syns = [str(s).strip() for s in (c.get("synonyms") or []) if str(s).strip()]
+                merged_syns = list(dict.fromkeys(existing_syns + (d.get("synonyms") or [])))
+                new_status = "verified" if (c.get("status") == "verified" and not overwrite_verified) else "ai_draft"
+
+                stmt = pg_insert(KBColumnAlias).values(
+                    id=uuid.uuid4(),
+                    db_knowledgebase_id=kb_id,
+                    tenant_id=tenant_uuid,
+                    table_name=tbl_n,
+                    column_name=c["column_name"],
+                    business_name=d.get("business_name"),
+                    description=d.get("description"),
+                    aliases=merged_syns,
+                    status=new_status,
+                    data_type=c.get("data_type"),
+                    is_nullable=c.get("is_nullable", True),
+                    is_primary_key=bool(c.get("is_primary_key", False)),
+                    is_foreign_key=bool(c.get("is_foreign_key", False)),
+                    null_rate=c.get("null_rate"),
+                    distinct_count=c.get("distinct_count"),
+                    sample_values=c.get("sample_values") or [],
+                    is_sensitive=bool(c.get("is_sensitive", False)),
+                ).on_conflict_do_update(
+                    constraint="uq_k2b_column_aliases_kb_tbl_col",
+                    set_={
+                        "business_name": d.get("business_name"),
+                        "description": d.get("description"),
+                        "aliases": merged_syns,
+                        "status": new_status,
+                        "updated_at": func.now(),
+                    },
+                )
+                await self.db.execute(stmt)
+                drafted_count += 1
+
+        await self.db.commit()
+        await ColumnCatalogIndexer.index_columns(
+            session=self.db,
+            kb_id=kb_id,
+            table_name=table_name,
+        )
+        updated_view = await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
+        return {
+            "success": True,
+            "drafted_count": drafted_count,
+            **updated_view,
+        }
+
+    async def save_column_mappings(
+        self,
+        kb_id: uuid.UUID,
+        items: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Setup Steps 3 & 6: Save edited business names, descriptions, synonyms, and review status."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+        from sqlalchemy import func
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from ..models.column_alias import KBColumnAlias
+        from ..resolution import ColumnCatalogIndexer
+
+        tenant_uuid = uuid.UUID(str(self.tenant_id))
+        saved_tables: Set[str] = set()
+        now_dt = datetime.utcnow()
+
+        for item in items:
+            t_n = str(item.get("table_name") or "").strip()
+            c_n = str(item.get("column_name") or "").strip()
+            if not t_n or not c_n:
+                continue
+
+            syns = [str(s).strip() for s in (item.get("synonyms") or item.get("aliases") or []) if str(s).strip()]
+            clean_syns = list(dict.fromkeys(syns))
+            status_val = item.get("status") or "verified"
+            if status_val not in ("verified", "ai_draft", "needs_review"):
+                status_val = "needs_review"
+
+            b_name = item.get("business_name")
+            desc = item.get("description")
+            verified_at_val = now_dt if status_val == "verified" else None
+
+            stmt = pg_insert(KBColumnAlias).values(
+                id=uuid.uuid4(),
+                db_knowledgebase_id=kb_id,
+                tenant_id=tenant_uuid,
+                table_name=t_n,
+                column_name=c_n,
+                business_name=b_name,
+                description=desc,
+                aliases=clean_syns,
+                status=status_val,
+                verified_by=self.user_id if status_val == "verified" else None,
+                verified_at=verified_at_val,
+            ).on_conflict_do_update(
+                constraint="uq_k2b_column_aliases_kb_tbl_col",
+                set_={
+                    "business_name": b_name,
+                    "description": desc,
+                    "aliases": clean_syns,
+                    "status": status_val,
+                    "verified_by": self.user_id if status_val == "verified" else KBColumnAlias.verified_by,
+                    "verified_at": verified_at_val if status_val == "verified" else KBColumnAlias.verified_at,
+                    "updated_at": func.now(),
+                },
+            )
+            await self.db.execute(stmt)
+            saved_tables.add(t_n)
+
+        await self.db.commit()
+        for t_n in saved_tables:
+            await ColumnCatalogIndexer.index_columns(session=self.db, kb_id=kb_id, table_name=t_n)
+
+        try:
+            from ..retrieval.cache import SchemaRetrievalCache
+            SchemaRetrievalCache.get_instance().invalidate_kb(str(self.tenant_id), str(kb_id))
+        except Exception:
+            pass
+
+        return await self.get_column_mappings(kb_id=kb_id, table_name=list(saved_tables)[0] if len(saved_tables) == 1 else None)
+
+    async def verify_column_mappings(
+        self,
+        kb_id: uuid.UUID,
+        table_name: Optional[str] = None,
+        column_names: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Setup Step 6: Mark column(s) or all columns in a table as verified."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+        from sqlalchemy import update, and_, func
+        from ..models.column_alias import KBColumnAlias
+        from ..resolution import ColumnCatalogIndexer
+
+        conds = [KBColumnAlias.db_knowledgebase_id == kb_id]
+        if table_name:
+            conds.append(func.lower(KBColumnAlias.table_name) == table_name.lower())
+        if column_names:
+            conds.append(func.lower(KBColumnAlias.column_name).in_([c.lower() for c in column_names]))
+
+        await self.db.execute(
+            update(KBColumnAlias)
+            .where(and_(*conds))
+            .values(
+                status="verified",
+                verified_by=self.user_id,
+                verified_at=datetime.utcnow(),
+                updated_at=func.now(),
+            )
+        )
+        await self.db.commit()
+        await ColumnCatalogIndexer.index_columns(
+            session=self.db, kb_id=kb_id, table_name=table_name, column_names=column_names
+        )
+        return await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
+
+    async def resolve_phrase_match(
+        self,
+        kb_id: uuid.UUID,
+        phrase: str,
+        table_name: Optional[str] = None,
+        limit: int = 5,
+    ) -> Dict[str, Any]:
+        """Live 'Test a phrase' matcher for the Column Mapping UI."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from ..resolution import ColumnResolutionService
+        resolver = ColumnResolutionService(db=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
+        return await resolver.resolve_phrase(
+            kb_id=kb_id,
+            phrase=phrase,
+            table_name=table_name,
+            limit=limit,
+        )
+
+    # ============= NAMED METRICS (SETUP STEP 4) =============
+
+    async def list_semantic_metrics(self, kb_id: uuid.UUID) -> List[Dict[str, Any]]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import select
+        from ..models.semantic_catalog import KBSemanticMetric
+        res = await self.db.execute(
+            select(KBSemanticMetric)
+            .where(KBSemanticMetric.db_knowledgebase_id == kb_id)
+            .order_by(KBSemanticMetric.name.asc())
+        )
+        return [
+            {
+                "id": str(m.id),
+                "name": m.name,
+                "description": m.description,
+                "formula_sql": m.formula_sql,
+                "table_name": m.table_name,
+                "depends_on_columns": m.depends_on_columns or [],
+                "filter_condition": m.filter_condition,
+                "synonyms": m.synonyms or [],
+                "unit": m.unit,
+                "status": m.status,
+            }
+            for m in res.scalars().all()
+        ]
+
+    async def save_semantic_metric(self, kb_id: uuid.UUID, data: Dict[str, Any]) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import func
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from ..models.semantic_catalog import KBSemanticMetric
+        from ..resolution import ColumnCatalogIndexer
+
+        tenant_uuid = uuid.UUID(str(self.tenant_id))
+        m_id = uuid.UUID(str(data["id"])) if data.get("id") else uuid.uuid4()
+        syns = list(dict.fromkeys([str(s).strip() for s in (data.get("synonyms") or []) if str(s).strip()]))
+        deps = [str(d).strip() for d in (data.get("depends_on_columns") or []) if str(d).strip()]
+        status_val = data.get("status") or "verified"
+
+        stmt = pg_insert(KBSemanticMetric).values(
+            id=m_id,
+            db_knowledgebase_id=kb_id,
+            tenant_id=tenant_uuid,
+            name=str(data["name"]).strip(),
+            description=data.get("description"),
+            formula_sql=str(data["formula_sql"]).strip(),
+            table_name=data.get("table_name"),
+            depends_on_columns=deps,
+            filter_condition=data.get("filter_condition"),
+            synonyms=syns,
+            unit=data.get("unit"),
+            status=status_val,
+        ).on_conflict_do_update(
+            constraint="uq_k2b_semantic_metrics_kb_name",
+            set_={
+                "description": data.get("description"),
+                "formula_sql": str(data["formula_sql"]).strip(),
+                "table_name": data.get("table_name"),
+                "depends_on_columns": deps,
+                "filter_condition": data.get("filter_condition"),
+                "synonyms": syns,
+                "unit": data.get("unit"),
+                "status": status_val,
+                "updated_at": func.now(),
+            },
+        )
+        await self.db.execute(stmt)
+        await self.db.commit()
+        await ColumnCatalogIndexer.index_metrics(session=self.db, kb_id=kb_id)
+        return {"success": True, "metrics": await self.list_semantic_metrics(kb_id)}
+
+    async def suggest_semantic_metrics(self, kb_id: uuid.UUID, table_name: Optional[str] = None) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from ..resolution import ColumnDescriptionDrafter
+        mappings = await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
+        tables_payload = [
+            {"table_name": t_n, "columns": cols}
+            for t_n, cols in (mappings.get("tables") or {}).items()
+        ]
+        suggestions = await ColumnDescriptionDrafter.suggest_metrics(tables_payload)
+        for s in suggestions:
+            s["status"] = "ai_draft"
+            await self.save_semantic_metric(kb_id=kb_id, data=s)
+        return {"success": True, "suggested_count": len(suggestions), "metrics": await self.list_semantic_metrics(kb_id)}
+
+    async def delete_semantic_metric(self, kb_id: uuid.UUID, metric_id: uuid.UUID) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import delete
+        from ..models.semantic_catalog import KBSemanticMetric
+        await self.db.execute(
+            delete(KBSemanticMetric).where(
+                KBSemanticMetric.db_knowledgebase_id == kb_id,
+                KBSemanticMetric.id == metric_id,
+            )
+        )
+        await self.db.commit()
+        return {"success": True, "metrics": await self.list_semantic_metrics(kb_id)}
+
+    # ============= APPROVED JOINS (SETUP STEP 5) =============
+
+    async def list_approved_joins(self, kb_id: uuid.UUID) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import select
+        from ..models.user_mapping import KBUserMapping
+
+        res = await self.db.execute(
+            select(KBUserMapping).where(KBUserMapping.db_knowledgebase_id == kb_id)
+        )
+        db_joins = list(res.scalars().all())
+        joins_out: List[Dict[str, Any]] = []
+        seen: Set[tuple[str, str, str, str]] = set()
+        for j in db_joins:
+            j_key = (j.source_table.lower(), j.source_column.lower(), j.target_table.lower(), j.target_column.lower())
+            seen.add(j_key)
+            joins_out.append({
+                "id": str(j.id),
+                "source_table": j.source_table,
+                "source_column": j.source_column,
+                "target_table": j.target_table,
+                "target_column": j.target_column,
+                "relationship_type": j.relationship_type,
+                "description": j.description,
+                "is_active": j.is_active,
+                "status": getattr(j, "status", "approved") or "approved",
+                "source": getattr(j, "source", "user") or "user",
+            })
+
+        # Also include FK joins from latest snapshot not yet persisted in k2b_user_mapping
+        tables_info = await self._load_schema_tables_info(kb_id)
+        for tbl in tables_info:
+            src_tbl = tbl["table_name"]
+            for fk in tbl.get("foreign_keys") or []:
+                src_col = fk.get("column_name")
+                tgt_tbl = fk.get("target_table")
+                tgt_col = fk.get("target_column")
+                if not (src_col and tgt_tbl and tgt_col):
+                    continue
+                j_key = (src_tbl.lower(), src_col.lower(), tgt_tbl.lower(), tgt_col.lower())
+                if j_key not in seen:
+                    seen.add(j_key)
+                    joins_out.append({
+                        "id": None,
+                        "source_table": src_tbl,
+                        "source_column": src_col,
+                        "target_table": tgt_tbl,
+                        "target_column": tgt_col,
+                        "relationship_type": "many_to_one",
+                        "description": f"Foreign key join: {src_tbl}.{src_col} = {tgt_tbl}.{tgt_col}",
+                        "is_active": True,
+                        "status": "approved",
+                        "source": "fk_discovered",
+                    })
+        return {"success": True, "joins": joins_out}
+
+    async def save_approved_join(self, kb_id: uuid.UUID, data: Dict[str, Any]) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import func
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from ..models.user_mapping import KBUserMapping
+
+        tenant_uuid = uuid.UUID(str(self.tenant_id))
+        status_val = data.get("status") or "approved"
+        is_active_val = status_val != "rejected"
+
+        stmt = pg_insert(KBUserMapping).values(
+            id=uuid.uuid4(),
+            db_knowledgebase_id=kb_id,
+            tenant_id=tenant_uuid,
+            source_table=str(data["source_table"]).strip(),
+            source_column=str(data["source_column"]).strip(),
+            target_table=str(data["target_table"]).strip(),
+            target_column=str(data["target_column"]).strip(),
+            relationship_type=data.get("relationship_type") or "many_to_one",
+            is_active=is_active_val,
+            status=status_val,
+            source=data.get("source") or "user",
+            description=data.get("description"),
+        ).on_conflict_do_update(
+            constraint="uq_kb_user_mapping",
+            set_={
+                "relationship_type": data.get("relationship_type") or "many_to_one",
+                "is_active": is_active_val,
+                "status": status_val,
+                "description": data.get("description"),
+            },
+        )
+        await self.db.execute(stmt)
+        await self.db.commit()
+        return await self.list_approved_joins(kb_id)
+
+    async def delete_approved_join(self, kb_id: uuid.UUID, join_id: uuid.UUID) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import delete
+        from ..models.user_mapping import KBUserMapping
+        await self.db.execute(
+            delete(KBUserMapping).where(
+                KBUserMapping.db_knowledgebase_id == kb_id,
+                KBUserMapping.id == join_id,
+            )
+        )
+        await self.db.commit()
+        return await self.list_approved_joins(kb_id)
+
+    # ============= UNMATCHED TERMS REVIEW QUEUE =============
+
+    async def list_unmatched_terms(self, kb_id: uuid.UUID) -> List[Dict[str, Any]]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import select
+        from ..models.semantic_catalog import KBUnmatchedTerm
+        res = await self.db.execute(
+            select(KBUnmatchedTerm)
+            .where(
+                KBUnmatchedTerm.db_knowledgebase_id == kb_id,
+                KBUnmatchedTerm.status == "pending",
+            )
+            .order_by(KBUnmatchedTerm.occurrence_count.desc())
+        )
+        return [
+            {
+                "id": str(t.id),
+                "term": t.term,
+                "sample_question": t.sample_question,
+                "occurrence_count": t.occurrence_count,
+                "status": t.status,
+            }
+            for t in res.scalars().all()
+        ]
+
+    async def resolve_unmatched_term(
+        self,
+        kb_id: uuid.UUID,
+        term_id: uuid.UUID,
+        table_name: Optional[str] = None,
+        column_name: Optional[str] = None,
+        action: str = "map",
+    ) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import select
+        from ..models.semantic_catalog import KBUnmatchedTerm
+        from ..resolution import ColumnResolutionService
+
+        res = await self.db.execute(
+            select(KBUnmatchedTerm).where(
+                KBUnmatchedTerm.db_knowledgebase_id == kb_id,
+                KBUnmatchedTerm.id == term_id,
+            )
+        )
+        rec = res.scalar_one_or_none()
+        if not rec:
+            raise TenantMismatchError(detail="Unmatched term not found.")
+
+        if action == "ignore":
+            rec.status = "ignored"
+        elif table_name and column_name:
+            resolver = ColumnResolutionService(db=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
+            await resolver.save_learned_synonym(kb_id=kb_id, table_name=table_name, column_name=column_name, phrase=rec.term)
+            rec.status = "mapped"
+            rec.mapped_table = table_name
+            rec.mapped_column = column_name
+
+        await self.db.commit()
+        return {"success": True, "terms": await self.list_unmatched_terms(kb_id)}
+
+    # ============= PHASE 2: VALUE MAPPING & RESOLUTION =============
+
+    async def get_value_mappings(
+        self, kb_id: uuid.UUID, table_name: str, column_name: str
+    ) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import select, and_, func
+        from ..models.column_alias import KBColumnAlias
+        from ..knowledge.models.knowledge_items import KB2EntityValue
+        from ..resolution import classify_text_column
+
+        col_res = await self.db.execute(
+            select(KBColumnAlias).where(
+                KBColumnAlias.db_knowledgebase_id == kb_id,
+                func.lower(KBColumnAlias.table_name) == table_name.lower(),
+                func.lower(KBColumnAlias.column_name) == column_name.lower(),
+            )
+        )
+        col_rec = col_res.scalar_one_or_none()
+        method = classify_text_column(
+            column_name=column_name,
+            data_type=col_rec.data_type if col_rec else None,
+            distinct_count=col_rec.distinct_count if col_rec else None,
+            override_method=getattr(col_rec, "value_matching_method", "auto") if col_rec else "auto",
+        )
+
+        val_res = await self.db.execute(
+            select(KB2EntityValue).where(
+                and_(
+                    KB2EntityValue.db_knowledgebase_id == kb_id,
+                    func.lower(KB2EntityValue.table_name) == table_name.lower(),
+                    func.lower(KB2EntityValue.column_name) == column_name.lower(),
+                )
+            ).order_by(KB2EntityValue.frequency_count.desc().nullslast())
+        )
+        vals = [
+            {
+                "id": str(v.id),
+                "raw_value": v.raw_value,
+                "meaning": v.meaning,
+                "synonyms": v.synonyms if isinstance(v.synonyms, list) else [],
+                "frequency_count": v.frequency_count or 0,
+                "is_new": bool(getattr(v, "is_new", False)),
+                "status": getattr(v, "status", "new") or "new",
+            }
+            for v in val_res.scalars().all()
+        ]
+
+        return {
+            "success": True,
+            "table_name": table_name,
+            "column_name": column_name,
+            "business_name": col_rec.business_name if col_rec else None,
+            "distinct_count": col_rec.distinct_count if col_rec else len(vals),
+            "value_matching_method": method,
+            "auto_apply_threshold": float(getattr(col_rec, "auto_apply_threshold", 0.85) if col_rec else 0.85),
+            "ask_user_min_threshold": float(getattr(col_rec, "ask_user_min_threshold", 0.50) if col_rec else 0.50),
+            "values": vals,
+        }
+
+    async def sync_value_index(
+        self, kb_id: uuid.UUID, table_name: Optional[str] = None, column_name: Optional[str] = None
+    ) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
+        from ..resolution import ValueIndexBuilder
+        stats = await ValueIndexBuilder.sync_value_index(
+            session=self.db,
+            tenant_id=uuid.UUID(str(self.tenant_id)),
+            kb_id=kb_id,
+            conn_config=config,
+            target_table=table_name,
+            target_column=column_name,
+        )
+        return {"success": True, **stats}
+
+    async def draft_value_meanings(
+        self, kb_id: uuid.UUID, table_name: str, column_name: str
+    ) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from ..resolution import ValueIndexBuilder
+        drafted = await ValueIndexBuilder.draft_code_meanings(
+            session=self.db,
+            kb_id=kb_id,
+            table_name=table_name,
+            column_name=column_name,
+        )
+        res = await self.get_value_mappings(kb_id=kb_id, table_name=table_name, column_name=column_name)
+        res["drafted_count"] = len(drafted)
+        return res
+
+    async def save_value_mappings(
+        self, kb_id: uuid.UUID, data: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        from sqlalchemy import update, and_, func
+        from ..models.column_alias import KBColumnAlias
+        from ..knowledge.models.knowledge_items import KB2EntityValue
+
+        t_name = str(data["table_name"]).strip()
+        c_name = str(data["column_name"]).strip()
+
+        await self.db.execute(
+            update(KBColumnAlias)
+            .where(
+                and_(
+                    KBColumnAlias.db_knowledgebase_id == kb_id,
+                    func.lower(KBColumnAlias.table_name) == t_name.lower(),
+                    func.lower(KBColumnAlias.column_name) == c_name.lower(),
+                )
+            )
+            .values(
+                value_matching_method=data.get("value_matching_method", "auto"),
+                auto_apply_threshold=float(data.get("auto_apply_threshold", 0.85)),
+                ask_user_min_threshold=float(data.get("ask_user_min_threshold", 0.50)),
+                updated_at=func.now(),
+            )
+        )
+
+        for v in data.get("values") or []:
+            raw_v = str(v.get("raw_value") or "").strip()
+            if not raw_v:
+                continue
+            syns = list(dict.fromkeys([str(s).strip() for s in (v.get("synonyms") or []) if str(s).strip()]))
+            await self.db.execute(
+                update(KB2EntityValue)
+                .where(
+                    and_(
+                        KB2EntityValue.db_knowledgebase_id == kb_id,
+                        func.lower(KB2EntityValue.table_name) == t_name.lower(),
+                        func.lower(KB2EntityValue.column_name) == c_name.lower(),
+                        func.lower(KB2EntityValue.raw_value) == raw_v.lower(),
+                    )
+                )
+                .values(
+                    meaning=v.get("meaning"),
+                    synonyms=syns,
+                    is_new=False,
+                    status=v.get("status") or "verified",
+                )
+            )
+
+        await self.db.commit()
+        return await self.get_value_mappings(kb_id=kb_id, table_name=t_name, column_name=c_name)
+
+
 
 
 

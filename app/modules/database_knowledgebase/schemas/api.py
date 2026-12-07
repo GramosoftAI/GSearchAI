@@ -278,5 +278,114 @@ class DuckDBSyncConfigRequest(BaseModel):
     sync_enabled: bool
 
 
+# ============= SECTION 1: COLUMN MAPPING, METRICS, APPROVED JOINS =============
+
+class ColumnMappingSaveItem(BaseModel):
+    """Single column mapping entry (business name, description, synonyms, status)."""
+    model_config = ConfigDict(extra="ignore")
+
+    table_name: str = Field(..., min_length=1, max_length=255)
+    column_name: str = Field(..., min_length=1, max_length=255)
+    business_name: Optional[str] = Field(default=None, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    synonyms: List[str] = Field(default_factory=list)
+    status: str = Field(default="verified")  # verified | ai_draft | needs_review
+
+
+class ColumnMappingBatchSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    items: List[ColumnMappingSaveItem] = Field(default_factory=list)
+
+
+class ColumnMappingDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    table_name: Optional[str] = None
+    overwrite_verified: bool = False
+
+
+class ColumnMappingVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    table_name: Optional[str] = None
+    column_names: Optional[List[str]] = None
+
+
+class ResolvePhraseRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    phrase: str = Field(..., min_length=1, max_length=500)
+    table_name: Optional[str] = None
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class SemanticMetricRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(default=None, max_length=2000)
+    formula_sql: str = Field(..., min_length=1, max_length=2000)
+    table_name: Optional[str] = Field(default=None, max_length=255)
+    depends_on_columns: List[str] = Field(default_factory=list)
+    filter_condition: Optional[str] = Field(default=None, max_length=1000)
+    synonyms: List[str] = Field(default_factory=list)
+    unit: Optional[str] = Field(default=None, max_length=64)
+    status: str = Field(default="verified")
+
+
+class ApprovedJoinRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    source_table: str = Field(..., min_length=1, max_length=255)
+    source_column: str = Field(..., min_length=1, max_length=255)
+    target_table: str = Field(..., min_length=1, max_length=255)
+    target_column: str = Field(..., min_length=1, max_length=255)
+    relationship_type: str = Field(default="many_to_one", max_length=50)
+    description: Optional[str] = Field(default=None, max_length=1000)
+    status: str = Field(default="approved")  # approved | rejected | suggested
+    source: str = Field(default="user")
+
+
+class UnmatchedTermResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    table_name: Optional[str] = None
+    column_name: Optional[str] = None
+    action: str = Field(default="map")  # map | ignore
+
+
+# ============= PHASE 2: VALUE MAPPING & CONFIGURATION =============
+
+class ValueMappingEntry(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    raw_value: str
+    meaning: Optional[str] = None
+    synonyms: List[str] = Field(default_factory=list)
+    status: str = Field(default="verified")
+
+
+class ValueMappingSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    table_name: str = Field(..., min_length=1, max_length=255)
+    column_name: str = Field(..., min_length=1, max_length=255)
+    value_matching_method: str = Field(default="auto")  # auto | value_index | live_lookup | identifier | code_mapping
+    auto_apply_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
+    ask_user_min_threshold: float = Field(default=0.50, ge=0.0, le=1.0)
+    values: List[ValueMappingEntry] = Field(default_factory=list)
+
+
+class ValueMappingDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    table_name: str = Field(..., min_length=1, max_length=255)
+    column_name: str = Field(..., min_length=1, max_length=255)
+
+
+
+
 
 

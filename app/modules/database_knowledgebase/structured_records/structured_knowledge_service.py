@@ -63,7 +63,16 @@ settings = get_settings()
 EmbedOneFn = Callable[[str], Awaitable[List[float]]]
 SQLGenFn = Callable[[str, str, StructuredEntityProfile], Awaitable[str]]
 
-_TICKET_ID_RE = re.compile(r"\b((?:INC|SR|CHG|PRB)-\d+)\b", re.IGNORECASE)
+_TICKET_ID_RE = re.compile(r"\b((?:INC|SR|CHG|PRB)[-\s]?\d+)\b", re.IGNORECASE)
+
+
+def _normalize_ticket_id(raw_id: str) -> str:
+    """Normalize 'inc 0444' or 'inc0444' -> 'INC-0444'."""
+    s = re.sub(r"[\s]+", "-", (raw_id or "").strip().upper())
+    m = re.fullmatch(r"(INC|SR|CHG|PRB)(\d+)", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    return s
 
 
 class AnalyticalSQLResult(BaseModel):
@@ -748,6 +757,433 @@ class StructuredKnowledgeService:
             sql = re.sub(r"\s*```$", "", sql).strip()
         return sql
 
+    async def _resolve_profiles_for_kb(
+        self,
+        kb: DatabaseKnowledgebase,
+    ) -> List[Tuple[StructuredEntityProfile, int]]:
+        """Resolve schema-validated profiles and estimated table row counts directly from PostgreSQL."""
+        from .schema_resolver import SchemaDrivenProfileResolver
+
+        adapter = self.source_adapter_factory(kb)
+        resolved = await SchemaDrivenProfileResolver.resolve_profiles_for_kb(
+            kb=kb,
+            adapter=adapter,
+        )
+        return [
+            (prof, int(tbl.estimated_rows) if tbl is not None else 0)
+            for prof, tbl in resolved
+        ]
+
+    async def _live_pg_duckdb_style_search(
+        self,
+        *,
+        kb: DatabaseKnowledgebase,
+        profile: StructuredEntityProfile,
+        query: str,
+        explicit_ticket_ids: List[str],
+        top_k: int,
+        estimated_total_rows: int = 0,
+    ) -> List[TicketEvidence]:
+        """Direct schema-driven live-PostgreSQL search using DuckDB-equivalent BM25, stem, paraphrase, Stage 1.5 & resolution-priority logic without full-table ingestion."""
+        from .duckdb_table_service import _stem_token
+
+        _LOW_SIGNAL_MODIFIERS = {
+            "current", "revised", "new", "old", "same", "greater", "less",
+            "equal", "following", "mentioned", "regarding", "between",
+            "detail", "details", "value", "values", "compared", "respectively",
+        }
+        _PARAPHRASE_EXPANSIONS = {
+            "unable": {"error", "issue", "failed", "failing", "not", "blocked"},
+            "release": {"released", "unreleased", "pending", "irn", "invoice"},
+            "invoice": {"irn", "grn", "billing"},
+            "irn": {"invoice", "generated", "pending"},
+            "grn": {"pending", "duplicate", "shipping", "invoice", "stdn"},
+            "stdn": {"grn", "auto", "delete", "delet", "stock", "transfer"},
+            "delet": {"delete", "deletion", "remove"},
+            "delete": {"delet", "deletion", "remove"},
+            "forgotten": {"forgot", "reset", "password"},
+            "forgot": {"forgotten", "reset", "password"},
+            "emailid": {"email", "mail", "id"},
+            "email": {"mail", "emailid", "password", "reset", "transfer", "copy", "datas"},
+            "mail": {"email", "emailid", "password", "reset", "transfer", "copy", "datas"},
+            "monitor": {"thinclient", "display", "screen", "lines", "power"},
+            "turning": {"power", "off"},
+            "black": {"off", "display", "monitor"},
+            "signage": {"win", "windows", "dep", "upgrade"},
+            "bin": {"stock", "location", "grid", "inventory"},
+        }
+
+        q_norm_tokens = set(tokenize_normalized(query))
+        q_norm_stems = {_stem_token(t) for t in q_norm_tokens}
+        substantive_q_tokens = {t for t in q_norm_tokens if _stem_token(t) not in _LOW_SIGNAL_MODIFIERS} or set(q_norm_tokens)
+        substantive_q_stems = {_stem_token(t) for t in substantive_q_tokens}
+
+        q_expanded_tokens = set(q_norm_tokens)
+        for t in q_norm_tokens:
+            q_expanded_tokens.update(_PARAPHRASE_EXPANSIONS.get(t, set()))
+
+        substantive_terms = sorted(
+            substantive_q_tokens | {st for st in substantive_q_stems if len(st) >= 3},
+            key=len,
+        )
+        search_terms = sorted(q_expanded_tokens | {st for st in q_norm_stems if len(st) >= 3}, key=len, reverse=True)
+
+        adapter = self.source_adapter_factory(kb)
+        live_rows: List[Dict[str, Any]] = []
+        exact_mode = False
+        try:
+            if explicit_ticket_ids and hasattr(adapter, "fetch_by_business_keys"):
+                live_rows = await asyncio.wait_for(
+                    adapter.fetch_by_business_keys(profile, explicit_ticket_ids),
+                    timeout=self.live_verify_timeout_seconds,
+                )
+                if live_rows:
+                    exact_mode = True
+            if not live_rows and hasattr(adapter, "search_live_tickets_sql"):
+                live_rows = await asyncio.wait_for(
+                    adapter.search_live_tickets_sql(
+                        profile,
+                        search_terms=search_terms,
+                        explicit_ticket_ids=explicit_ticket_ids,
+                        limit=150,
+                        substantive_terms=substantive_terms,
+                    ),
+                    timeout=max(self.live_verify_timeout_seconds, 5.0),
+                )
+        except Exception as live_err:
+            logger.debug(f"[StructuredKnowledgeService] Live direct PG search skipped for KB {kb.id}: {live_err}")
+            return []
+
+        if not live_rows:
+            return []
+
+        pii_blocked = {c.lower() for c in profile.pii_blocked_columns}
+        now = datetime.now(timezone.utc)
+
+        desc_cols = list(profile.description_columns or [])
+        res_cols = list(profile.resolution_columns or [])
+        subj_key = profile.subject_column or "subject"
+        st_key = profile.status_column or "status_code"
+        is_generic_table = profile.entity_type == "generic_table" or (
+            not desc_cols and not res_cols and subj_key == profile.business_key
+        )
+
+        support_cols = [
+            c for c in (
+                [st_key, "ticket_status", profile.group_column, profile.priority_column, "reason_for_onhold_pending"]
+                + list(profile.category_columns or [])
+                + list(profile.branch_columns or [])
+            )
+            if c
+        ]
+
+        def _clean_cell(val: Any) -> str:
+            s = str(val or "").strip()
+            return "" if not s or s.upper() == "NULL" else s
+
+        def _pick_first_text(row: Dict[str, Any], keys: List[str]) -> str:
+            for k in keys:
+                val = _clean_cell(row.get(k))
+                if val:
+                    return HTMLNormalizer.clean_html(val) if ("<" in val and ">" in val) or "mso-" in val.lower() else HTMLNormalizer._clean_plain_text(val)
+            return ""
+
+        def _row_to_evidence(
+            row: Dict[str, Any],
+            score: float,
+            diag: Optional[Dict[str, Any]] = None,
+        ) -> TicketEvidence:
+            safe = {k: v for k, v in row.items() if k.lower() not in pii_blocked}
+            clean_desc = _pick_first_text(safe, desc_cols)
+            clean_res = _pick_first_text(safe, res_cols)
+            tnum = _clean_cell(safe.get(profile.business_key) or safe.get(profile.primary_key))
+            pk_val = _clean_cell(safe.get(profile.primary_key) or tnum)
+            raw_subj = _clean_cell(safe.get(subj_key))
+            subj = HTMLNormalizer.clean_html(raw_subj) if ("<" in raw_subj and ">" in raw_subj) else raw_subj
+            st_code = _clean_cell(safe.get(st_key))
+            attachments = HTMLNormalizer.extract_attachment_filenames(safe.get("attachment_file_paths"))
+
+            if is_generic_table and not clean_desc:
+                clean_desc = " | ".join(
+                    f"{k}: {_clean_cell(v)}"
+                    for k, v in safe.items()
+                    if _clean_cell(v) and k not in {profile.primary_key, profile.business_key}
+                )[:2000]
+
+            ev = TicketEvidenceVerifier.verify_record(
+                profile=profile,
+                source_pk=pk_val,
+                ticket_num=tnum.upper(),
+                subject=subj,
+                cleaned_description=clean_desc,
+                status_code=st_code,
+                resolution_text=clean_res,
+                raw_row=safe,
+                freshness_status=FreshnessStatus.LIVE_VERIFIED,
+                last_synced_at=now,
+                attachment_filenames=attachments,
+                similarity_score=round(float(score), 4),
+            )
+            ev.db_knowledgebase_id = str(kb.id)
+            ev.table_name = f"{profile.schema_name}.{profile.table_name}"
+            if diag:
+                ev.matched_fields = list(diag.get("matched_fields") or [])
+                ev.description_matched_terms = list(diag.get("description_matched_terms") or [])
+                ev.missing_rare_terms_in_description = list(diag.get("missing_rare_terms") or [])
+                if diag.get("is_subject_only"):
+                    ev.relevance_warning = (
+                        "Matched on subject only; ticket description covers a different issue — "
+                        "verify relevance carefully and do NOT treat similar subject alone as proof."
+                    )
+                ev.supporting_metadata = {
+                    k: safe.get(k)
+                    for k in (
+                        "category", "sub_category", "sub_sub_category",
+                        "branch_name", "branch_code", "priority_code",
+                        "reason_for_onhold_pending", "entered_on",
+                        "resolve_date", "reopen_date",
+                    )
+                    if safe.get(k) not in (None, "")
+                }
+            return ev
+
+        if exact_mode:
+            return [_row_to_evidence(r, 1.0) for r in live_rows[:top_k]]
+
+        q_ngrams = _char_ngrams(query)
+
+        # Calibrate IDF against estimated full-table size when available so pre-filtered SQL results
+        # do not collapse rare-term IDF to 0.15.
+        effective_total_docs = max(len(live_rows), estimated_total_rows, 1)
+        doc_freq: Counter = Counter()
+        prepared: List[Dict[str, Any]] = []
+
+        for row in live_rows:
+            if is_generic_table:
+                row_all_txt = " ".join(
+                    _clean_cell(v) for k, v in row.items()
+                    if k.lower() not in pii_blocked and _clean_cell(v)
+                )
+                row_toks = set(tokenize_normalized(row_all_txt))
+                row_stems = {_stem_token(t) for t in row_toks}
+                for st in row_stems:
+                    doc_freq[st] += 1
+                prepared.append({
+                    "row": row,
+                    "all_txt": row_all_txt,
+                    "row_toks": row_toks,
+                    "row_stems": row_stems,
+                })
+            else:
+                raw_subj = _clean_cell(row.get(subj_key))
+                subj = HTMLNormalizer.clean_html(raw_subj) if ("<" in raw_subj and ">" in raw_subj) else raw_subj
+                desc = _pick_first_text(row, desc_cols)
+                res = _pick_first_text(row, res_cols)
+                tnum = _clean_cell(row.get(profile.business_key))
+                st_code = _clean_cell(row.get(st_key))
+
+                s_toks = set(tokenize_normalized(subj))
+                d_toks = set(tokenize_normalized(desc))
+                r_toks = set(tokenize_normalized(res))
+                supp_toks: set[str] = set()
+                for sc in support_cols:
+                    sv = _clean_cell(row.get(sc))
+                    if sv:
+                        supp_toks.update(tokenize_normalized(sv))
+
+                s_stems = {_stem_token(t) for t in s_toks}
+                d_stems = {_stem_token(t) for t in d_toks}
+                r_stems = {_stem_token(t) for t in r_toks}
+                supp_stems = {_stem_token(t) for t in supp_toks}
+                u_stems = s_stems | d_stems | r_stems | supp_stems
+                for st in u_stems:
+                    doc_freq[st] += 1
+                prepared.append({
+                    "row": row,
+                    "subj": subj,
+                    "desc": desc,
+                    "res": res,
+                    "tnum": tnum,
+                    "st_code": st_code,
+                    "s_toks": s_toks,
+                    "d_toks": d_toks,
+                    "r_toks": r_toks,
+                    "supp_toks": supp_toks,
+                    "s_stems": s_stems,
+                    "d_stems": d_stems,
+                    "r_stems": r_stems,
+                    "supp_stems": supp_stems,
+                    "u_stems": u_stems,
+                })
+
+        idf_map = {
+            st: max(0.15, math.log(1.0 + max(0, effective_total_docs - df + 0.5) / (df + 0.5)))
+            for st, df in doc_freq.items()
+        }
+        default_rare_idf = math.log(1.0 + (effective_total_docs + 0.5) / 0.5)
+        total_q_idf = max(sum(idf_map.get(st, default_rare_idf) for st in q_norm_stems), 1e-6)
+        rare_q_stems = {
+            qst for qst in substantive_q_stems
+            if idf_map.get(qst, default_rare_idf) >= 0.45
+        }
+
+        def _field_idf(toks: set[str], stems: set[str]) -> float:
+            sc = 0.0
+            seen: set[str] = set()
+            for qt in q_norm_tokens:
+                qst = _stem_token(qt)
+                w = idf_map.get(qst, default_rare_idf)
+                if qt in toks and qst not in seen:
+                    sc += w
+                    seen.add(qst)
+            for qst in q_norm_stems:
+                if qst not in seen and qst in stems:
+                    sc += 0.85 * idf_map.get(qst, default_rare_idf)
+                    seen.add(qst)
+            return sc
+
+        scored: List[Tuple[float, Dict[str, Any], bool, int, str, Dict[str, Any]]] = []
+        for item in prepared:
+            if is_generic_table:
+                row_toks = item["row_toks"]
+                row_stems = item["row_stems"]
+                overlap = sum(
+                    idf_map.get(_stem_token(t), 1.0)
+                    for t in q_expanded_tokens
+                    if t in row_toks or _stem_token(t) in row_stems
+                ) * 2.0
+                ngram_sim = _cosine_counter(q_ngrams, _char_ngrams(item["all_txt"][:800])) * 4.0
+                total_sc = overlap + ngram_sim
+                if (overlap > 0 or ngram_sim >= 0.65) and total_sc > 0.25:
+                    scored.append((total_sc, item["row"], False, 1, "", {"matched_fields": ["generic_row"]}))
+                continue
+
+            s_idf = _field_idf(item["s_toks"], item["s_stems"])
+            d_idf = _field_idf(item["d_toks"], item["d_stems"])
+            r_idf = _field_idf(item["r_toks"], item["r_stems"])
+            supp_idf = _field_idf(item["supp_toks"], item["supp_stems"])
+
+            matched_desc_stems = {qst for qst in q_norm_stems if qst in item["d_stems"]}
+            desc_cov = (
+                sum(idf_map.get(qst, default_rare_idf) for qst in matched_desc_stems)
+                / total_q_idf
+            )
+            rare_desc_bonus = sum(
+                idf_map.get(qst, default_rare_idf)
+                for qst in rare_q_stems
+                if qst in item["d_stems"]
+            ) * 2.5
+            is_subject_only = bool(s_idf > 0 and d_idf == 0 and r_idf == 0 and bool(item["desc"]))
+
+            u_toks = item["s_toks"] | item["d_toks"] | item["r_toks"]
+            u_stems = item["s_stems"] | item["d_stems"] | item["r_stems"]
+            para = sum(
+                0.7 * idf_map.get(_stem_token(pt), 0.5)
+                for pt in q_expanded_tokens
+                if pt in u_toks or _stem_token(pt) in u_stems
+            )
+            concept_cov = sum(
+                idf_map.get(st, default_rare_idf) for st in q_norm_stems if st in u_stems
+            ) / total_q_idf
+            tnum_boost = 10.0 if (item["tnum"] and item["tnum"].lower() in query.lower()) else 0.0
+            combined_txt = f"{item['subj']} {item['desc'][:1500]} {item['res'][:500]}".strip()
+            ngram_sim = _cosine_counter(q_ngrams, _char_ngrams(combined_txt)) * 1.5
+
+            base = (
+                tnum_boost
+                + (d_idf * 5.5)
+                + (desc_cov * 6.0)
+                + rare_desc_bonus
+                + (s_idf * 2.5)
+                + (r_idf * 2.5)
+                + (supp_idf * 1.0)
+                + para
+                + (concept_cov * 4.0)
+                + ngram_sim
+            )
+            if is_subject_only and not tnum_boost:
+                base *= 0.35
+
+            quality_bonus = 0.0
+            if not is_subject_only and base >= 0.45 and (d_idf > 0 or tnum_boost > 0 or s_idf > 0):
+                st_upper = item["st_code"].upper()
+                st_def = profile.status_mapping.get(st_upper)
+                is_res = bool(
+                    (st_def and st_def.is_resolved)
+                    or st_upper in {"RESOLVED", "CLOSED", "GSLSTRES", "GSLSTCLS"}
+                )
+                rq = TicketEvidenceVerifier.classify_resolution_quality(item["res"], is_res)
+                cov_gate = min(1.0, 0.35 + max(desc_cov, concept_cov))
+                if rq == ResolutionQuality.ACTIONABLE_SPECIFIC:
+                    quality_bonus = (2.25 if is_res else 1.5) * cov_gate
+                elif rq == ResolutionQuality.CONFIRMATION_ONLY:
+                    quality_bonus = (1.15 if is_res else 0.75) * cov_gate
+                elif is_res and rq != ResolutionQuality.CONTRADICTORY:
+                    quality_bonus = 0.25 * cov_gate
+
+            total_sc = base + quality_bonus
+            matched_substantive = substantive_q_stems & item["u_stems"]
+            max_substantive_idf = max(
+                (idf_map.get(st, 0.0) for st in matched_substantive),
+                default=0.0,
+            )
+            sufficient_substantive_match = (
+                tnum_boost > 0
+                or (len(substantive_q_stems) <= 2 and len(matched_substantive) >= 1 and total_sc >= 1.25)
+                or (len(matched_substantive) >= 2 and total_sc >= 1.5)
+                or (len(matched_substantive) == 1 and max_substantive_idf >= 1.6 and total_sc >= 3.0)
+            )
+            has_lexical_evidence = (
+                tnum_boost > 0 or d_idf > 0 or s_idf > 0 or r_idf > 0 or para > 0
+            )
+            if has_lexical_evidence and sufficient_substantive_match:
+                matched_fields = []
+                if s_idf > 0:
+                    matched_fields.append("subject")
+                if d_idf > 0:
+                    matched_fields.append("description")
+                if r_idf > 0:
+                    matched_fields.append("action_taken_resolution")
+                if not matched_fields:
+                    matched_fields.append("metadata_or_ngram")
+                missing_rare = sorted(qst for qst in rare_q_stems if qst not in u_stems)
+                diag = {
+                    "score": round(total_sc, 3),
+                    "desc_cov": round(desc_cov, 3),
+                    "desc_hits": len(matched_desc_stems),
+                    "is_subject_only": is_subject_only,
+                    "matched_fields": matched_fields,
+                    "description_matched_terms": sorted(matched_desc_stems),
+                    "missing_rare_terms": missing_rare,
+                }
+                scored.append((total_sc, item["row"], is_subject_only, len(matched_desc_stems), item["tnum"], diag))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        if not scored:
+            return []
+
+        if is_generic_table:
+            shortlisted_pairs = [(sc, r, diag) for sc, r, _, _, _, diag in scored[:top_k]]
+        else:
+            # Stage 1.5 Contextual Shortlist (matches DuckDB): exclude subject-only false positives
+            # when strong description matches exist, and filter out < 55% noise.
+            top_score = scored[0][0]
+            strong_desc_exists = any(dh > 0 and not so for _, _, so, dh, _, _ in scored[:top_k])
+            shortlisted_pairs = []
+            if strong_desc_exists:
+                for sc, r, so, _, tnum, diag in scored:
+                    if so and not (tnum and tnum.lower() in query.lower()):
+                        continue
+                    if sc >= top_score * 0.55 or len(shortlisted_pairs) == 0:
+                        shortlisted_pairs.append((sc, r, diag))
+                    if len(shortlisted_pairs) >= min(top_k, 5):
+                        break
+            else:
+                shortlisted_pairs = [(sc, r, diag) for sc, r, _, _, _, diag in scored[:min(top_k, 3)]]
+
+        max_sc = max(shortlisted_pairs[0][0], 1.0)
+        return [_row_to_evidence(r, min(0.99, sc / max_sc), diag) for sc, r, diag in shortlisted_pairs]
+
     async def retrieve(
         self,
         *,
@@ -761,7 +1197,7 @@ class StructuredKnowledgeService:
         """Execute Stage 1 retrieval, Stage 2 live verification, and audit logging."""
         query_id = str(uuid.uuid4())
         ops = set(operations or ["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"])
-        explicit_ids = [t.upper() for t in (ticket_ids or _TICKET_ID_RE.findall(query))]
+        explicit_ids = [_normalize_ticket_id(t) for t in (ticket_ids or _TICKET_ID_RE.findall(query))]
 
         db_kbs = await self._get_agent_db_kbs(agent_id)
         if not db_kbs:
@@ -782,8 +1218,11 @@ class StructuredKnowledgeService:
 
         # Path C: Analytical SQL when requested
         analytical_result: Optional[AnalyticalSQLResult] = None
+        resolved_profiles_cache: Dict[uuid.UUID, List[Tuple[StructuredEntityProfile, int]]] = {}
         if "RUN_SQL_AGGREGATION" in ops:
-            profile = self._default_profile_for_kb(primary_kb)
+            primary_profiles = await self._resolve_profiles_for_kb(primary_kb)
+            resolved_profiles_cache[primary_kb.id] = primary_profiles
+            profile = primary_profiles[0][0] if primary_profiles else self._default_profile_for_kb(primary_kb)
             allowed_cols = ", ".join(profile.allowed_non_pii_columns())
             schema_doc = wrap_untrusted_metadata(
                 f"Table: {profile.qualified_table()}\n"
@@ -808,30 +1247,52 @@ class StructuredKnowledgeService:
 
         if ops & {"EXACT_TICKET_LOOKUP", "SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"} or not analytical_result:
             kb_map = {kb.id: kb for kb in db_kbs}
-            candidates = await self._stage1_hybrid_candidates(
-                kb_ids=list(kb_map.keys()),
-                query=query,
-                ticket_ids=explicit_ids,
-                top_n=max(top_k * 2, 6),
-            )
+            seen_ticket_nums: set[str] = set()
+            for kb_obj in db_kbs:
+                prof_pairs = resolved_profiles_cache.get(kb_obj.id)
+                if prof_pairs is None:
+                    prof_pairs = await self._resolve_profiles_for_kb(kb_obj)
+                    resolved_profiles_cache[kb_obj.id] = prof_pairs
+                for prof, est_rows in prof_pairs:
+                    live_hits = await self._live_pg_duckdb_style_search(
+                        kb=kb_obj,
+                        profile=prof,
+                        query=query,
+                        explicit_ticket_ids=explicit_ids,
+                        top_k=max(top_k, 5),
+                        estimated_total_rows=est_rows,
+                    )
+                    for ev in live_hits:
+                        key = (ev.ticket_num or ev.source_pk).upper()
+                        if key not in seen_ticket_nums:
+                            seen_ticket_nums.add(key)
+                            all_verified.append(ev)
 
-            # Group candidates by KB for per-KB live verification
-            by_kb: Dict[uuid.UUID, List[Tuple[DBStructuredRecord, float]]] = {}
-            for rec, sc in candidates:
-                by_kb.setdefault(rec.db_knowledgebase_id, []).append((rec, sc))
-
-            for kb_uuid, kb_cands in by_kb.items():
-                kb_obj = kb_map[kb_uuid]
-                prof = self._default_profile_for_kb(kb_obj)
-                verified, warns, missing = await self._stage2_live_verify(
-                    kb=kb_obj,
-                    profile=prof,
-                    candidates=kb_cands[:5],  # Cap live verification at Top-5 per KB
-                    explicit_ticket_ids=explicit_ids,
+            if not all_verified:
+                candidates = await self._stage1_hybrid_candidates(
+                    kb_ids=list(kb_map.keys()),
+                    query=query,
+                    ticket_ids=explicit_ids,
+                    top_n=max(top_k * 2, 6),
                 )
-                all_verified.extend(verified)
-                all_warnings.extend(warns)
-                all_missing.extend(missing)
+
+                # Group candidates by KB for per-KB live verification
+                by_kb: Dict[uuid.UUID, List[Tuple[DBStructuredRecord, float]]] = {}
+                for rec, sc in candidates:
+                    by_kb.setdefault(rec.db_knowledgebase_id, []).append((rec, sc))
+
+                for kb_uuid, kb_cands in by_kb.items():
+                    kb_obj = kb_map[kb_uuid]
+                    prof = self._default_profile_for_kb(kb_obj)
+                    verified, warns, missing = await self._stage2_live_verify(
+                        kb=kb_obj,
+                        profile=prof,
+                        candidates=kb_cands[:5],  # Cap live verification at Top-5 per KB
+                        explicit_ticket_ids=explicit_ids,
+                    )
+                    all_verified.extend(verified)
+                    all_warnings.extend(warns)
+                    all_missing.extend(missing)
 
         # Two-stage ranking: issue relevance primary, verified usable outcome tie-breaker
         def _rank_key(ev: TicketEvidence) -> float:

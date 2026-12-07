@@ -106,6 +106,10 @@ class KB2EntityValue(Base):
     raw_value = Column(Text, nullable=False)
     normalized_value = Column(Text, nullable=False)
     frequency_count = Column(Integer, nullable=True)
+    meaning = Column(Text, nullable=True)
+    synonyms = Column(JSONB, default=list, server_default="[]", nullable=False)
+    is_new = Column(Boolean, default=False, server_default="false", nullable=False)
+    status = Column(String(30), default="new", server_default="new", nullable=False)  # verified | ai_draft | new
 
     # tsvector using PostgreSQL 'simple' dictionary
     tsv_value = Column(TSVECTOR, Computed("to_tsvector('simple', raw_value)", persisted=True), nullable=True)
