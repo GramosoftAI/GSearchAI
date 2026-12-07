@@ -1,5 +1,4 @@
 import type { Metadata } from "next";
-import { Plus_Jakarta_Sans, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import GlobalProvider from "./components/provider/GlobalProvider";
 import { AntdRegistry } from "@ant-design/nextjs-registry";
@@ -7,17 +6,6 @@ import Script from "next/script";
 import { schema } from "./lib/schema";
 import GSearchChat from "./components/layout/GSearchChat";
 import ToastWithDismiss from "./components/common/ToastWithDismiss";
-
-
-const plusJakartaSans = Plus_Jakarta_Sans({
-  variable: "--font-plus-jakarta-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
 
 // export const metadata: Metadata = {
 //   title: "Gsearch — Your company's second brain. AI search across every tool your team uses.",
@@ -97,10 +85,14 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${plusJakartaSans.variable} ${geistMono.variable} h-full antialiased`}
+      className="h-full antialiased"
       suppressHydrationWarning
     >
       <head>
+        <link
+          rel="stylesheet"
+          href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@100..900&family=Plus+Jakarta+Sans:wght@200..800&display=swap"
+        />
         <Script
           id="google-tag-manager"
           strategy="afterInteractive"

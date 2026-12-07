@@ -66,6 +66,7 @@ import {
   KeyOutlined,
   LinkOutlined,
   SaveOutlined,
+  FunctionOutlined,
 } from "@ant-design/icons";
 import { BsDatabaseFillGear } from "react-icons/bs";
 import { marked } from "marked";
@@ -75,6 +76,15 @@ import { API_BASE_URL } from "../../config/config";
 import { DatabaseStreamClient, DatabaseStreamEvent } from "../../services/databaseStreamClient";
 import { DatabasePipelineProgress } from "../../components/DatabasePipelineProgress";
 import { SchemaERDiagramViewer } from "../../components/SchemaERDiagramViewer";
+import {
+  SemanticMetricsPanel,
+  ApprovedJoinsPanel,
+  UnmatchedTermsPanel,
+  SemanticMetricItem,
+  ApprovedJoinItem,
+  UnmatchedTermItem,
+} from "../../components/ColumnMappingExtras";
+import { ValueMappingModal } from "../../components/ValueMappingModal";
 
 const { Title, Text, Paragraph } = Typography;
 const { TextArea } = Input;
@@ -223,6 +233,7 @@ interface TableColumn {
   name: string;
   data_type: string;
   is_primary_key: boolean;
+  is_foreign_key?: boolean;
   is_nullable: boolean;
   comment?: string;
 }
@@ -492,10 +503,37 @@ export default function DatabaseKnowledgePage() {
   const [schemaLoading, setSchemaLoading] = useState(false);
   const [schemaData, setSchemaData] = useState<SchemaResponse | null>(null);
   const [schemaSearchQuery, setSchemaSearchQuery] = useState("");
-  const [schemaViewMode, setSchemaViewMode] = useState<"list" | "diagram">("diagram");
+  const [schemaViewMode, setSchemaViewMode] = useState<"list" | "diagram" | "metrics" | "joins" | "unmatched">("diagram");
   const [schemaFullscreen, setSchemaFullscreen] = useState(false);
   const [schemaEditMode, setSchemaEditMode] = useState(false);
   const isDiagramHeaderHidden = (schemaFullscreen || schemaEditMode) && schemaViewMode === "diagram";
+
+  // Section 1: Column Mapping, Profiling, Named Metrics, Approved Joins, Unmatched Terms
+  const [columnMappings, setColumnMappings] = useState<Record<string, any[]>>({});
+  const [columnMappingSummary, setColumnMappingSummary] = useState<{
+    total_columns: number;
+    verified_count: number;
+    ai_draft_count: number;
+    needs_review_count: number;
+  }>({ total_columns: 0, verified_count: 0, ai_draft_count: 0, needs_review_count: 0 });
+  const [profilingLoading, setProfilingLoading] = useState(false);
+  const [draftingTable, setDraftingTable] = useState<string | null>(null);
+  const [savingTable, setSavingTable] = useState<string | null>(null);
+  const [phraseTestInput, setPhraseTestInput] = useState<Record<string, string>>({});
+  const [phraseTestResult, setPhraseTestResult] = useState<Record<string, any>>({});
+  const [phraseTestingKey, setPhraseTestingKey] = useState<string | null>(null);
+  const [semanticMetrics, setSemanticMetrics] = useState<SemanticMetricItem[]>([]);
+  const [semanticMetricsLoading, setSemanticMetricsLoading] = useState(false);
+  const [suggestMetricsLoading, setSuggestMetricsLoading] = useState(false);
+  const [approvedJoins, setApprovedJoins] = useState<ApprovedJoinItem[]>([]);
+  const [joinsLoading, setJoinsLoading] = useState(false);
+  const [unmatchedTerms, setUnmatchedTerms] = useState<UnmatchedTermItem[]>([]);
+  const [unmatchedLoading, setUnmatchedLoading] = useState(false);
+  const [valueModalTarget, setValueModalTarget] = useState<{
+    tableName: string;
+    columnName: string;
+    businessName?: string | null;
+  } | null>(null);
 
   function getAuthHeaders() {
     const token = getCookie("AUTH_TOKEN");
@@ -652,7 +690,7 @@ export default function DatabaseKnowledgePage() {
       try {
         const savedCol = localStorage.getItem(`k2b_col_names_${selectedKb.id}`);
         if (savedCol) setColumnCustomNames(JSON.parse(savedCol));
-      } catch (e) {}
+      } catch (e) { }
 
       fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-aliases`, {
         headers: getAuthHeaders(),
@@ -883,6 +921,8 @@ export default function DatabaseKnowledgePage() {
       return nextState;
     });
 
+    const existingSyns = (columnCustomNames[tableName] && columnCustomNames[tableName][columnName]) || [];
+    updateLocalColumnField(tableName, columnName, { synonyms: [...existingSyns, text] });
     setNewColumnTagInput((prev) => ({ ...prev, [tagKey]: "" }));
   };
 
@@ -900,6 +940,7 @@ export default function DatabaseKnowledgePage() {
       },
     };
     setColumnCustomNames(nextState);
+    updateLocalColumnField(tableName, columnName, { synonyms: updatedList });
 
     if (selectedKb?.id) {
       localStorage.setItem(`k2b_col_names_${selectedKb.id}`, JSON.stringify(nextState));
@@ -916,6 +957,314 @@ export default function DatabaseKnowledgePage() {
         toast.success(`Removed "${nameToRemove}" from ${tableName}.${columnName}`);
       } catch (err) {
         console.warn("Failed to sync column alias removal:", err);
+      }
+    }
+  };
+
+  // ============= SECTION 1: COLUMN MAPPING, PROFILING, METRICS & JOINS HANDLERS =============
+
+  const fetchColumnMappings = async (kbId: string) => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${kbId}/column-mappings`, {
+        headers: getAuthHeaders(),
+      });
+      if (!res.ok) return;
+      const json = await res.json();
+      if (json.tables) {
+        setColumnMappings(json.tables);
+        if (json.summary) setColumnMappingSummary(json.summary);
+        const aliasSync: Record<string, Record<string, string[]>> = {};
+        Object.entries(json.tables as Record<string, any[]>).forEach(([tbl, cols]) => {
+          aliasSync[tbl] = {};
+          cols.forEach((c: any) => {
+            if (Array.isArray(c.synonyms) && c.synonyms.length > 0) {
+              aliasSync[tbl][c.column_name] = c.synonyms;
+            }
+          });
+        });
+        setColumnCustomNames((prev) => ({ ...prev, ...aliasSync }));
+      }
+    } catch (err) {
+      console.warn("Failed to fetch column mappings:", err);
+    }
+  };
+
+  const updateLocalColumnField = (
+    tableName: string,
+    columnName: string,
+    patch: Record<string, any>
+  ) => {
+    setColumnMappings((prev) => {
+      const existingList = prev[tableName] || [];
+      const idx = existingList.findIndex((c: any) => c.column_name === columnName);
+      let nextList: any[];
+      if (idx >= 0) {
+        nextList = existingList.map((c: any, i: number) => (i === idx ? { ...c, ...patch } : c));
+      } else {
+        nextList = [...existingList, { table_name: tableName, column_name: columnName, synonyms: [], status: "needs_review", ...patch }];
+      }
+      return { ...prev, [tableName]: nextList };
+    });
+  };
+
+  const handleProfileTables = async (tableName?: string) => {
+    if (!selectedKb?.id) return;
+    setProfilingLoading(true);
+    try {
+      const url = tableName
+        ? `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings/profile?table_name=${encodeURIComponent(tableName)}`
+        : `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings/profile`;
+      const res = await fetch(url, { method: "POST", headers: getAuthHeaders() });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "Profiling failed");
+      toast.success(`Profiled ${json.columns_profiled || 0} columns across ${json.tables_profiled || 0} table(s)!`);
+      await fetchColumnMappings(selectedKb.id);
+      await fetchApprovedJoins(selectedKb.id);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to profile tables.");
+    } finally {
+      setProfilingLoading(false);
+    }
+  };
+
+  const handleDraftWithAI = async (tableName?: string) => {
+    if (!selectedKb?.id) return;
+    setDraftingTable(tableName || "__ALL__");
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings/draft`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ table_name: tableName || null, overwrite_verified: false }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "AI drafting failed");
+      if (json.tables) {
+        setColumnMappings((prev) => ({ ...prev, ...json.tables }));
+      }
+      if (json.summary && !tableName) {
+        setColumnMappingSummary(json.summary);
+      } else {
+        await fetchColumnMappings(selectedKb.id);
+      }
+      toast.success(`Drafted descriptions & synonyms for ${json.drafted_count || 0} column(s)!`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to draft column descriptions.");
+    } finally {
+      setDraftingTable(null);
+    }
+  };
+
+  const handleSaveTableColumnMappings = async (tableName: string, colsFallback: any[]) => {
+    if (!selectedKb?.id) return;
+    setSavingTable(tableName);
+    try {
+      const mappedCols = columnMappings[tableName] || [];
+      const byCol: Record<string, any> = {};
+      mappedCols.forEach((c: any) => {
+        byCol[c.column_name] = c;
+      });
+      const items = colsFallback.map((c: any) => {
+        const colName = c.name || c.column_name;
+        const m = byCol[colName] || {};
+        const syns = m.synonyms || (columnCustomNames[tableName] && columnCustomNames[tableName][colName]) || [];
+        return {
+          table_name: tableName,
+          column_name: colName,
+          business_name: m.business_name ?? null,
+          description: m.description ?? c.comment ?? null,
+          synonyms: syns,
+          status: m.status || (m.business_name ? "verified" : "needs_review"),
+        };
+      });
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ items }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "Save failed");
+      await fetchColumnMappings(selectedKb.id);
+      toast.success(`Saved & indexed column mappings for "${tableName}"!`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to save column mappings.");
+    } finally {
+      setSavingTable(null);
+    }
+  };
+
+  const handleVerifyTableColumns = async (tableName: string, columnNames?: string[]) => {
+    if (!selectedKb?.id) return;
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings/verify`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ table_name: tableName, column_names: columnNames || null }),
+      });
+      if (!res.ok) throw new Error("Verification failed");
+      await fetchColumnMappings(selectedKb.id);
+      toast.success(columnNames ? `Marked ${columnNames.join(", ")} as Verified` : `All columns in "${tableName}" marked Verified!`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to verify columns.");
+    }
+  };
+
+  const handleTestPhrase = async (key: string, tableName?: string) => {
+    if (!selectedKb?.id) return;
+    const phrase = (phraseTestInput[key] || "").trim();
+    if (!phrase) return;
+    setPhraseTestingKey(key);
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings/resolve-phrase`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ phrase, table_name: tableName || null, limit: 5 }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "Phrase test failed");
+      setPhraseTestResult((prev) => ({ ...prev, [key]: json }));
+    } catch (err: any) {
+      toast.error(err.message || "Failed to resolve phrase.");
+    } finally {
+      setPhraseTestingKey(null);
+    }
+  };
+
+  const fetchSemanticMetrics = async (kbId: string) => {
+    setSemanticMetricsLoading(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${kbId}/metrics`, { headers: getAuthHeaders() });
+      if (res.ok) {
+        const json = await res.json();
+        setSemanticMetrics(json.metrics || []);
+      }
+    } finally {
+      setSemanticMetricsLoading(false);
+    }
+  };
+
+  const handleSaveMetric = async (metric: SemanticMetricItem) => {
+    if (!selectedKb?.id) return;
+    const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/metrics`, {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify(metric),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      toast.error(json.detail || "Failed to save metric.");
+      return;
+    }
+    setSemanticMetrics(json.metrics || []);
+    toast.success(`Saved metric "${metric.name}"!`);
+  };
+
+  const handleSuggestMetrics = async () => {
+    if (!selectedKb?.id) return;
+    setSuggestMetricsLoading(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/metrics/suggest`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "Suggestion failed");
+      setSemanticMetrics(json.metrics || []);
+      toast.success(`Suggested ${json.suggested_count || 0} metric(s)!`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to suggest metrics.");
+    } finally {
+      setSuggestMetricsLoading(false);
+    }
+  };
+
+  const handleDeleteMetric = async (metricId: string) => {
+    if (!selectedKb?.id) return;
+    const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/metrics/${metricId}`, {
+      method: "DELETE",
+      headers: getAuthHeaders(),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      setSemanticMetrics(json.metrics || []);
+      toast.success("Metric removed.");
+    }
+  };
+
+  const fetchApprovedJoins = async (kbId: string) => {
+    setJoinsLoading(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${kbId}/joins`, { headers: getAuthHeaders() });
+      if (res.ok) {
+        const json = await res.json();
+        setApprovedJoins(json.joins || []);
+      }
+    } finally {
+      setJoinsLoading(false);
+    }
+  };
+
+  const handleSaveJoin = async (join: ApprovedJoinItem) => {
+    if (!selectedKb?.id) return;
+    const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/joins`, {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify(join),
+    });
+    const json = await res.json();
+    if (!res.ok) {
+      toast.error(json.detail || "Failed to save join.");
+      return;
+    }
+    setApprovedJoins(json.joins || []);
+    toast.success(`Join ${join.source_table}.${join.source_column} = ${join.target_table}.${join.target_column} (${join.status})`);
+  };
+
+  const handleDeleteJoin = async (joinId: string) => {
+    if (!selectedKb?.id) return;
+    const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/joins/${joinId}`, {
+      method: "DELETE",
+      headers: getAuthHeaders(),
+    });
+    if (res.ok) {
+      const json = await res.json();
+      setApprovedJoins(json.joins || []);
+      toast.success("Join removed.");
+    }
+  };
+
+  const fetchUnmatchedTerms = async (kbId: string) => {
+    setUnmatchedLoading(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${kbId}/unmatched-terms`, { headers: getAuthHeaders() });
+      if (res.ok) {
+        const json = await res.json();
+        setUnmatchedTerms(json.terms || []);
+      }
+    } finally {
+      setUnmatchedLoading(false);
+    }
+  };
+
+  const handleResolveUnmatchedTerm = async (
+    termId: string,
+    tableName?: string,
+    columnName?: string,
+    action: "map" | "ignore" = "map"
+  ) => {
+    if (!selectedKb?.id) return;
+    const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/unmatched-terms/${termId}/resolve`, {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ table_name: tableName || null, column_name: columnName || null, action }),
+    });
+    const json = await res.json();
+    if (res.ok) {
+      setUnmatchedTerms(json.terms || []);
+      if (action === "map") {
+        await fetchColumnMappings(selectedKb.id);
+        toast.success(`Mapped term as synonym to ${tableName}.${columnName}!`);
+      } else {
+        toast.success("Ignored term.");
       }
     }
   };
@@ -989,8 +1338,8 @@ export default function DatabaseKnowledgePage() {
       overrideTables !== undefined
         ? overrideTables
         : selectedTablesForExecution.length > 0
-        ? selectedTablesForExecution
-        : undefined;
+          ? selectedTablesForExecution
+          : undefined;
 
     setIsRephraseEnabled(true);
     setRephraseLoading(true);
@@ -1049,8 +1398,8 @@ export default function DatabaseKnowledgePage() {
       overrideTables !== undefined
         ? overrideTables
         : selectedTablesForExecution.length > 0
-        ? selectedTablesForExecution
-        : undefined;
+          ? selectedTablesForExecution
+          : undefined;
     const targetStrategy =
       overrideStrategy ||
       (targetTables && targetTables.length > 1 ? multiTableStrategy : undefined);
@@ -1701,8 +2050,8 @@ export default function DatabaseKnowledgePage() {
           fetch(`${API_BASE_URL}/database-knowledgebases/${kbId}/knowledge/pipeline/run?force_recompute=true&run_inline=false`, {
             method: "POST",
             headers: getAuthHeaders(),
-          }).catch(() => {});
-        } catch {}
+          }).catch(() => { });
+        } catch { }
         pollPipelineStatus(kbId);
       } else {
         const err = await res.json().catch(() => ({}));
@@ -1789,6 +2138,10 @@ export default function DatabaseKnowledgePage() {
     setSchemaModalOpen(true);
     setSchemaData(null);
     setSchemaSearchQuery("");
+    fetchColumnMappings(kbId);
+    fetchSemanticMetrics(kbId);
+    fetchApprovedJoins(kbId);
+    fetchUnmatchedTerms(kbId);
     try {
       const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${kbId}/schema`, {
         headers: getAuthHeaders(),
@@ -2033,6 +2386,33 @@ export default function DatabaseKnowledgePage() {
   };
 
   const handleSelectDisambiguation = (option: any) => {
+    if (disambiguationData?.entity_type === "column" || option.type === "column") {
+      setDisambiguationData(null);
+      handleRunQuery(userQuery, [
+        {
+          type: "column",
+          table: option.table,
+          column: option.column,
+          matched_term: option.matched_term || (disambiguationData as any)?.matched_term,
+          save_synonym: true,
+        },
+      ]);
+      return;
+    }
+    if (disambiguationData?.entity_type === "value" || option.type === "value") {
+      setDisambiguationData(null);
+      handleRunQuery(userQuery, [
+        {
+          type: "value",
+          table: option.table,
+          column: option.column,
+          stored_value: option.stored_value,
+          matched_term: option.matched_term || (disambiguationData as any)?.matched_term,
+          save_synonym: true,
+        },
+      ]);
+      return;
+    }
     const isTable = disambiguationData?.entity_type === 'table' || option.table_name || option.table;
     const tblName = option.table_name || option.table || (typeof option.id === 'string' ? option.id : null);
     setDisambiguationData(null);
@@ -3451,9 +3831,8 @@ export default function DatabaseKnowledgePage() {
                                           flexDirection: "column",
                                           justifyContent: "space-between",
                                         }}
-                                        className={`hover:border-teal-500 hover:bg-white hover:shadow-sm ${
-                                          isSelected ? "ring-2 ring-teal-200" : ""
-                                        }`}
+                                        className={`hover:border-teal-500 hover:bg-white hover:shadow-sm ${isSelected ? "ring-2 ring-teal-200" : ""
+                                          }`}
                                       >
                                         <div>
                                           <div className="flex items-center justify-between mb-1.5">
@@ -3462,8 +3841,8 @@ export default function DatabaseKnowledgePage() {
                                                 opt.tag.toLowerCase().includes("aggregat")
                                                   ? "purple"
                                                   : opt.tag.toLowerCase().includes("detail")
-                                                  ? "blue"
-                                                  : "cyan"
+                                                    ? "blue"
+                                                    : "cyan"
                                               }
                                               style={{ fontSize: 10, fontWeight: 700, borderRadius: 4, margin: 0 }}
                                             >
@@ -3618,13 +3997,17 @@ export default function DatabaseKnowledgePage() {
                                         {isRephraseEnabled ? "Activate Rephrasing !!" : "Rephrasing: OFF"}
                                       </span>
                                     </div>
-                                    <Tag color={(disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name))) ? "cyan" : "orange"} style={{ borderRadius: 8, fontWeight: 700, padding: "2px 10px", margin: 0 }}>
-                                      {(disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name))) ? "Table Selection Required" : "Action Required"}
+                                    <Tag color={(disambiguationData.entity_type !== "column" && disambiguationData.entity_type !== "value" && (disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name)))) ? "cyan" : "orange"} style={{ borderRadius: 8, fontWeight: 700, padding: "2px 10px", margin: 0 }}>
+                                      {disambiguationData.entity_type === "column"
+                                        ? "Column Clarification"
+                                        : disambiguationData.entity_type === "value"
+                                        ? "Value Clarification"
+                                        : (disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name))) ? "Table Selection Required" : "Action Required"}
                                     </Tag>
                                   </div>
                                 </div>
 
-                                {(disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name))) ? (
+                                {(disambiguationData.entity_type !== "column" && disambiguationData.entity_type !== "value" && (disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name)))) ? (
                                   <div className="mt-3 space-y-3.5">
                                     <p className="text-xs text-gray-600 dark:text-gray-300 m-0">
                                       Your question was broad. Choose which candidate table(s) to query, or search any other table in this database:
@@ -3794,11 +4177,10 @@ export default function DatabaseKnowledgePage() {
                                                       }
                                                     }
                                                   }}
-                                                  className={`flex items-center justify-between p-2 rounded-lg border text-xs cursor-pointer transition-all ${
-                                                    isChecked
-                                                      ? "bg-teal-100/70 dark:bg-teal-900/40 border-teal-500 font-semibold"
-                                                      : "bg-white dark:bg-slate-900/60 border-slate-200 dark:border-slate-800 hover:border-teal-400"
-                                                  }`}
+                                                  className={`flex items-center justify-between p-2 rounded-lg border text-xs cursor-pointer transition-all ${isChecked
+                                                    ? "bg-teal-100/70 dark:bg-teal-900/40 border-teal-500 font-semibold"
+                                                    : "bg-white dark:bg-slate-900/60 border-slate-200 dark:border-slate-800 hover:border-teal-400"
+                                                    }`}
                                                 >
                                                   {(() => {
                                                     const aliases = getAliasesForTable(item.name);
@@ -3960,9 +4342,8 @@ export default function DatabaseKnowledgePage() {
                                                             flexDirection: "column",
                                                             justifyContent: "space-between",
                                                           }}
-                                                          className={`hover:border-teal-500 hover:bg-white hover:shadow-sm ${
-                                                            isSelected ? "ring-2 ring-teal-200" : ""
-                                                          }`}
+                                                          className={`hover:border-teal-500 hover:bg-white hover:shadow-sm ${isSelected ? "ring-2 ring-teal-200" : ""
+                                                            }`}
                                                         >
                                                           <div>
                                                             <div className="flex items-center justify-between mb-1.5">
@@ -3971,8 +4352,8 @@ export default function DatabaseKnowledgePage() {
                                                                   opt.tag.toLowerCase().includes("aggregat")
                                                                     ? "purple"
                                                                     : opt.tag.toLowerCase().includes("detail")
-                                                                    ? "blue"
-                                                                    : "cyan"
+                                                                      ? "blue"
+                                                                      : "cyan"
                                                                 }
                                                                 style={{ fontSize: 10, fontWeight: 700, borderRadius: 4, margin: 0 }}
                                                               >
@@ -4135,7 +4516,11 @@ export default function DatabaseKnowledgePage() {
                                 ) : (
                                   <div>
                                     <p className="text-xs text-gray-500 dark:text-gray-400 mt-1 mb-4">
-                                      Multiple matching records were found in the database. Please select which one you want to inspect, or query all of them:
+                                      {disambiguationData.entity_type === "column"
+                                        ? "Multiple columns matched equally well. Pick one below — your choice will be saved as a synonym for future questions:"
+                                        : disambiguationData.entity_type === "value"
+                                        ? "Multiple stored values matched. Pick the exact value you meant — your choice will be saved as a synonym for future questions:"
+                                        : "Multiple matching records were found in the database. Please select which one you want to inspect, or query all of them:"}
                                     </p>
                                     <div className="flex flex-wrap items-center gap-2.5">
                                       {disambiguationData.options.map((opt: any, idx: number) => {
@@ -5572,24 +5957,24 @@ export default function DatabaseKnowledgePage() {
                           const colSearchQ = duckdbColumnSearch.trim().toLowerCase();
                           const matchedCols = colSearchQ
                             ? duckdbPreview.columns.filter(
-                                (c) =>
-                                  c.name.toLowerCase().includes(colSearchQ) ||
-                                  c.type.toLowerCase().includes(colSearchQ)
-                              )
+                              (c) =>
+                                c.name.toLowerCase().includes(colSearchQ) ||
+                                c.type.toLowerCase().includes(colSearchQ)
+                            )
                             : duckdbPreview.columns;
                           const filteredCols = duckdbPriorityFirst
                             ? [...matchedCols].sort((a, b) => {
-                                const aPri = priorityColSet.has(a.name.toLowerCase());
-                                const bPri = priorityColSet.has(b.name.toLowerCase());
-                                if (aPri && !bPri) return -1;
-                                if (!aPri && bPri) return 1;
-                                if (aPri && bPri) {
-                                  const ai = priorityColOrder.indexOf(a.name.toLowerCase());
-                                  const bi = priorityColOrder.indexOf(b.name.toLowerCase());
-                                  if (ai !== -1 && bi !== -1) return ai - bi;
-                                }
-                                return 0;
-                              })
+                              const aPri = priorityColSet.has(a.name.toLowerCase());
+                              const bPri = priorityColSet.has(b.name.toLowerCase());
+                              if (aPri && !bPri) return -1;
+                              if (!aPri && bPri) return 1;
+                              if (aPri && bPri) {
+                                const ai = priorityColOrder.indexOf(a.name.toLowerCase());
+                                const bi = priorityColOrder.indexOf(b.name.toLowerCase());
+                                if (ai !== -1 && bi !== -1) return ai - bi;
+                              }
+                              return 0;
+                            })
                             : matchedCols;
                           const currentPage = Math.floor(duckdbPreviewOffset / duckdbPreviewLimit) + 1;
                           const previewRowsWithKey = duckdbPreview.sample_rows.map((r, i) => ({
@@ -5766,11 +6151,11 @@ export default function DatabaseKnowledgePage() {
                                             onHeaderCell: () => ({
                                               style: isPriority
                                                 ? {
-                                                    backgroundColor: "#d9f5ef",
-                                                    borderBottom: "2px solid #0d9488",
-                                                    borderLeft: "1px solid #99f6e4",
-                                                    borderRight: "1px solid #99f6e4",
-                                                  }
+                                                  backgroundColor: "#d9f5ef",
+                                                  borderBottom: "2px solid #0d9488",
+                                                  borderLeft: "1px solid #99f6e4",
+                                                  borderRight: "1px solid #99f6e4",
+                                                }
                                                 : undefined,
                                             }),
                                             onCell: (record: Record<string, any>) => {
@@ -5790,10 +6175,10 @@ export default function DatabaseKnowledgePage() {
                                               return {
                                                 style: isPriority
                                                   ? {
-                                                      backgroundColor: "#f0fdfa",
-                                                      borderLeft: "1px solid #ccfbf1",
-                                                      borderRight: "1px solid #ccfbf1",
-                                                    }
+                                                    backgroundColor: "#f0fdfa",
+                                                    borderLeft: "1px solid #ccfbf1",
+                                                    borderRight: "1px solid #ccfbf1",
+                                                  }
                                                   : undefined,
                                               };
                                             },
@@ -5939,17 +6324,15 @@ export default function DatabaseKnowledgePage() {
                                                 return (
                                                   <div
                                                     key={c.name}
-                                                    className={`grid grid-cols-1 sm:grid-cols-12 gap-2 px-3 py-2 text-xs ${
-                                                      isPriority ? "bg-teal-50/70" : ""
-                                                    }`}
+                                                    className={`grid grid-cols-1 sm:grid-cols-12 gap-2 px-3 py-2 text-xs ${isPriority ? "bg-teal-50/70" : ""
+                                                      }`}
                                                   >
                                                     <div className="sm:col-span-4 flex items-start justify-between gap-2">
                                                       <span
-                                                        className={`font-mono break-all ${
-                                                          isPriority
-                                                            ? "text-teal-900 font-bold"
-                                                            : "text-slate-700 font-semibold"
-                                                        }`}
+                                                        className={`font-mono break-all ${isPriority
+                                                          ? "text-teal-900 font-bold"
+                                                          : "text-slate-700 font-semibold"
+                                                          }`}
                                                       >
                                                         {isPriority ? "★ " : ""}
                                                         {c.name}
@@ -6192,125 +6575,140 @@ export default function DatabaseKnowledgePage() {
         title={
           !isDiagramHeaderHidden ? (
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pr-4 w-full">
-            <div className="flex items-center gap-3 flex-wrap">
-              {/* 3D Network Node Logo */}
-              <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-teal-500/10 to-teal-500/20 flex items-center justify-center border border-teal-500/30 shadow-sm">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-                  <circle cx="5" cy="12" r="3" fill="#0d9488" stroke="#ffffff" strokeWidth="1.5" />
-                  <circle cx="12" cy="5" r="3" fill="#0284c7" stroke="#ffffff" strokeWidth="1.5" />
-                  <circle cx="19" cy="12" r="3" fill="#0d9488" stroke="#ffffff" strokeWidth="1.5" />
-                  <circle cx="12" cy="19" r="3" fill="#10b981" stroke="#ffffff" strokeWidth="1.5" />
-                  <circle cx="12" cy="12" r="2.5" fill="#1e293b" />
-                  <line x1="7.5" y1="10.5" x2="10" y2="7" stroke="#0f766e" strokeWidth="1.5" />
-                  <line x1="14" y1="7" x2="16.5" y2="10.5" stroke="#0f766e" strokeWidth="1.5" />
-                  <line x1="16.5" y1="13.5" x2="14" y2="17" stroke="#0f766e" strokeWidth="1.5" />
-                  <line x1="10" y1="17" x2="7.5" y2="13.5" stroke="#0f766e" strokeWidth="1.5" />
-                  <line x1="5" y1="12" x2="9.5" y2="12" stroke="#0d9488" strokeWidth="1.5" />
-                  <line x1="14.5" y1="12" x2="19" y2="12" stroke="#0d9488" strokeWidth="1.5" />
-                </svg>
-              </div>
-
-              {/* Title & Badges */}
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <span className="font-extrabold text-lg text-slate-800 dark:text-slate-100 tracking-tight">
-                  Canonical Schema Intelligence
-                </span>
-
-                {/* Engine & Status Badge */}
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
-                  <DatabaseOutlined style={{ fontSize: 12, color: "#0284c7" }} />
-                  <span>{selectedKb?.database_type || "PostgreSQL"}</span>
-                  <span className="text-sky-300">|</span>
-                  <span className="text-emerald-600 dark:text-emerald-400 font-bold">Introspected</span>
+              <div className="flex items-center gap-3 flex-wrap">
+                {/* 3D Network Node Logo */}
+                <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-teal-500/10 to-teal-500/20 flex items-center justify-center border border-teal-500/30 shadow-sm">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+                    <circle cx="5" cy="12" r="3" fill="#0d9488" stroke="#ffffff" strokeWidth="1.5" />
+                    <circle cx="12" cy="5" r="3" fill="#0284c7" stroke="#ffffff" strokeWidth="1.5" />
+                    <circle cx="19" cy="12" r="3" fill="#0d9488" stroke="#ffffff" strokeWidth="1.5" />
+                    <circle cx="12" cy="19" r="3" fill="#10b981" stroke="#ffffff" strokeWidth="1.5" />
+                    <circle cx="12" cy="12" r="2.5" fill="#1e293b" />
+                    <line x1="7.5" y1="10.5" x2="10" y2="7" stroke="#0f766e" strokeWidth="1.5" />
+                    <line x1="14" y1="7" x2="16.5" y2="10.5" stroke="#0f766e" strokeWidth="1.5" />
+                    <line x1="16.5" y1="13.5" x2="14" y2="17" stroke="#0f766e" strokeWidth="1.5" />
+                    <line x1="10" y1="17" x2="7.5" y2="13.5" stroke="#0f766e" strokeWidth="1.5" />
+                    <line x1="5" y1="12" x2="9.5" y2="12" stroke="#0d9488" strokeWidth="1.5" />
+                    <line x1="14.5" y1="12" x2="19" y2="12" stroke="#0d9488" strokeWidth="1.5" />
+                  </svg>
                 </div>
 
-                {/* Fingerprint Badge with Reveal / Copy */}
-                {schemaData?.fingerprint && (
-                  <div
-                    onClick={() => {
-                      navigator.clipboard.writeText(schemaData.fingerprint);
-                      toast.success("Fingerprint copied to clipboard!");
-                    }}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 cursor-pointer hover:bg-slate-200 transition-colors"
-                    title="Click to copy full fingerprint"
-                  >
-                    <span>🔒</span>
-                    <span>{schemaData.fingerprint.substring(0, 11)}...</span>
-                    <span className="text-blue-500 font-sans font-semibold text-[11px] underline">Reveal</span>
+                {/* Title & Badges */}
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span className="font-extrabold text-lg text-slate-800 dark:text-slate-100 tracking-tight">
+                    Canonical Schema Intelligence
+                  </span>
+
+                  {/* Engine & Status Badge */}
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                    <DatabaseOutlined style={{ fontSize: 12, color: "#0284c7" }} />
+                    <span>{selectedKb?.database_type || "PostgreSQL"}</span>
+                    <span className="text-sky-300">|</span>
+                    <span className="text-emerald-600 dark:text-emerald-400 font-bold">Introspected</span>
                   </div>
+
+                  {/* Fingerprint Badge with Reveal / Copy */}
+                  {schemaData?.fingerprint && (
+                    <div
+                      onClick={() => {
+                        navigator.clipboard.writeText(schemaData.fingerprint);
+                        toast.success("Fingerprint copied to clipboard!");
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 cursor-pointer hover:bg-slate-200 transition-colors"
+                      title="Click to copy full fingerprint"
+                    >
+                      <span>🔒</span>
+                      <span>{schemaData.fingerprint.substring(0, 11)}...</span>
+                      <span className="text-blue-500 font-sans font-semibold text-[11px] underline">Reveal</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Right Side Header Controls */}
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <Segmented
+                  value={schemaViewMode}
+                  onChange={(val) => setSchemaViewMode(val as "list" | "diagram" | "metrics" | "joins" | "unmatched")}
+                  options={[
+                    {
+                      label: "ER Diagram",
+                      value: "diagram",
+                      icon: <ApartmentOutlined />,
+                    },
+                    {
+                      label: "Data Dictionary",
+                      value: "list",
+                      icon: <TableOutlined />,
+                    },
+                    {
+                      label: `Metrics (${semanticMetrics.length})`,
+                      value: "metrics",
+                      icon: <FunctionOutlined />,
+                    },
+                    {
+                      label: `Approved Joins (${approvedJoins.filter((j) => j.status === "approved" && j.is_active).length})`,
+                      value: "joins",
+                      icon: <LinkOutlined />,
+                    },
+                    {
+                      label: unmatchedTerms.length > 0 ? `Review Queue (${unmatchedTerms.length})` : "Review Queue",
+                      value: "unmatched",
+                      icon: <QuestionCircleOutlined />,
+                    },
+                  ]}
+                  className="bg-slate-100 dark:bg-slate-800 font-semibold text-xs"
+                />
+
+                {schemaData && (
+                  <Dropdown
+                    menu={{
+                      items: [
+                        {
+                          key: "json",
+                          label: "Download Schema as JSON (.json)",
+                          icon: <FileTextOutlined />,
+                          onClick: () => handleDownloadSchema("json"),
+                        },
+                        {
+                          key: "sql",
+                          label: "Download Schema as SQL DDL (.sql)",
+                          icon: <CodeOutlined />,
+                          onClick: () => handleDownloadSchema("sql"),
+                        },
+                      ],
+                    }}
+                  >
+                    <Button
+                      type="primary"
+                      icon={<DownloadOutlined />}
+                      style={{
+                        backgroundColor: "#0d6e65",
+                        borderColor: "#0d6e65",
+                        borderRadius: 10,
+                        fontWeight: 700,
+                        fontSize: 13,
+                        padding: "6px 16px",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 4,
+                        boxShadow: "0 2px 8px rgba(13, 110, 101, 0.35)",
+                      }}
+                    >
+                      Export <DownOutlined style={{ fontSize: 10 }} />
+                    </Button>
+                  </Dropdown>
                 )}
+
+                <Button
+                  icon={schemaFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
+                  onClick={() => setSchemaFullscreen(!schemaFullscreen)}
+                  title={schemaFullscreen ? "Exit Fullscreen" : "Fullscreen"}
+                  style={{ borderRadius: 10, border: "1px solid #cbd5e1" }}
+                />
               </div>
             </div>
-
-            {/* Right Side Header Controls */}
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <Segmented
-                value={schemaViewMode}
-                onChange={(val) => setSchemaViewMode(val as "list" | "diagram")}
-                options={[
-                  {
-                    label: "ER Diagram",
-                    value: "diagram",
-                    icon: <ApartmentOutlined />,
-                  },
-                  {
-                    label: "Data Dictionary",
-                    value: "list",
-                    icon: <TableOutlined />,
-                  },
-                ]}
-                className="bg-slate-100 dark:bg-slate-800 font-semibold text-xs"
-              />
-
-              {schemaData && (
-                <Dropdown
-                  menu={{
-                    items: [
-                      {
-                        key: "json",
-                        label: "Download Schema as JSON (.json)",
-                        icon: <FileTextOutlined />,
-                        onClick: () => handleDownloadSchema("json"),
-                      },
-                      {
-                        key: "sql",
-                        label: "Download Schema as SQL DDL (.sql)",
-                        icon: <CodeOutlined />,
-                        onClick: () => handleDownloadSchema("sql"),
-                      },
-                    ],
-                  }}
-                >
-                  <Button
-                    type="primary"
-                    icon={<DownloadOutlined />}
-                    style={{
-                      backgroundColor: "#0d6e65",
-                      borderColor: "#0d6e65",
-                      borderRadius: 10,
-                      fontWeight: 700,
-                      fontSize: 13,
-                      padding: "6px 16px",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 4,
-                      boxShadow: "0 2px 8px rgba(13, 110, 101, 0.35)",
-                    }}
-                  >
-                    Export <DownOutlined style={{ fontSize: 10 }} />
-                  </Button>
-                </Dropdown>
-              )}
-
-              <Button
-                icon={schemaFullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />}
-                onClick={() => setSchemaFullscreen(!schemaFullscreen)}
-                title={schemaFullscreen ? "Exit Fullscreen" : "Fullscreen"}
-                style={{ borderRadius: 10, border: "1px solid #cbd5e1" }}
-              />
-            </div>
-          </div>
-        ) : null}
+          ) : null}
         closable={!isDiagramHeaderHidden}
         open={schemaModalOpen}
         onCancel={() => {
@@ -6325,13 +6723,13 @@ export default function DatabaseKnowledgePage() {
           container: isDiagramHeaderHidden
             ? { borderRadius: 0, height: "100vh", display: "flex", flexDirection: "column", backgroundColor: "#faf9f6", padding: 0 }
             : schemaFullscreen
-            ? { borderRadius: 0, height: "100vh", display: "flex", flexDirection: "column", backgroundColor: "#faf9f6" }
-            : { borderRadius: 20, backgroundColor: "#faf9f6" },
+              ? { borderRadius: 0, height: "100vh", display: "flex", flexDirection: "column", backgroundColor: "#faf9f6" }
+              : { borderRadius: 20, backgroundColor: "#faf9f6" },
           body: isDiagramHeaderHidden
             ? { flex: 1, overflowY: "hidden", padding: 0, backgroundColor: "#faf9f6", height: "100vh" }
             : schemaFullscreen
-            ? { flex: 1, overflowY: schemaViewMode === "diagram" ? "hidden" : "auto", padding: schemaViewMode === "diagram" ? "12px 16px" : "16px 20px", backgroundColor: "#faf9f6" }
-            : { padding: "16px 20px", backgroundColor: "#faf9f6" },
+              ? { flex: 1, overflowY: schemaViewMode === "diagram" ? "hidden" : "auto", padding: schemaViewMode === "diagram" ? "12px 16px" : "16px 20px", backgroundColor: "#faf9f6" }
+              : { padding: "16px 20px", backgroundColor: "#faf9f6" },
         }}
       >
         {schemaLoading ? (
@@ -6344,286 +6742,370 @@ export default function DatabaseKnowledgePage() {
         ) : schemaData ? (
           <div>
             {/* The 4 Exact Executive Visual Stat Cards */}
-            {((!schemaFullscreen && !schemaEditMode) || schemaViewMode === "list") && (
+            {((!schemaFullscreen && !schemaEditMode) || schemaViewMode !== "diagram") && (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 mb-4">
-              {/* 1. ACTIVE TABLES CARD */}
-              <div
-                style={{
-                  background: "linear-gradient(135deg, #094a44 0%, #0d6e65 40%, #159384 100%)",
-                  borderRadius: 16,
-                  padding: "16px 18px",
-                  color: "#ffffff",
-                  position: "relative",
-                  overflow: "hidden",
-                  boxShadow: "0 10px 20px -5px rgba(13, 110, 101, 0.3)",
-                }}
-              >
-                <div className="flex items-start justify-between">
-                  <div>
-                    <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "rgba(255,255,255,0.85)", textTransform: "uppercase" }}>
-                      ACTIVE TABLES
-                    </span>
-                    <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px" }}>
-                      {schemaData.summary?.table_count ?? allSchemaTables.length}
+                {/* 1. ACTIVE TABLES CARD */}
+                <div
+                  style={{
+                    background: "linear-gradient(135deg, #094a44 0%, #0d6e65 40%, #159384 100%)",
+                    borderRadius: 16,
+                    padding: "16px 18px",
+                    color: "#ffffff",
+                    position: "relative",
+                    overflow: "hidden",
+                    boxShadow: "0 10px 20px -5px rgba(13, 110, 101, 0.3)",
+                  }}
+                >
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "rgba(255,255,255,0.85)", textTransform: "uppercase" }}>
+                        ACTIVE TABLES
+                      </span>
+                      <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px" }}>
+                        {schemaData.summary?.table_count ?? allSchemaTables.length}
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "rgba(255,255,255,0.9)", marginTop: 2, display: "block" }}>
+                        Core Entities
+                      </span>
                     </div>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "rgba(255,255,255,0.9)", marginTop: 2, display: "block" }}>
-                      Core Entities
-                    </span>
-                  </div>
 
-                  {/* 3D Round Glass Table Badge */}
-                  <div className="relative w-16 h-16 flex items-center justify-center flex-shrink-0">
-                    <div
-                      style={{
-                        width: 54,
-                        height: 54,
-                        borderRadius: "50%",
-                        backgroundColor: "rgba(255, 255, 255, 0.2)",
-                        border: "2px solid rgba(255, 255, 255, 0.45)",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        boxShadow: "0 6px 16px rgba(0,0,0,0.15)",
-                        backdropFilter: "blur(4px)",
-                      }}
-                    >
-                      <svg width="28" height="22" viewBox="0 0 28 22" fill="none">
-                        <rect x="1" y="1" width="26" height="20" rx="3" fill="#ffffff" stroke="#10b981" strokeWidth="1.5" />
-                        <line x1="1" y1="7" x2="27" y2="7" stroke="#10b981" strokeWidth="1.5" />
-                        <line x1="1" y1="14" x2="27" y2="14" stroke="#10b981" strokeWidth="1.5" />
-                        <line x1="10" y1="1" x2="10" y2="21" stroke="#10b981" strokeWidth="1.5" />
-                        <line x1="19" y1="1" x2="19" y2="21" stroke="#10b981" strokeWidth="1.5" />
+                    {/* 3D Round Glass Table Badge */}
+                    <div className="relative w-16 h-16 flex items-center justify-center flex-shrink-0">
+                      <div
+                        style={{
+                          width: 54,
+                          height: 54,
+                          borderRadius: "50%",
+                          backgroundColor: "rgba(255, 255, 255, 0.2)",
+                          border: "2px solid rgba(255, 255, 255, 0.45)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          boxShadow: "0 6px 16px rgba(0,0,0,0.15)",
+                          backdropFilter: "blur(4px)",
+                        }}
+                      >
+                        <svg width="28" height="22" viewBox="0 0 28 22" fill="none">
+                          <rect x="1" y="1" width="26" height="20" rx="3" fill="#ffffff" stroke="#10b981" strokeWidth="1.5" />
+                          <line x1="1" y1="7" x2="27" y2="7" stroke="#10b981" strokeWidth="1.5" />
+                          <line x1="1" y1="14" x2="27" y2="14" stroke="#10b981" strokeWidth="1.5" />
+                          <line x1="10" y1="1" x2="10" y2="21" stroke="#10b981" strokeWidth="1.5" />
+                          <line x1="19" y1="1" x2="19" y2="21" stroke="#10b981" strokeWidth="1.5" />
+                        </svg>
+                      </div>
+                      {/* Bottom Sparkline */}
+                      <svg className="absolute -bottom-1 -right-1 w-14 h-5" viewBox="0 0 50 18" fill="none">
+                        <path d="M0 14 Q 15 16, 28 8 T 48 3" stroke="#a7f3d0" strokeWidth="2" fill="none" strokeLinecap="round" />
+                        <circle cx="47" cy="3" r="2.5" fill="#ffffff" />
                       </svg>
                     </div>
-                    {/* Bottom Sparkline */}
-                    <svg className="absolute -bottom-1 -right-1 w-14 h-5" viewBox="0 0 50 18" fill="none">
-                      <path d="M0 14 Q 15 16, 28 8 T 48 3" stroke="#a7f3d0" strokeWidth="2" fill="none" strokeLinecap="round" />
-                      <circle cx="47" cy="3" r="2.5" fill="#ffffff" />
-                    </svg>
                   </div>
                 </div>
-              </div>
 
-              {/* 2. UNIQUE ATTRIBUTES CARD */}
-              <div
-                style={{
-                  background: "linear-gradient(135deg, #0e1e2d 0%, #173347 50%, #204b66 100%)",
-                  borderRadius: 16,
-                  padding: "16px 18px",
-                  color: "#ffffff",
-                  position: "relative",
-                  overflow: "hidden",
-                  boxShadow: "0 10px 20px -5px rgba(23, 51, 71, 0.3)",
-                }}
-              >
-                <div className="flex items-start justify-between">
-                  <div>
-                    <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "#94a3b8", textTransform: "uppercase" }}>
-                      UNIQUE ATTRIBUTES
-                    </span>
-                    <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px" }}>
-                      {(schemaData.summary?.column_count ?? 0).toLocaleString()}
+                {/* 2. UNIQUE ATTRIBUTES CARD */}
+                <div
+                  style={{
+                    background: "linear-gradient(135deg, #0e1e2d 0%, #173347 50%, #204b66 100%)",
+                    borderRadius: 16,
+                    padding: "16px 18px",
+                    color: "#ffffff",
+                    position: "relative",
+                    overflow: "hidden",
+                    boxShadow: "0 10px 20px -5px rgba(23, 51, 71, 0.3)",
+                  }}
+                >
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "#94a3b8", textTransform: "uppercase" }}>
+                        UNIQUE ATTRIBUTES
+                      </span>
+                      <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px" }}>
+                        {(schemaData.summary?.column_count ?? 0).toLocaleString()}
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "#94a3b8", marginTop: 2, display: "block" }}>
+                        Total Columns
+                      </span>
                     </div>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "#94a3b8", marginTop: 2, display: "block" }}>
-                      Total Columns
-                    </span>
-                  </div>
 
-                  {/* 3D Stacked Isometric Cubes */}
-                  <div className="w-16 h-16 flex items-center justify-center flex-shrink-0">
-                    <svg width="54" height="54" viewBox="0 0 54 54" fill="none">
-                      {/* Top Cube (Yellow/Orange) */}
-                      <polygon points="27,4 37,10 27,16 17,10" fill="#fcd34d" />
-                      <polygon points="17,10 27,16 27,27 17,21" fill="#f59e0b" />
-                      <polygon points="27,16 37,10 37,21 27,27" fill="#d97706" />
+                    {/* 3D Stacked Isometric Cubes */}
+                    <div className="w-16 h-16 flex items-center justify-center flex-shrink-0">
+                      <svg width="54" height="54" viewBox="0 0 54 54" fill="none">
+                        {/* Top Cube (Yellow/Orange) */}
+                        <polygon points="27,4 37,10 27,16 17,10" fill="#fcd34d" />
+                        <polygon points="17,10 27,16 27,27 17,21" fill="#f59e0b" />
+                        <polygon points="27,16 37,10 37,21 27,27" fill="#d97706" />
 
-                      {/* Left Cube (Teal/Emerald) */}
-                      <polygon points="16,22 26,28 16,34 6,28" fill="#6ee7b7" />
-                      <polygon points="6,28 16,34 16,45 6,39" fill="#10b981" />
-                      <polygon points="16,34 26,28 26,39 16,45" fill="#047857" />
+                        {/* Left Cube (Teal/Emerald) */}
+                        <polygon points="16,22 26,28 16,34 6,28" fill="#6ee7b7" />
+                        <polygon points="6,28 16,34 16,45 6,39" fill="#10b981" />
+                        <polygon points="16,34 26,28 26,39 16,45" fill="#047857" />
 
-                      {/* Right Cube (Blue/Indigo) */}
-                      <polygon points="38,22 48,28 38,34 28,28" fill="#93c5fd" />
-                      <polygon points="28,28 38,34 38,45 28,39" fill="#3b82f6" />
-                      <polygon points="38,34 48,28 48,39 38,45" fill="#1d4ed8" />
-                    </svg>
-                  </div>
-                </div>
-              </div>
-
-              {/* 3. LOGICAL CONSTRAINTS CARD */}
-              <div
-                style={{
-                  background: "linear-gradient(135deg, #fef2d6 0%, #fedfa0 50%, #fed382 100%)",
-                  borderRadius: 16,
-                  padding: "16px 18px",
-                  color: "#683506",
-                  border: "1px solid #f6c05d",
-                  position: "relative",
-                  overflow: "hidden",
-                  boxShadow: "0 10px 20px -5px rgba(245, 158, 11, 0.2)",
-                }}
-              >
-                <div className="flex items-start justify-between">
-                  <div>
-                    <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "#78350f", textTransform: "uppercase" }}>
-                      LOGICAL CONSTRAINTS
-                    </span>
-                    <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px", color: "#78350f" }}>
-                      {schemaData.summary?.foreign_key_count ?? 0}
+                        {/* Right Cube (Blue/Indigo) */}
+                        <polygon points="38,22 48,28 38,34 28,28" fill="#93c5fd" />
+                        <polygon points="28,28 38,34 38,45 28,39" fill="#3b82f6" />
+                        <polygon points="38,34 48,28 48,39 38,45" fill="#1d4ed8" />
+                      </svg>
                     </div>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "#92400e", marginTop: 2, display: "block" }}>
-                      FK, PK, Graph Join Counts
-                    </span>
-                  </div>
-
-                  {/* 3D Golden Key & Lock Illustration */}
-                  <div className="relative w-16 h-16 flex items-center justify-center flex-shrink-0">
-                    <svg width="52" height="48" viewBox="0 0 52 48" fill="none">
-                      {/* Golden Key */}
-                      <circle cx="16" cy="18" r="9" fill="#f59e0b" stroke="#b45309" strokeWidth="2" />
-                      <circle cx="16" cy="18" r="4" fill="#fef3c7" />
-                      <rect x="23" y="15" width="22" height="5" rx="1.5" fill="#f59e0b" stroke="#b45309" strokeWidth="1.5" />
-                      <rect x="36" y="20" width="4" height="6" rx="1" fill="#f59e0b" stroke="#b45309" strokeWidth="1.5" />
-                      <rect x="41" y="20" width="3" height="4" rx="1" fill="#f59e0b" stroke="#b45309" strokeWidth="1.5" />
-
-                      {/* Small Green Padlock */}
-                      <rect x="26" y="26" width="18" height="15" rx="3" fill="#10b981" stroke="#047857" strokeWidth="1.5" />
-                      <path d="M30 26 V21 C30 18 34 18 34 21 V26" stroke="#047857" strokeWidth="2" fill="none" />
-                      <circle cx="35" cy="33" r="1.8" fill="#ffffff" />
-                    </svg>
-
-                    {/* Bottom Gold Sparkline */}
-                    <svg className="absolute -bottom-1 -right-1 w-14 h-5" viewBox="0 0 50 18" fill="none">
-                      <path d="M0 13 Q 15 15, 28 8 T 48 3" stroke="#b45309" strokeWidth="2" fill="none" strokeLinecap="round" />
-                      <circle cx="47" cy="3" r="2.5" fill="#b45309" />
-                    </svg>
                   </div>
                 </div>
-              </div>
 
-              {/* 4. GRAPH RELATIONS CARD */}
-              <div
-                style={{
-                  background: "linear-gradient(135deg, #24164b 0%, #3e267d 50%, #5733a8 100%)",
-                  borderRadius: 16,
-                  padding: "16px 18px",
-                  color: "#ffffff",
-                  position: "relative",
-                  overflow: "hidden",
-                  boxShadow: "0 10px 20px -5px rgba(62, 38, 125, 0.3)",
-                }}
-              >
-                <div className="flex items-start justify-between">
-                  <div>
-                    <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "#c7d2fe", textTransform: "uppercase" }}>
-                      GRAPH RELATIONS
-                    </span>
-                    <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px" }}>
-                      {schemaData.summary?.relationship_count ?? 0}
+                {/* 3. LOGICAL CONSTRAINTS CARD */}
+                <div
+                  style={{
+                    background: "linear-gradient(135deg, #fef2d6 0%, #fedfa0 50%, #fed382 100%)",
+                    borderRadius: 16,
+                    padding: "16px 18px",
+                    color: "#683506",
+                    border: "1px solid #f6c05d",
+                    position: "relative",
+                    overflow: "hidden",
+                    boxShadow: "0 10px 20px -5px rgba(245, 158, 11, 0.2)",
+                  }}
+                >
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "#78350f", textTransform: "uppercase" }}>
+                        LOGICAL CONSTRAINTS
+                      </span>
+                      <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px", color: "#78350f" }}>
+                        {schemaData.summary?.foreign_key_count ?? 0}
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "#92400e", marginTop: 2, display: "block" }}>
+                        FK, PK, Graph Join Counts
+                      </span>
                     </div>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "#c7d2fe", marginTop: 2, display: "block" }}>
-                      Active Joins & Network Density
-                    </span>
-                  </div>
 
-                  {/* 3D Glowing Isometric Network Cluster */}
-                  <div className="w-16 h-16 flex items-center justify-center flex-shrink-0">
-                    <svg width="52" height="52" viewBox="0 0 52 52" fill="none">
-                      {/* Connection Lines */}
-                      <line x1="26" y1="26" x2="10" y2="12" stroke="#818cf8" strokeWidth="1.5" strokeDasharray="2 2" />
-                      <line x1="26" y1="26" x2="42" y2="12" stroke="#a78bfa" strokeWidth="1.5" />
-                      <line x1="26" y1="26" x2="10" y2="40" stroke="#818cf8" strokeWidth="1.5" />
-                      <line x1="26" y1="26" x2="42" y2="40" stroke="#a78bfa" strokeWidth="1.5" strokeDasharray="2 2" />
+                    {/* 3D Golden Key & Lock Illustration */}
+                    <div className="relative w-16 h-16 flex items-center justify-center flex-shrink-0">
+                      <svg width="52" height="48" viewBox="0 0 52 48" fill="none">
+                        {/* Golden Key */}
+                        <circle cx="16" cy="18" r="9" fill="#f59e0b" stroke="#b45309" strokeWidth="2" />
+                        <circle cx="16" cy="18" r="4" fill="#fef3c7" />
+                        <rect x="23" y="15" width="22" height="5" rx="1.5" fill="#f59e0b" stroke="#b45309" strokeWidth="1.5" />
+                        <rect x="36" y="20" width="4" height="6" rx="1" fill="#f59e0b" stroke="#b45309" strokeWidth="1.5" />
+                        <rect x="41" y="20" width="3" height="4" rx="1" fill="#f59e0b" stroke="#b45309" strokeWidth="1.5" />
 
-                      {/* Outer Nodes */}
-                      <circle cx="10" cy="12" r="4.5" fill="#38bdf8" stroke="#ffffff" strokeWidth="1.5" />
-                      <circle cx="42" cy="12" r="4.5" fill="#f43f5e" stroke="#ffffff" strokeWidth="1.5" />
-                      <circle cx="10" cy="40" r="4.5" fill="#34d399" stroke="#ffffff" strokeWidth="1.5" />
-                      <circle cx="42" cy="40" r="4.5" fill="#fbbf24" stroke="#ffffff" strokeWidth="1.5" />
+                        {/* Small Green Padlock */}
+                        <rect x="26" y="26" width="18" height="15" rx="3" fill="#10b981" stroke="#047857" strokeWidth="1.5" />
+                        <path d="M30 26 V21 C30 18 34 18 34 21 V26" stroke="#047857" strokeWidth="2" fill="none" />
+                        <circle cx="35" cy="33" r="1.8" fill="#ffffff" />
+                      </svg>
 
-                      {/* Center 3D Isometric Cube */}
-                      <polygon points="26,17 33,21 26,25 19,21" fill="#38bdf8" />
-                      <polygon points="19,21 26,25 26,33 19,29" fill="#0284c7" />
-                      <polygon points="26,25 33,21 33,29 26,33" fill="#0369a1" />
-                    </svg>
+                      {/* Bottom Gold Sparkline */}
+                      <svg className="absolute -bottom-1 -right-1 w-14 h-5" viewBox="0 0 50 18" fill="none">
+                        <path d="M0 13 Q 15 15, 28 8 T 48 3" stroke="#b45309" strokeWidth="2" fill="none" strokeLinecap="round" />
+                        <circle cx="47" cy="3" r="2.5" fill="#b45309" />
+                      </svg>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </div>
-          )}
 
-            {/* In Table List view, render a dedicated search filter */}
-            {schemaViewMode === "list" && (
-              <div className="flex items-center justify-between gap-3 mb-4 p-3 rounded-xl bg-white border border-[#e5e7eb] shadow-sm">
-                <Input
-                  prefix={<SearchOutlined style={{ color: "#8c8c8c" }} />}
-                  placeholder="Filter dictionary by table or column name..."
-                  value={schemaSearchQuery}
-                  onChange={(e) => setSchemaSearchQuery(e.target.value)}
-                  allowClear
-                  style={{ maxWidth: 380, borderRadius: 8 }}
-                />
-                <div className="flex items-center gap-3">
-                  {/* Circle Shaped Notes Button for Configured Alternative Names */}
-                  {(() => {
-                    const aliasList = getAliasSummaryList();
-                    const totalAliasesCount = aliasList.reduce((acc, curr) => {
-                      return acc + curr.tableAliases.length + curr.columnAliases.reduce((cAcc, c) => cAcc + c.aliases.length, 0);
-                    }, 0);
+                {/* 4. GRAPH RELATIONS CARD */}
+                <div
+                  style={{
+                    background: "linear-gradient(135deg, #24164b 0%, #3e267d 50%, #5733a8 100%)",
+                    borderRadius: 16,
+                    padding: "16px 18px",
+                    color: "#ffffff",
+                    position: "relative",
+                    overflow: "hidden",
+                    boxShadow: "0 10px 20px -5px rgba(62, 38, 125, 0.3)",
+                  }}
+                >
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <span style={{ fontSize: 11, fontWeight: 800, letterSpacing: "0.8px", color: "#c7d2fe", textTransform: "uppercase" }}>
+                        GRAPH RELATIONS
+                      </span>
+                      <div style={{ fontSize: 32, fontWeight: 900, lineHeight: 1.15, marginTop: 4, letterSpacing: "-0.5px" }}>
+                        {schemaData.summary?.relationship_count ?? 0}
+                      </div>
+                      <span style={{ fontSize: 12, fontWeight: 600, color: "#c7d2fe", marginTop: 2, display: "block" }}>
+                        Active Joins & Network Density
+                      </span>
+                    </div>
 
-                    return (
-                      <Tooltip
-                        title={
-                          <div className="text-xs p-1">
-                            <div className="font-bold text-teal-300 mb-0.5">Alternative Names Notes & Preview</div>
-                            <div>
-                              {totalAliasesCount > 0
-                                ? `${totalAliasesCount} alternative name(s) configured across ${aliasList.length} table(s). Click to preview or download.`
-                                : "No alternative names added yet. Click to view notes."}
-                            </div>
-                          </div>
-                        }
-                        placement="top"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setAliasNotesModalOpen(true)}
-                          className="relative flex items-center justify-center w-8 h-8 rounded-full transition-all duration-200 cursor-pointer shadow-sm border focus:outline-none hover:scale-105 active:scale-95"
-                          style={{
-                            backgroundColor: totalAliasesCount > 0 ? "#f0fdfa" : "#f8fafc",
-                            borderColor: totalAliasesCount > 0 ? "#0d9488" : "#cbd5e1",
-                            boxShadow: totalAliasesCount > 0 ? "0 2px 8px rgba(13, 148, 136, 0.25)" : "0 1px 3px rgba(0,0,0,0.08)",
-                          }}
-                          aria-label="Alternative Names Notes"
-                        >
-                          <BookOutlined
-                            style={{
-                              fontSize: 15,
-                              color: totalAliasesCount > 0 ? "#0d9488" : "#64748b",
-                            }}
-                          />
-                          {totalAliasesCount > 0 && (
-                            <span
-                              className="absolute -top-1 -right-1 flex items-center justify-center min-w-[17px] h-[17px] px-1 text-[9px] font-bold text-white rounded-full border-2 border-white"
-                              style={{ backgroundColor: "#0f766e" }}
-                            >
-                              {totalAliasesCount}
-                            </span>
-                          )}
-                        </button>
-                      </Tooltip>
-                    );
-                  })()}
+                    {/* 3D Glowing Isometric Network Cluster */}
+                    <div className="w-16 h-16 flex items-center justify-center flex-shrink-0">
+                      <svg width="52" height="52" viewBox="0 0 52 52" fill="none">
+                        {/* Connection Lines */}
+                        <line x1="26" y1="26" x2="10" y2="12" stroke="#818cf8" strokeWidth="1.5" strokeDasharray="2 2" />
+                        <line x1="26" y1="26" x2="42" y2="12" stroke="#a78bfa" strokeWidth="1.5" />
+                        <line x1="26" y1="26" x2="10" y2="40" stroke="#818cf8" strokeWidth="1.5" />
+                        <line x1="26" y1="26" x2="42" y2="40" stroke="#a78bfa" strokeWidth="1.5" strokeDasharray="2 2" />
 
-                  <span className="text-xs text-gray-500 font-semibold">
-                    Showing <strong className="text-teal-600">{filteredSchemaTables.length}</strong> of {allSchemaTables.length} tables
-                  </span>
+                        {/* Outer Nodes */}
+                        <circle cx="10" cy="12" r="4.5" fill="#38bdf8" stroke="#ffffff" strokeWidth="1.5" />
+                        <circle cx="42" cy="12" r="4.5" fill="#f43f5e" stroke="#ffffff" strokeWidth="1.5" />
+                        <circle cx="10" cy="40" r="4.5" fill="#34d399" stroke="#ffffff" strokeWidth="1.5" />
+                        <circle cx="42" cy="40" r="4.5" fill="#fbbf24" stroke="#ffffff" strokeWidth="1.5" />
+
+                        {/* Center 3D Isometric Cube */}
+                        <polygon points="26,17 33,21 26,25 19,21" fill="#38bdf8" />
+                        <polygon points="19,21 26,25 26,33 19,29" fill="#0284c7" />
+                        <polygon points="26,25 33,21 33,29 26,33" fill="#0369a1" />
+                      </svg>
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
 
-            {/* View Switching: ER Diagram vs Table List */}
+            {/* In Table List view, render a dedicated search filter + Column Mapping actions */}
+            {schemaViewMode === "list" && (
+              <div className="flex flex-col gap-3 mb-4 p-3 rounded-xl bg-white border border-[#e5e7eb] shadow-sm">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <Input
+                      prefix={<SearchOutlined style={{ color: "#8c8c8c" }} />}
+                      placeholder="Filter dictionary by table or column name..."
+                      value={schemaSearchQuery}
+                      onChange={(e) => setSchemaSearchQuery(e.target.value)}
+                      allowClear
+                      style={{ width: 310, borderRadius: 8 }}
+                    />
+                    <Button
+                      size="small"
+                      icon={<SyncOutlined spin={profilingLoading} />}
+                      loading={profilingLoading}
+                      onClick={() => handleProfileTables()}
+                      style={{ borderRadius: 8, fontWeight: 600, fontSize: 12 }}
+                    >
+                      Profile Tables
+                    </Button>
+                    <Button
+                      size="small"
+                      icon={<ThunderboltOutlined />}
+                      loading={draftingTable === "__ALL__"}
+                      onClick={() => handleDraftWithAI()}
+                      style={{
+                        borderRadius: 8,
+                        fontWeight: 600,
+                        fontSize: 12,
+                        borderColor: "#0d9488",
+                        color: "#0d9488",
+                      }}
+                    >
+                      Draft All with AI
+                    </Button>
+                    {columnMappingSummary.total_columns > 0 && (
+                      <Tag color="green" style={{ borderRadius: 8, fontWeight: 600, fontSize: 11, margin: 0 }}>
+                        {columnMappingSummary.verified_count} / {columnMappingSummary.total_columns} verified
+                      </Tag>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3">
+                    {/* Circle Shaped Notes Button for Configured Alternative Names */}
+                    {(() => {
+                      const aliasList = getAliasSummaryList();
+                      const totalAliasesCount = aliasList.reduce((acc, curr) => {
+                        return acc + curr.tableAliases.length + curr.columnAliases.reduce((cAcc, c) => cAcc + c.aliases.length, 0);
+                      }, 0);
+
+                      return (
+                        <Tooltip
+                          title={
+                            <div className="text-xs p-1">
+                              <div className="font-bold text-teal-300 mb-0.5">Alternative Names Notes & Preview</div>
+                              <div>
+                                {totalAliasesCount > 0
+                                  ? `${totalAliasesCount} alternative name(s) configured across ${aliasList.length} table(s). Click to preview or download.`
+                                  : "No alternative names added yet. Click to view notes."}
+                              </div>
+                            </div>
+                          }
+                          placement="top"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setAliasNotesModalOpen(true)}
+                            className="relative flex items-center justify-center w-8 h-8 rounded-full transition-all duration-200 cursor-pointer shadow-sm border focus:outline-none hover:scale-105 active:scale-95"
+                            style={{
+                              backgroundColor: totalAliasesCount > 0 ? "#f0fdfa" : "#f8fafc",
+                              borderColor: totalAliasesCount > 0 ? "#0d9488" : "#cbd5e1",
+                              boxShadow: totalAliasesCount > 0 ? "0 2px 8px rgba(13, 148, 136, 0.25)" : "0 1px 3px rgba(0,0,0,0.08)",
+                            }}
+                            aria-label="Alternative Names Notes"
+                          >
+                            <BookOutlined
+                              style={{
+                                fontSize: 15,
+                                color: totalAliasesCount > 0 ? "#0d9488" : "#64748b",
+                              }}
+                            />
+                            {totalAliasesCount > 0 && (
+                              <span
+                                className="absolute -top-1 -right-1 flex items-center justify-center min-w-[17px] h-[17px] px-1 text-[9px] font-bold text-white rounded-full border-2 border-white"
+                                style={{ backgroundColor: "#0f766e" }}
+                              >
+                                {totalAliasesCount}
+                              </span>
+                            )}
+                          </button>
+                        </Tooltip>
+                      );
+                    })()}
+
+                    <span className="text-xs text-gray-500 font-semibold">
+                      Showing <strong className="text-teal-600">{filteredSchemaTables.length}</strong> of {allSchemaTables.length} tables
+                    </span>
+                  </div>
+                </div>
+
+                {/* Global Test a phrase bar across all tables */}
+                <div className="flex items-center gap-2.5 pt-2 border-t border-slate-100 flex-wrap">
+                  <span className="text-xs font-semibold text-slate-500">Test a phrase:</span>
+                  <Input
+                    size="small"
+                    placeholder="e.g. customer contact, claim value, status..."
+                    value={phraseTestInput["__global__"] || ""}
+                    onChange={(e) => setPhraseTestInput((prev) => ({ ...prev, __global__: e.target.value }))}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleTestPhrase("__global__");
+                      }
+                    }}
+                    style={{ width: 260, borderRadius: 6, fontSize: 12 }}
+                  />
+                  <Button
+                    size="small"
+                    loading={phraseTestingKey === "__global__"}
+                    onClick={() => handleTestPhrase("__global__")}
+                    style={{ borderRadius: 6, fontSize: 11, fontWeight: 600 }}
+                  >
+                    Test
+                  </Button>
+                  {phraseTestResult["__global__"] && (
+                    <div className="flex items-center gap-2 text-xs flex-wrap">
+                      <span>→</span>
+                      {phraseTestResult["__global__"].below_threshold || !phraseTestResult["__global__"].matches?.length ? (
+                        <Tag color="red" style={{ margin: 0 }}>
+                          No match above {phraseTestResult["__global__"].threshold_pct || 28}% threshold (data not available)
+                        </Tag>
+                      ) : (
+                        <>
+                          <Tag color="green" style={{ margin: 0, fontFamily: "monospace", fontWeight: 700 }}>
+                            {phraseTestResult["__global__"].matches[0].table_name}.{phraseTestResult["__global__"].matches[0].column_name}
+                          </Tag>
+                          <span className="text-emerald-700 font-bold">
+                            {phraseTestResult["__global__"].matches[0].match_pct}% match
+                          </span>
+                          {phraseTestResult["__global__"].matches[1] && (
+                            <span className="text-slate-400">
+                              next: {phraseTestResult["__global__"].matches[1].table_name}.{phraseTestResult["__global__"].matches[1].column_name}{" "}
+                              {phraseTestResult["__global__"].matches[1].match_pct}%
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* View Switching: ER Diagram | Metrics | Approved Joins | Review Queue | Data Dictionary */}
             {schemaViewMode === "diagram" ? (
               <SchemaERDiagramViewer
                 onSaveCustomMapping={handleSaveCustomMappings}
@@ -6649,6 +7131,41 @@ export default function DatabaseKnowledgePage() {
                 }}
                 kbId={selectedKb?.id || "default_kb"}
               />
+            ) : schemaViewMode === "metrics" ? (
+              <SemanticMetricsPanel
+                metrics={semanticMetrics}
+                tableNames={allSchemaTables.map((t: any) => t.table_name)}
+                loading={semanticMetricsLoading}
+                suggestLoading={suggestMetricsLoading}
+                onSaveMetric={handleSaveMetric}
+                onDeleteMetric={handleDeleteMetric}
+                onSuggestMetrics={handleSuggestMetrics}
+              />
+            ) : schemaViewMode === "joins" ? (
+              <ApprovedJoinsPanel
+                joins={approvedJoins}
+                tableColumnsMap={Object.fromEntries(
+                  allSchemaTables.map((t: any) => {
+                    const cols = Array.isArray(t.columns) ? t.columns : Object.values(t.columns || {});
+                    return [t.table_name, cols.map((c: any) => c.name)];
+                  })
+                )}
+                loading={joinsLoading}
+                onSaveJoin={handleSaveJoin}
+                onDeleteJoin={handleDeleteJoin}
+              />
+            ) : schemaViewMode === "unmatched" ? (
+              <UnmatchedTermsPanel
+                terms={unmatchedTerms}
+                tableColumnsMap={Object.fromEntries(
+                  allSchemaTables.map((t: any) => {
+                    const cols = Array.isArray(t.columns) ? t.columns : Object.values(t.columns || {});
+                    return [t.table_name, cols.map((c: any) => c.name)];
+                  })
+                )}
+                loading={unmatchedLoading}
+                onResolveTerm={handleResolveUnmatchedTerm}
+              />
             ) : filteredSchemaTables.length === 0 ? (
               <div className="py-12 text-center">
                 <Empty description="No tables match your search query." />
@@ -6664,13 +7181,68 @@ export default function DatabaseKnowledgePage() {
                   expandable={{
                     expandedRowRender: (tbl: any) => {
                       const cols = Array.isArray(tbl.columns) ? tbl.columns : Object.values(tbl.columns || {});
+                      const tblName = tbl.table_name;
+                      const mappedList = columnMappings[tblName] || [];
+                      const mappedByCol: Record<string, any> = {};
+                      mappedList.forEach((m: any) => {
+                        mappedByCol[m.column_name] = m;
+                      });
+                      const verifiedCount = cols.filter((c: any) => mappedByCol[c.name]?.status === "verified").length;
+                      const tblPhraseResult = phraseTestResult[tblName];
 
                       return (
-                        <div className="p-3 bg-slate-50 dark:bg-slate-900/60 rounded-xl border border-slate-200 dark:border-slate-800 my-1">
-                          <div className="flex items-center justify-between pb-2 mb-2 border-b border-slate-200 dark:border-slate-800">
-                            <span className="font-mono font-bold text-xs text-slate-700 dark:text-slate-300">
-                              Columns in &quot;{tbl.table_name}&quot; ({cols.length} total)
-                            </span>
+                        <div className="p-4 bg-slate-50 dark:bg-slate-900/60 rounded-xl border border-slate-200 dark:border-slate-800 my-1" onClick={(e) => e.stopPropagation()}>
+                          {/* Screen 1 Header: Column mapping · Table · N columns · V verified · Draft with AI · Verify All · Save */}
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-200 dark:border-slate-800">
+                            <div>
+                              <div className="font-bold text-sm text-slate-800 dark:text-slate-100">
+                                Column mapping
+                              </div>
+                              <div className="text-xs text-slate-500 mt-0.5">
+                                Table: <span className="font-mono font-semibold text-slate-700">{tblName}</span> · {cols.length} columns ·{" "}
+                                <span className={verifiedCount === cols.length ? "text-emerald-600 font-semibold" : "text-slate-600 font-semibold"}>
+                                  {verifiedCount} verified
+                                </span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <Button
+                                size="small"
+                                icon={<SyncOutlined spin={profilingLoading} />}
+                                loading={profilingLoading}
+                                onClick={() => handleProfileTables(tblName)}
+                                style={{ borderRadius: 8, fontSize: 12 }}
+                              >
+                                Profile
+                              </Button>
+                              <Button
+                                size="small"
+                                icon={<ThunderboltOutlined />}
+                                loading={draftingTable === tblName}
+                                onClick={() => handleDraftWithAI(tblName)}
+                                style={{ borderRadius: 8, fontSize: 12, fontWeight: 600 }}
+                              >
+                                Draft with AI
+                              </Button>
+                              <Button
+                                size="small"
+                                icon={<CheckCircleOutlined />}
+                                onClick={() => handleVerifyTableColumns(tblName)}
+                                style={{ borderRadius: 8, fontSize: 12, color: "#059669", borderColor: "#a7f3d0" }}
+                              >
+                                Verify All
+                              </Button>
+                              <Button
+                                size="small"
+                                type="primary"
+                                icon={<SaveOutlined />}
+                                loading={savingTable === tblName}
+                                onClick={() => handleSaveTableColumnMappings(tblName, cols)}
+                                style={{ backgroundColor: "#0d9488", borderColor: "#0d9488", borderRadius: 8, fontSize: 12, fontWeight: 600 }}
+                              >
+                                Save
+                              </Button>
+                            </div>
                           </div>
 
                           <Table
@@ -6681,61 +7253,92 @@ export default function DatabaseKnowledgePage() {
                                 title: "Column",
                                 dataIndex: "name",
                                 key: "name",
-                                render: (name: string, record: TableColumn) => (
-                                  <span className="font-mono text-xs font-medium">
-                                    {name}{" "}
-                                    {record.is_primary_key && (
-                                      <Tag color="gold" style={{ fontSize: 10, padding: "0 4px" }}>
-                                        PK
-                                      </Tag>
-                                    )}
-                                  </span>
-                                ),
+                                width: "20%",
+                                render: (name: string, record: TableColumn) => {
+                                  const m = mappedByCol[name] || {};
+                                  const nullPct = m.null_rate !== null && m.null_rate !== undefined ? Math.round(m.null_rate * 100) : null;
+                                  return (
+                                    <div className="space-y-1">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="font-mono text-xs font-semibold bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200 text-slate-800">
+                                          {name}
+                                        </span>
+                                        {record.is_primary_key && (
+                                          <Tag color="gold" style={{ fontSize: 10, padding: "0 4px", margin: 0 }}>
+                                            PK
+                                          </Tag>
+                                        )}
+                                        {record.is_foreign_key && (
+                                          <Tag color="blue" style={{ fontSize: 10, padding: "0 4px", margin: 0 }}>
+                                            FK
+                                          </Tag>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-1.5 flex-wrap text-[10px] text-slate-500">
+                                        <Tag color="purple" style={{ fontSize: 10, margin: 0, padding: "0 4px" }}>
+                                          {m.data_type || record.data_type}
+                                        </Tag>
+                                        {!record.is_nullable && <span>NOT NULL</span>}
+                                        {nullPct !== null && <span>Null: {nullPct}%</span>}
+                                        {m.distinct_count !== null && m.distinct_count !== undefined && (
+                                          <span>Distinct: {m.distinct_count}</span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                },
                               },
                               {
-                                title: "Data Type",
-                                dataIndex: "data_type",
-                                key: "data_type",
-                                render: (type: string) => (
-                                  <Tag color="purple" style={{ fontSize: 11 }}>
-                                    {type}
-                                  </Tag>
-                                ),
-                              },
-                              {
-                                title: "Nullable",
-                                dataIndex: "is_nullable",
-                                key: "is_nullable",
-                                render: (n: boolean) =>
-                                  n ? (
-                                    <span className="text-gray-400 text-xs">YES</span>
-                                  ) : (
-                                    <Tag color="default" style={{ fontSize: 10 }}>
-                                      NOT NULL
-                                    </Tag>
-                                  ),
-                              },
-                              {
-                                title: "Description / Comment",
-                                dataIndex: "comment",
-                                key: "comment",
-                                render: (c: string) => (
-                                  <span className="text-gray-400 text-xs">{c || "—"}</span>
-                                ),
-                              },
-                              {
-                                title: "Alternative Column Names",
-                                key: "column_aliases",
-                                width: "42%",
+                                title: "Business name & Description",
+                                key: "business_name",
+                                width: "30%",
                                 render: (_: any, record: TableColumn) => {
                                   const colName = record.name;
-                                  const tblName = tbl.table_name;
+                                  const m = mappedByCol[colName] || {};
+                                  return (
+                                    <div className="space-y-1">
+                                      <Input
+                                        size="small"
+                                        placeholder="Describe this column"
+                                        value={m.business_name ?? ""}
+                                        onChange={(e) =>
+                                          updateLocalColumnField(tblName, colName, {
+                                            business_name: e.target.value,
+                                            status: m.status === "verified" ? "verified" : "needs_review",
+                                          })
+                                        }
+                                        style={{ fontSize: 12, borderRadius: 6 }}
+                                      />
+                                      <Input
+                                        size="small"
+                                        placeholder={`Table context description (e.g. for ${tblName})...`}
+                                        value={m.description ?? record.comment ?? ""}
+                                        onChange={(e) =>
+                                          updateLocalColumnField(tblName, colName, {
+                                            description: e.target.value,
+                                          })
+                                        }
+                                        style={{ fontSize: 11, borderRadius: 6, color: "#475569" }}
+                                      />
+                                    </div>
+                                  );
+                                },
+                              },
+                              {
+                                title: "Synonyms & Samples",
+                                key: "column_aliases",
+                                width: "36%",
+                                render: (_: any, record: TableColumn) => {
+                                  const colName = record.name;
                                   const tagKey = `${tblName}.${colName}`;
-                                  const namesList = (columnCustomNames[tblName] && columnCustomNames[tblName][colName]) || [];
+                                  const m = mappedByCol[colName] || {};
+                                  const namesList: string[] =
+                                    (m.synonyms && m.synonyms.length > 0 ? m.synonyms : (columnCustomNames[tblName] && columnCustomNames[tblName][colName])) || [];
+                                  const samplesList: any[] = m.sample_values || (record as any).sample_values || [];
                                   const inputValue = newColumnTagInput[tagKey] || "";
 
                                   return (
-                                    <div className="flex flex-col gap-1.5 py-1" onClick={(e) => e.stopPropagation()}>
+                                    <div className="flex flex-col gap-1.5 py-0.5">
                                       {/* Tags display */}
                                       <div className="flex flex-wrap gap-1.5 items-center">
                                         {namesList.map((tag, tagIdx) => (
@@ -6763,18 +7366,29 @@ export default function DatabaseKnowledgePage() {
                                           </Tag>
                                         ))}
 
-                                        {namesList.length === 0 && (
+                                        {namesList.length === 0 && samplesList.length > 0 && (
+                                          <span className="text-[11px] text-slate-500">
+                                            Samples: {samplesList.slice(0, 6).map((s) => String(s)).join(", ")}
+                                          </span>
+                                        )}
+                                        {namesList.length === 0 && samplesList.length === 0 && (
                                           <span className="text-[11px] text-gray-400 italic">
-                                            No alternative names added
+                                            No synonyms added
                                           </span>
                                         )}
                                       </div>
+
+                                      {namesList.length > 0 && samplesList.length > 0 && (
+                                        <div className="text-[10px] text-slate-400 truncate" title={samplesList.join(", ")}>
+                                          Samples: {samplesList.slice(0, 5).map((s) => String(s)).join(", ")}
+                                        </div>
+                                      )}
 
                                       {/* Add Tag Input */}
                                       <div className="flex items-center gap-1.5 mt-0.5">
                                         <Input
                                           size="small"
-                                          placeholder="Type alias (e.g. stage, status) & press Enter..."
+                                          placeholder="Add synonym & press Enter..."
                                           value={inputValue}
                                           onChange={(e) =>
                                             setNewColumnTagInput((prev) => ({
@@ -6789,7 +7403,7 @@ export default function DatabaseKnowledgePage() {
                                             }
                                           }}
                                           style={{
-                                            maxWidth: 240,
+                                            maxWidth: 220,
                                             fontSize: 11,
                                             borderRadius: 6,
                                           }}
@@ -6810,8 +7424,61 @@ export default function DatabaseKnowledgePage() {
                                         >
                                           Add
                                         </Button>
+                                        <Button
+                                          size="small"
+                                          onClick={() =>
+                                            setValueModalTarget({
+                                              tableName: tblName,
+                                              columnName: colName,
+                                              businessName: m.business_name,
+                                            })
+                                          }
+                                          style={{
+                                            fontSize: 11,
+                                            borderRadius: 6,
+                                            height: 24,
+                                            padding: "0 8px",
+                                          }}
+                                        >
+                                          Values
+                                        </Button>
                                       </div>
                                     </div>
+                                  );
+                                },
+                              },
+                              {
+                                title: "Status",
+                                key: "status",
+                                width: "14%",
+                                render: (_: any, record: TableColumn) => {
+                                  const colName = record.name;
+                                  const m = mappedByCol[colName] || {};
+                                  const st = m.status || "needs_review";
+                                  const label = st === "verified" ? "Verified" : st === "ai_draft" ? "AI draft" : "Needs review";
+                                  const color = st === "verified" ? "green" : st === "ai_draft" ? "blue" : "orange";
+                                  return (
+                                    <Tooltip title={st === "verified" ? "Verified by client" : "Click to mark Verified"}>
+                                      <Tag
+                                        color={color}
+                                        style={{
+                                          cursor: "pointer",
+                                          fontWeight: 700,
+                                          fontSize: 11,
+                                          borderRadius: 6,
+                                          padding: "2px 10px",
+                                          margin: 0,
+                                        }}
+                                        onClick={() => {
+                                          if (st !== "verified") {
+                                            updateLocalColumnField(tblName, colName, { status: "verified" });
+                                            handleVerifyTableColumns(tblName, [colName]);
+                                          }
+                                        }}
+                                      >
+                                        {label}
+                                      </Tag>
+                                    </Tooltip>
                                   );
                                 },
                               },
@@ -6819,6 +7486,60 @@ export default function DatabaseKnowledgePage() {
                             pagination={false}
                             className="border border-[#e2e8f0] rounded-lg overflow-hidden bg-white dark:bg-slate-900"
                           />
+
+                          {/* Screen 1 Footer: Test a phrase */}
+                          <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                            <span className="text-xs font-semibold text-slate-600 shrink-0">Test a phrase</span>
+                            <div className="flex items-center gap-2">
+                              <Input
+                                size="small"
+                                placeholder="e.g. customer contact"
+                                value={phraseTestInput[tblName] || ""}
+                                onChange={(e) =>
+                                  setPhraseTestInput((prev) => ({ ...prev, [tblName]: e.target.value }))
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    handleTestPhrase(tblName, tblName);
+                                  }
+                                }}
+                                style={{ width: 220, borderRadius: 6, fontSize: 12 }}
+                              />
+                              <Button
+                                size="small"
+                                loading={phraseTestingKey === tblName}
+                                onClick={() => handleTestPhrase(tblName, tblName)}
+                                style={{ borderRadius: 6, fontSize: 11 }}
+                              >
+                                Test
+                              </Button>
+                            </div>
+                            {tblPhraseResult && (
+                              <div className="flex items-center gap-2 text-xs flex-wrap">
+                                <span className="text-slate-400">→</span>
+                                {tblPhraseResult.below_threshold || !tblPhraseResult.matches?.length ? (
+                                  <span className="text-rose-600 font-medium">
+                                    No match above {tblPhraseResult.threshold_pct || 28}% threshold
+                                  </span>
+                                ) : (
+                                  <>
+                                    <span className="font-mono font-semibold bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-slate-800">
+                                      {tblPhraseResult.matches[0].column_name}
+                                    </span>
+                                    <span className="text-emerald-700 font-bold">
+                                      {tblPhraseResult.matches[0].match_pct}% match
+                                    </span>
+                                    {tblPhraseResult.matches[1] && (
+                                      <span className="text-slate-400">
+                                        next: {tblPhraseResult.matches[1].column_name} {tblPhraseResult.matches[1].match_pct}%
+                                      </span>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
 
                           {tbl.foreign_keys && tbl.foreign_keys.length > 0 && (
                             <div className="mt-3 p-2.5 rounded-lg bg-[var(--app-surface-muted)] border border-[var(--app-border)]">
@@ -6885,13 +7606,22 @@ export default function DatabaseKnowledgePage() {
                     {
                       title: "Columns",
                       key: "columns_count",
-                      width: "15%",
+                      width: "18%",
                       render: (_: any, record: any) => {
                         const cols = Array.isArray(record.columns) ? record.columns : Object.values(record.columns || {});
+                        const mappedCols = columnMappings[record.table_name] || [];
+                        const vCount = mappedCols.filter((c: any) => c.status === "verified").length;
                         return (
-                          <Tag color="cyan" style={{ fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 6 }}>
-                            {cols.length} columns
-                          </Tag>
+                          <div className="flex flex-col gap-1">
+                            <Tag color="cyan" style={{ fontSize: 11, fontWeight: 700, padding: "2px 8px", borderRadius: 6, width: "fit-content" }}>
+                              {cols.length} columns
+                            </Tag>
+                            {mappedCols.length > 0 && (
+                              <span className="text-[10px] font-semibold text-emerald-700">
+                                {vCount}/{cols.length} verified
+                              </span>
+                            )}
+                          </div>
                         );
                       },
                     },
@@ -7008,6 +7738,19 @@ export default function DatabaseKnowledgePage() {
         )}
       </Modal>
 
+      {/* Value Mapping Modal (Phase 2: Screen 2) */}
+      {selectedKb && valueModalTarget && (
+        <ValueMappingModal
+          open={Boolean(valueModalTarget)}
+          onClose={() => setValueModalTarget(null)}
+          kbId={selectedKb.id}
+          tableName={valueModalTarget.tableName}
+          columnName={valueModalTarget.columnName}
+          businessName={valueModalTarget.businessName}
+          getAuthHeaders={getAuthHeaders}
+        />
+      )}
+
       {/* Alternative Names Notes & Preview Modal */}
       <Modal
         open={aliasNotesModalOpen}
@@ -7102,7 +7845,7 @@ export default function DatabaseKnowledgePage() {
                   <InfoCircleOutlined style={{ color: "#0d9488", fontSize: 16, marginTop: 2 }} />
                   <div className="text-xs text-slate-700 leading-relaxed flex-1">
                     <div className="font-bold text-teal-900 mb-0.5">How Alternative Names Work</div>
-                    When users ask questions using these alternative words (e.g. non-technical synonyms or custom aliases), 
+                    When users ask questions using these alternative words (e.g. non-technical synonyms or custom aliases),
                     the GSearchAI retrieval engine automatically resolves them to their exact database tables and columns.
                   </div>
                 </div>
@@ -7425,8 +8168,8 @@ export default function DatabaseKnowledgePage() {
                       {Object.entries(groundedAnswer.pipeline_trace.retrieval.table_scores).map(([tbl, sc]: [string, any]) => (
                         <span key={tbl} className="mr-3">
                           {tbl}: <b>
-                            {typeof sc === "object" 
-                              ? (sc.final_score !== undefined ? sc.final_score.toFixed(3) : JSON.stringify(sc)) 
+                            {typeof sc === "object"
+                              ? (sc.final_score !== undefined ? sc.final_score.toFixed(3) : JSON.stringify(sc))
                               : (typeof sc === "number" ? sc.toFixed(3) : String(sc))}
                           </b>
                         </span>

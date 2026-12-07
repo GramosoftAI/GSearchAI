@@ -4,6 +4,8 @@
 @variant dark (&:where(.dark, .dark *));
 
 :root {
+  --font-plus-jakarta-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-geist-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --background: #ffffff;
   --foreground: #14161f;
   --app-surface: #ffffff;

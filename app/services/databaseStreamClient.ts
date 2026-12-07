@@ -66,7 +66,7 @@ export interface StreamQueryOptions {
   resolvedEntities?: any[];
   selectedTables?: string[];
   executionStrategy?: "separate" | "union";
-  onDisambiguationRequired?: (data: { message: string; options: any[]; entity_type?: string; candidate_tables?: any[]; all_tables?: string[]; table_aliases?: Record<string, string[]> }) => void;
+  onDisambiguationRequired?: (data: { message: string; options: any[]; entity_type?: string; candidate_tables?: any[]; all_tables?: string[]; table_aliases?: Record<string, string[]>; matched_term?: string }) => void;
   onEvent?: (event: DatabaseStreamEvent) => void;
   onAnswer?: (answer: any) => void;
   onError?: (error: StreamQueryError) => void;
@@ -232,6 +232,7 @@ export class DatabaseStreamClient {
                   candidate_tables: parsedEvent.data?.candidate_tables,
                   all_tables: parsedEvent.data?.all_tables,
                   table_aliases: parsedEvent.data?.table_aliases || {},
+                  matched_term: parsedEvent.data?.matched_term,
                 });
               } else if (onError) {
                 onError({
