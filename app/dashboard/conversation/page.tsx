@@ -61,6 +61,10 @@ type SourceMetadata = {
   branch_name?: string;
   resolve_date?: string | null;
   content_type?: 'parsed' | 'original';
+  ephemeral?: boolean;
+  doc_id?: string;
+  content?: string;
+  page_number?: number;
   s3_path?: string;
   parsed_path?: string;
   text?: string;
@@ -2419,6 +2423,8 @@ export default function ChatPlaygroundPage() {
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const [isEnabled, setIsEnabled] = useState(true);
   const wsSourcesRef = useRef<SourceMetadata[]>([]);
+  const wsSourceOriginRef = useRef<string | null>(null);
+  const wsAttachedFilenamesRef = useRef<string[]>([]);
   const currentSessionIdRef = useRef<string | null>(null);
   const activeQuerySessionIdRef = useRef<string | null>(null);
   const [initialLoadDone, setInitialLoadDone] = useState(false);
@@ -2430,6 +2436,20 @@ export default function ChatPlaygroundPage() {
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null);
   const [tempEditText, setTempEditText] = useState("");
   const [attachedFile, setAttachedFile] = useState<UploadFile | null>(null);
+  const [ephemeralDocs, setEphemeralDocs] = useState<Array<{
+    doc_id: string;
+    filename: string;
+    status: string;
+    progress_pct: number;
+    page_count: number;
+    error?: string;
+  }>>([]);
+  const ephemeralPollTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const ephemeralBlobUrlsRef = useRef<Record<string, string>>({});
+  const ephemeralFilesRef = useRef<Record<string, File>>({});
+  const sessionEphemeralDocIdsRef = useRef<string[]>([]);
+  const [agentTempPdfs, setAgentTempPdfs] = useState<Array<{ doc_id: string; filename: string; page_count: number; status: string }>>([]);
+  const selectedKbIdRef = useRef<string | null>(null);
 
   const [isSourcesDrawerOpen, setIsSourcesDrawerOpen] = useState(false);
   const [activeSources, setActiveSources] = useState<SourceMetadata[]>([]);
@@ -2468,6 +2488,10 @@ export default function ChatPlaygroundPage() {
     setStreamingText("");
     streamingTextRef.current = "";
     setAttachedFile(null);
+    Object.values(ephemeralPollTimersRef.current).forEach(clearInterval);
+    ephemeralPollTimersRef.current = {};
+    selectedKbIdRef.current = null;
+    setEphemeralDocs([]);
     setEditingMessageIndex(null);
     setTempEditText("");
     setIsSourcesDrawerOpen(false);
@@ -2519,8 +2543,10 @@ export default function ChatPlaygroundPage() {
                     id: msg.message_id || msg.id || msg.messageId || msg.msg_id || msg._id || msg.msgId,
                     role: msg.role,
                     content: cleanedContent,
-                    file: msg.file,
+                    file: msg.file || msg.metadata?.file || msg.message_metadata?.file,
                     sources: sources.length > 0 ? sources : undefined,
+                    sourceOrigin: msg.source_origin || msg.metadata?.source_origin || msg.message_metadata?.source_origin,
+                    attachedFilenames: msg.attached_filenames || msg.metadata?.attached_filenames || msg.message_metadata?.attached_filenames,
                     feedback: msg.feedback_type || msg.feedback,
                     timestamp: msg.created_at
                       ? new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
@@ -2579,16 +2605,37 @@ export default function ChatPlaygroundPage() {
     };
   }, [agent?.id, initialLoadDone, shouldLoadLatestOnFetch]);
 
+  const refreshAgentTempPdfs = useCallback(async (agentId: string) => {
+    const token = getCookie(AUTH_COOKIE_KEY);
+    if (!token || !agentId) return;
+    try {
+      const res = await fetch(`${API_BASE_URL.replace(/\/$/, "")}/instant-pdf/agent/${agentId}/documents`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const docs = Array.isArray(data?.documents) ? data.documents : [];
+      setAgentTempPdfs(docs);
+      const readyIds = docs.filter((d: any) => d.status === "ready").map((d: any) => d.doc_id);
+      sessionEphemeralDocIdsRef.current = readyIds;
+    } catch {
+      // Ignore temporary lookup failures
+    }
+  }, []);
+
   useEffect(() => {
     if (!agent?.id) {
       setAgentSources([]);
+      setAgentTempPdfs([]);
+      sessionEphemeralDocIdsRef.current = [];
       return;
     }
     (async () => {
       const sources = await fetchAgentSources(agent.id);
       setAgentSources(sources);
+      await refreshAgentTempPdfs(agent.id);
     })();
-  }, [agent?.id]);
+  }, [agent?.id, refreshAgentTempPdfs]);
 
   useEffect(() => {
     if (!initialLoadDone) return;
@@ -2740,6 +2787,13 @@ export default function ChatPlaygroundPage() {
           });
         }
 
+        if (data.source_origin) {
+          wsSourceOriginRef.current = data.source_origin;
+        }
+        if (Array.isArray(data.attached_filenames)) {
+          wsAttachedFilenamesRef.current = data.attached_filenames;
+        }
+
         if (data.type === "metadata") return;
 
         if (data.type === "done") {
@@ -2777,6 +2831,8 @@ export default function ChatPlaygroundPage() {
                 role: "assistant",
                 content: textContent,
                 sources: finalSources.length > 0 ? finalSources : undefined,
+                sourceOrigin: wsSourceOriginRef.current || undefined,
+                attachedFilenames: wsAttachedFilenamesRef.current.length > 0 ? [...wsAttachedFilenamesRef.current] : undefined,
                 timestamp: new Date().toLocaleTimeString([], {
                   hour: "2-digit",
                   minute: "2-digit",
@@ -2787,6 +2843,8 @@ export default function ChatPlaygroundPage() {
           }
           streamingTextRef.current = "";
           wsSourcesRef.current = [];
+          wsSourceOriginRef.current = null;
+          wsAttachedFilenamesRef.current = [];
           setStreamingText("");
           setIsTyping(false);
           activeQuerySessionIdRef.current = null;
@@ -2840,8 +2898,10 @@ export default function ChatPlaygroundPage() {
                       id: msgId,
                       role: msg.role,
                       content: cleanedContent,
-                      file: msg.file,
+                      file: msg.file || msg.metadata?.file || msg.message_metadata?.file || existingMsg?.file,
                       sources: sources.length > 0 ? sources : undefined,
+                      sourceOrigin: msg.source_origin || msg.metadata?.source_origin || msg.message_metadata?.source_origin || existingMsg?.sourceOrigin,
+                      attachedFilenames: msg.attached_filenames || msg.metadata?.attached_filenames || msg.message_metadata?.attached_filenames || existingMsg?.attachedFilenames,
                       feedback: msg.feedback_type || msg.feedback,
                       timestamp: msg.created_at
                         ? new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
@@ -2991,8 +3051,10 @@ export default function ChatPlaygroundPage() {
         id: msg.message_id || msg.id || msg.messageId || msg.msg_id || msg._id || msg.msgId,
         role: msg.role,
         content: cleanedContent,
-        file: msg.file,
+        file: msg.file || msg.metadata?.file || msg.message_metadata?.file,
         sources: sources.length > 0 ? sources : undefined,
+        sourceOrigin: msg.source_origin || msg.metadata?.source_origin || msg.message_metadata?.source_origin,
+        attachedFilenames: msg.attached_filenames || msg.metadata?.attached_filenames || msg.message_metadata?.attached_filenames,
         feedback: msg.feedback_type || msg.feedback,
         timestamp: msg.created_at
           ? new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
@@ -3128,6 +3190,82 @@ export default function ChatPlaygroundPage() {
   };
 
   
+  const pollEphemeralDocStatus = useCallback((docId: string, token: string) => {
+    if (ephemeralPollTimersRef.current[docId]) {
+      clearInterval(ephemeralPollTimersRef.current[docId]);
+    }
+    const timer = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL.replace(/\/$/, "")}/instant-pdf/status/${docId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          clearInterval(timer);
+          delete ephemeralPollTimersRef.current[docId];
+          return;
+        }
+        const data = await res.json();
+        setEphemeralDocs((prev) =>
+          prev.map((d) =>
+            d.doc_id === docId
+              ? {
+                  ...d,
+                  status: data.status,
+                  progress_pct: data.progress_pct ?? d.progress_pct,
+                  page_count: data.page_count ?? d.page_count,
+                  error: data.error ?? undefined,
+                }
+              : d
+          )
+        );
+        if (data.status === "ready" || data.status === "failed" || data.status === "cancelled") {
+          clearInterval(timer);
+          delete ephemeralPollTimersRef.current[docId];
+          if (data.status === "ready") {
+            message.success(`${data.filename} is ready for questions.`);
+            if (data.agent_id) {
+              refreshAgentTempPdfs(data.agent_id);
+            } else if (agent?.id) {
+              refreshAgentTempPdfs(agent.id);
+            }
+          } else if (data.status === "failed") {
+            message.error(data.error || `Failed to process ${data.filename}.`);
+          }
+        }
+      } catch {
+        clearInterval(timer);
+        delete ephemeralPollTimersRef.current[docId];
+      }
+    }, 800);
+    ephemeralPollTimersRef.current[docId] = timer;
+  }, [agent?.id, refreshAgentTempPdfs]);
+
+  const handleRemoveEphemeralDoc = async (docId: string) => {
+    if (ephemeralPollTimersRef.current[docId]) {
+      clearInterval(ephemeralPollTimersRef.current[docId]);
+      delete ephemeralPollTimersRef.current[docId];
+    }
+    if (ephemeralBlobUrlsRef.current[docId]) {
+      try { URL.revokeObjectURL(ephemeralBlobUrlsRef.current[docId]); } catch {}
+      delete ephemeralBlobUrlsRef.current[docId];
+    }
+    delete ephemeralFilesRef.current[docId];
+    setEphemeralDocs((prev) => prev.filter((d) => d.doc_id !== docId));
+    setAgentTempPdfs((prev) => prev.filter((d) => d.doc_id !== docId));
+    sessionEphemeralDocIdsRef.current = sessionEphemeralDocIdsRef.current.filter((id) => id !== docId);
+    if (docId.startsWith("temp_")) return;
+    const token = getCookie(AUTH_COOKIE_KEY);
+    if (!token) return;
+    try {
+      await fetch(`${API_BASE_URL.replace(/\/$/, "")}/instant-pdf/${docId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    } catch {
+      // Ignore cleanup network errors
+    }
+  };
+
   const handleBeforeUpload = (file: UploadFile) => {
     const isValidSize = (file.size ?? 0) / 1024 / 1024 < 25; // 25MB limit
     if (!isValidSize) {
@@ -3135,7 +3273,93 @@ export default function ChatPlaygroundPage() {
       return Upload.LIST_IGNORE;
     }
 
-    
+    const isPdf =
+      file.type === "application/pdf" ||
+      (file.name || "").toLowerCase().endsWith(".pdf");
+
+    if (isPdf) {
+      const token = getCookie(AUTH_COOKIE_KEY);
+      if (!token || token === "null" || token === "undefined") {
+        message.error("Authentication token missing. Please sign in again.");
+        return Upload.LIST_IGNORE;
+      }
+      const tempId = `temp_${Date.now()}`;
+      try {
+        ephemeralBlobUrlsRef.current[tempId] = URL.createObjectURL(file as any);
+        ephemeralFilesRef.current[tempId] = file as any;
+      } catch {}
+      setEphemeralDocs((prev) => [
+        ...prev,
+        {
+          doc_id: tempId,
+          filename: file.name,
+          status: "uploading",
+          progress_pct: 5,
+          page_count: 0,
+        },
+      ]);
+
+      const formData = new FormData();
+      formData.append("file", file as any);
+      if (agent?.id) {
+        formData.append("agent_id", agent.id);
+      }
+      if (currentSessionId && !currentSessionId.startsWith("session_")) {
+        formData.append("session_id", currentSessionId);
+      }
+
+      fetch(`${API_BASE_URL.replace(/\/$/, "")}/instant-pdf/upload`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        body: formData,
+      })
+        .then(async (res) => {
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data?.detail || "PDF upload failed");
+          }
+          if (ephemeralBlobUrlsRef.current[tempId]) {
+            ephemeralBlobUrlsRef.current[data.doc_id] = ephemeralBlobUrlsRef.current[tempId];
+            delete ephemeralBlobUrlsRef.current[tempId];
+          }
+          if (ephemeralFilesRef.current[tempId]) {
+            ephemeralFilesRef.current[data.doc_id] = ephemeralFilesRef.current[tempId];
+            delete ephemeralFilesRef.current[tempId];
+          }
+          setEphemeralDocs((prev) =>
+            prev.map((d) =>
+              d.doc_id === tempId
+                ? {
+                    doc_id: data.doc_id,
+                    filename: data.filename,
+                    status: data.status,
+                    progress_pct: data.status === "ready" ? 100 : 15,
+                    page_count: data.page_count || 0,
+                  }
+                : d
+            )
+          );
+          if (data.status === "ready") {
+            message.success(data.deduplicated ? `${data.filename} is already attached and ready.` : `${data.filename} is ready for questions.`);
+            if (agent?.id) refreshAgentTempPdfs(agent.id);
+          } else {
+            pollEphemeralDocStatus(data.doc_id, token);
+          }
+        })
+        .catch((err) => {
+          setEphemeralDocs((prev) =>
+            prev.map((d) =>
+              d.doc_id === tempId
+                ? { ...d, status: "failed", progress_pct: 0, error: err?.message || "Upload failed" }
+                : d
+            )
+          );
+          message.error(err?.message || "Failed to upload PDF.");
+        });
+
+      return false;
+    }
+
     file.url = URL.createObjectURL(file as any);
     setAttachedFile(file);
     return false; // Stop auto post action upload handling
@@ -3143,9 +3367,23 @@ export default function ChatPlaygroundPage() {
 
   const handleSend = () => {
     const trimmed = input.trim();
-    if ((!trimmed && !attachedFile) || !agent?.id || wsStatus !== "open" || isTyping) return;
+    const pendingReadyDocs = ephemeralDocs.filter((d) => d.status === "ready");
+    const readyEphemeralIds = pendingReadyDocs.map((d) => d.doc_id);
+    const hasProcessingPdf = ephemeralDocs.some(
+      (d) => d.status !== "ready" && d.status !== "failed" && d.status !== "cancelled"
+    );
+    if (hasProcessingPdf) {
+      message.info("Please wait until your PDF finishes processing.");
+      return;
+    }
+    if ((!trimmed && !attachedFile && pendingReadyDocs.length === 0) || !agent?.id || wsStatus !== "open" || isTyping) return;
 
-    const titleText = trimmed || (attachedFile ? attachedFile.name : "New Chat");
+    const mergedEphemeralIds = Array.from(
+      new Set([...sessionEphemeralDocIdsRef.current, ...readyEphemeralIds])
+    );
+    sessionEphemeralDocIdsRef.current = mergedEphemeralIds;
+
+    const titleText = trimmed || (attachedFile ? attachedFile.name : pendingReadyDocs[0]?.filename || "New Chat");
     const displayTitle = titleText.length > 30 ? titleText.slice(0, 30) + "..." : titleText;
 
     let targetSessionId = currentSessionId;
@@ -3198,6 +3436,12 @@ export default function ChatPlaygroundPage() {
         type: attachedFile.type || "",
         url: attachedFile.url || "",
       };
+    } else if (pendingReadyDocs.length > 0) {
+      payloadFile = {
+        name: pendingReadyDocs.map((d) => d.filename).join(", "),
+        type: "application/pdf",
+        url: "",
+      };
     }
 
     queryStartTimeRef.current = Date.now();
@@ -3213,17 +3457,23 @@ export default function ChatPlaygroundPage() {
 
    
     ws.current?.send(JSON.stringify({
-      query: trimmed,
+      query: trimmed || (pendingReadyDocs.length > 0 ? "Summarize the attached PDF document." : ""),
       file: payloadFile ? { name: payloadFile.name, type: payloadFile.type } : null,
+      ephemeral_doc_ids: mergedEphemeralIds.length > 0 ? mergedEphemeralIds : null,
+      just_attached_ephemeral: pendingReadyDocs.length > 0,
+      target_kb_id: pendingReadyDocs.length > 0 ? undefined : (selectedKbIdRef.current || undefined),
       session_id: targetSessionId && !targetSessionId.startsWith("session_") ? targetSessionId : null,
       embed: false
     }));
 
     setInput("");
-    setAttachedFile(null); 
+    setAttachedFile(null);
+    setEphemeralDocs([]); 
     streamingTextRef.current = "";
     streamingMessageIdRef.current = null;
     wsSourcesRef.current = [];
+    wsSourceOriginRef.current = null;
+    wsAttachedFilenamesRef.current = [];
     setStreamingText("");
     activeQuerySessionIdRef.current = targetSessionId;
     setIsTyping(true);
@@ -3259,13 +3509,17 @@ export default function ChatPlaygroundPage() {
     streamingTextRef.current = "";
     streamingMessageIdRef.current = null;
     wsSourcesRef.current = [];
+    wsSourceOriginRef.current = null;
+    wsAttachedFilenamesRef.current = [];
     setStreamingText("");
+    selectedKbIdRef.current = candidate.kb_id;
     activeQuerySessionIdRef.current = targetSessionId;
     setIsTyping(true);
 
     ws.current?.send(JSON.stringify({
       query: queryToSend,
       target_kb_id: candidate.kb_id,
+      ephemeral_doc_ids: sessionEphemeralDocIdsRef.current.length > 0 ? sessionEphemeralDocIdsRef.current : null,
       session_id: targetSessionId && !targetSessionId.startsWith("session_") ? targetSessionId : null,
       embed: false
     }));
@@ -3520,6 +3774,108 @@ export default function ChatPlaygroundPage() {
   const handleSelectSourceForPreview = async (source: SourceMetadata) => {
     setSelectedSourceForPreview(source);
 
+    if (source.ephemeral || String(source.kb_id || "").startsWith("ephem_")) {
+      const docKey = source.doc_id || source.kb_id;
+      const ephemFile = docKey ? ephemeralFilesRef.current[docKey] : undefined;
+      const ephemBlob = docKey ? ephemeralBlobUrlsRef.current[docKey] : "";
+      if (sourcesDrawerPreviewUrl && !Object.values(ephemeralBlobUrlsRef.current).includes(sourcesDrawerPreviewUrl)) {
+        URL.revokeObjectURL(sourcesDrawerPreviewUrl);
+      }
+      setSourcesDrawerCsvData([]);
+      setExcelSheets({});
+      setExcelSheetNames([]);
+      setActiveExcelSheet("");
+      setExcelPage(1);
+      setParsedTextLoading(false);
+
+      const matchingSources = activeSources.filter(
+        (s) => (s.doc_id || s.kb_id) === docKey || getCleanFileName(s) === getCleanFileName(source)
+      );
+      const snippets = Array.from(
+        new Set(
+          [source, ...matchingSources]
+            .map((s) => s.snippet || s.supporting_text || s.text || "")
+            .filter(Boolean)
+        )
+      );
+      const pages = Array.from(
+        new Set(
+          [source, ...matchingSources]
+            .map((s) => s.page || s.page_number)
+            .filter((p): p is number => typeof p === "number" && p > 0)
+        )
+      );
+
+      if (ephemFile && snippets.length > 0) {
+        setSourcesDrawerPreviewLoading(true);
+        try {
+          const token = getCookie(AUTH_COOKIE_KEY);
+          const fd = new FormData();
+          fd.append("file", ephemFile);
+          fd.append("snippets", JSON.stringify(snippets));
+          fd.append("pages", JSON.stringify(pages));
+          const hlRes = await fetch(`${API_BASE_URL.replace(/\/$/, "")}/instant-pdf/highlight`, {
+            method: "POST",
+            headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+            body: fd,
+          });
+          if (hlRes.ok) {
+            const hlBlob = await hlRes.blob();
+            const hlUrl = URL.createObjectURL(hlBlob);
+            setSourcesDrawerPreviewUrl(hlUrl);
+            setSourcesDrawerPreviewType("pdf");
+            setSourcesDrawerPreviewTab("original");
+            setSourcesDrawerPreviewLoading(false);
+            return;
+          }
+        } catch {
+          // Fallback to stored or local blob below
+        }
+      }
+
+      if (!ephemFile && docKey && String(docKey).startsWith("ephem_")) {
+        setSourcesDrawerPreviewLoading(true);
+        try {
+          const token = getCookie(AUTH_COOKIE_KEY);
+          const hlRes = await fetch(`${API_BASE_URL.replace(/\/$/, "")}/instant-pdf/${docKey}/highlighted-preview`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({ snippets, pages }),
+          });
+          if (hlRes.ok) {
+            const hlBlob = await hlRes.blob();
+            const hlUrl = URL.createObjectURL(hlBlob);
+            setSourcesDrawerPreviewUrl(hlUrl);
+            setSourcesDrawerPreviewType("pdf");
+            setSourcesDrawerPreviewTab("original");
+            setSourcesDrawerPreviewLoading(false);
+            return;
+          }
+        } catch {
+          // Fallback below
+        }
+      }
+
+      setSourcesDrawerPreviewLoading(false);
+      if (ephemBlob) {
+        setSourcesDrawerPreviewUrl(ephemBlob);
+        setSourcesDrawerPreviewType("pdf");
+        setSourcesDrawerPreviewTab("original");
+      } else {
+        setSourcesDrawerPreviewUrl("");
+        setSourcesDrawerPreviewType("other");
+        setSourcesDrawerPreviewTab("parsed");
+      }
+      const header = source.page ? `[${getFileName(source.source)} — Page ${source.page}]\n\n` : "";
+      setParsedTextContent(
+        header + (source.snippet || source.content || source.supporting_text || source.text || "No snippet available.")
+      );
+      return;
+    }
+
     if (source.source_type === "database_record" || source.source_type === "duckdb_table" || source.ticket_num) {
       setSourcesDrawerPreviewTab("parsed");
       setSourcesDrawerPreviewType("other");
@@ -3617,7 +3973,46 @@ export default function ChatPlaygroundPage() {
           fullSourceStr.includes(".xls") || fullSourceStr.includes(".xlsx") || fullSourceStr.includes("excel:") || fullSourceStr.includes("spreadsheet:");
 
         if (isPDF) {
+          const matchingSources = activeSources.filter(
+            (s) => s.kb_id === source.kb_id || getCleanFileName(s) === getCleanFileName(source)
+          );
+          const snippets = Array.from(
+            new Set(
+              [source, ...matchingSources]
+                .map((s) => s.snippet || s.supporting_text || s.text || "")
+                .filter(Boolean)
+            )
+          );
+          const pages = Array.from(
+            new Set(
+              [source, ...matchingSources]
+                .map((s) => s.page || s.page_number)
+                .filter((p): p is number => typeof p === "number" && p > 0)
+            )
+          );
+          if (snippets.length > 0) {
+            try {
+              const token = getCookie(AUTH_COOKIE_KEY);
+              const hlRes = await fetch(`${API_BASE_URL.replace(/\/$/, "")}/files/${source.kb_id}/highlighted-preview`, {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                },
+                body: JSON.stringify({ snippets, pages }),
+              });
+              if (hlRes.ok) {
+                const hlBlob = await hlRes.blob();
+                const hlUrl = URL.createObjectURL(hlBlob);
+                URL.revokeObjectURL(blobUrl);
+                setSourcesDrawerPreviewUrl(hlUrl);
+              }
+            } catch {
+              // Keep unhighlighted original blobUrl
+            }
+          }
           setSourcesDrawerPreviewType("pdf");
+          setSourcesDrawerPreviewTab("original");
         } else if (isImage) {
           setSourcesDrawerPreviewType("image");
         } else if (isCSV || isExcel) {
@@ -3919,7 +4314,6 @@ export default function ChatPlaygroundPage() {
           </Flex>
         </div>
 
-       
         <div 
           ref={chatContainerRef}
           onScroll={handleScroll}
@@ -3965,15 +4359,71 @@ export default function ChatPlaygroundPage() {
                   )}
 
                   <div className="flex flex-col space-y-1 min-w-0 flex-1">
-                    <span className={`text-[9px] font-bold text-[var(--app-text-soft)] px-1 ${isUser ? "text-right" : "text-left"} flex items-center gap-1.5 ${isUser ? "justify-end" : "justify-start"}`}>
-                      <span>{msg.timestamp}</span>
-                      {!isUser && msg.responseTime !== undefined && (
-                        <>
-                          <span>•</span>
-                          <span>Answered in {msg.responseTime}s</span>
-                        </>
-                      )}
-                    </span>
+                    {(() => {
+                      const rawMsgSources = msg.sources || msg.metadata?.sources || [];
+                      const uniqueSources = deduplicateSources(rawMsgSources);
+                      const origin: string | undefined = !isUser
+                        ? (msg.sourceOrigin ||
+                          msg.metadata?.source_origin ||
+                          (uniqueSources.some((s: any) => s.ephemeral) && uniqueSources.some((s: any) => !s.ephemeral)
+                            ? "both"
+                            : uniqueSources.some((s: any) => s.ephemeral)
+                              ? "attached_document"
+                              : uniqueSources.length > 0
+                                ? "knowledge_base"
+                                : undefined))
+                        : undefined;
+                      const ephemNames: string[] = !isUser
+                        ? (msg.attachedFilenames ||
+                          msg.metadata?.attached_filenames ||
+                          Array.from(
+                            new Set(
+                              uniqueSources
+                                .filter((s: any) => s.ephemeral)
+                                .map((s: any) => getFileName(s.filename || s.source))
+                                .filter(Boolean)
+                            )
+                          ))
+                        : [];
+                      const showOriginBadge =
+                        !isUser &&
+                        showSources &&
+                        (origin === "attached_document" || origin === "both") &&
+                        !msg.content?.includes("Something went wrong") &&
+                        !msg.content?.includes("trouble connecting");
+
+                      return (
+                        <div className={`px-1 flex items-center gap-2 flex-wrap ${isUser ? "justify-end" : "justify-between"}`}>
+                          <span className="text-[9px] font-bold text-[var(--app-text-soft)] flex items-center gap-1.5">
+                            <span>{msg.timestamp}</span>
+                            {!isUser && msg.responseTime !== undefined && (
+                              <>
+                                <span>•</span>
+                                <span>Answered in {msg.responseTime}s</span>
+                              </>
+                            )}
+                          </span>
+                          {showOriginBadge && (
+                            <Tooltip title={ephemNames.length > 0 ? ephemNames.join(", ") : "Attached temporary document"}>
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border max-w-[340px] ${
+                                  origin === "attached_document"
+                                    ? "bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border-indigo-500/30"
+                                    : "bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                                }`}
+                              >
+                                <LuFileText size={11} className="shrink-0" />
+                                <span className="truncate">
+                                  {origin === "attached_document"
+                                    ? `Answered from attached document${ephemNames.length > 0 ? `: ${ephemNames.join(", ")}` : ""}`
+                                    : `Attached document${ephemNames.length > 0 ? ` (${ephemNames.join(", ")})` : ""} & Knowledge Base`}
+                                </span>
+                              </span>
+                            </Tooltip>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     <div
                       className={`group relative p-4 md:p-5 rounded-2xl transition-all duration-200 shadow-sm border mb-6 ${isUser
@@ -3982,7 +4432,7 @@ export default function ChatPlaygroundPage() {
                         }`}
                     >
                       
-                      <div className={`absolute -bottom-10 left-0 right-0 pt-3 transition-all duration-200 flex gap-2 z-20 ${isUser ? "opacity-0 group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto" : "opacity-100 pointer-events-auto"}`}>
+                      <div className={`absolute -bottom-10 left-0 right-0 pt-2 transition-all duration-200 flex items-center gap-2 flex-nowrap z-20 ${isUser ? "opacity-0 group-hover:opacity-100 pointer-events-none group-hover:pointer-events-auto" : "opacity-100 pointer-events-auto"}`}>
                         <Tooltip title="Copy message" placement="bottom">
                           <button
                             onClick={() => handleCopyMessage(msg.content)}
@@ -4035,10 +4485,10 @@ export default function ChatPlaygroundPage() {
                               if (!showSources || uniqueSources.length === 0 || msg.content?.includes("Something went wrong") || msg.content?.includes("trouble connecting")) return null;
                               const evidenceCount = rawMsgSources.length || uniqueSources.length;
                               return (
-                                <div className="ml-auto flex items-center">
+                                <div className="ml-auto flex items-center shrink-0">
                                   <button
                                     onClick={() => handleOpenSource(uniqueSources[0], rawMsgSources, msg.content, true)}
-                                    className="text-[var(--app-text)] font-bold p-1.5 px-2.5 rounded-lg border border-[var(--app-border)]/60 bg-[var(--app-surface-muted)] cursor-pointer transition-all hover:border-[#0fb5a1] hover:text-[#0fb5a1] flex items-center gap-1.5 text-xs shrink-0 shadow-sm"
+                                    className="text-[var(--app-text)] font-bold p-1.5 px-2.5 rounded-lg border border-[var(--app-border)]/60 bg-[var(--app-surface-muted)] cursor-pointer transition-all hover:border-[#0fb5a1] hover:text-[#0fb5a1] flex items-center gap-1.5 text-xs shrink-0 shadow-sm whitespace-nowrap"
                                     title="Click to view all supporting evidence & verified citations"
                                   >
                                     <SiCrowdsource className="text-[#0fb5a1]" />
@@ -4174,7 +4624,9 @@ export default function ChatPlaygroundPage() {
 
                                   <div className="flex items-center gap-2 mt-2 text-[11px] text-[var(--app-text-soft)]">
                                     <span className="bg-[var(--app-surface-muted)] px-1.5 py-0.5 rounded font-medium border border-[var(--app-border)]/40">
-                                      {cand.row_count !== undefined ? `${cand.row_count.toLocaleString()} rows` : "Dataset"}
+                                      {cand.row_count !== undefined
+                                        ? `${cand.row_count.toLocaleString()} rows`
+                                        : (cand.resource_type ? String(cand.resource_type).toUpperCase() : "Document")}
                                     </span>
                                     {cand.sample_columns && cand.sample_columns.length > 0 && (
                                       <span>• {cand.sample_columns.length} columns</span>
@@ -4323,6 +4775,50 @@ export default function ChatPlaygroundPage() {
           <div id="tour-chat-input-card" className="bg-white dark:bg-[#0b0f19] border-2 border-[#0fb5a1]/30 dark:border-[#0fb5a1]/40 rounded-3xl p-3 shadow-lg transition-all focus-within:border-[#0fb5a1] focus-within:ring-4 focus-within:ring-[#0fb5a1]/10 flex flex-col gap-2 overflow-hidden">
 
             
+            {ephemeralDocs.length > 0 && (
+              <div className="px-3 pt-2 pb-1 flex flex-wrap gap-2 animate-in fade-in duration-200">
+                {ephemeralDocs.map((doc) => {
+                  const isReady = doc.status === "ready";
+                  const isFailed = doc.status === "failed" || doc.status === "cancelled";
+                  return (
+                    <Tooltip key={doc.doc_id} title={doc.error || (isReady ? "Ready for questions (ephemeral)" : `Status: ${doc.status}`)}>
+                      <div className={`inline-flex items-center gap-2.5 border p-2 rounded-xl relative shadow-sm max-w-xs ${
+                        isFailed
+                          ? "bg-red-500/10 border-red-500/40"
+                          : isReady
+                            ? "bg-[#0fb5a1]/10 border-[#0fb5a1]/40"
+                            : "bg-[var(--app-surface)] border-[var(--app-border)]/80"
+                      }`}>
+                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                          isFailed ? "bg-red-500/15 text-red-500" : "bg-[#0fb5a1]/15 text-[#0fb5a1]"
+                        }`}>
+                          <LuFileText size={16} />
+                        </div>
+                        <Flex vertical className="min-w-0 pr-5 justify-center">
+                          <Text className="text-xs font-bold truncate text-[var(--app-text)]">{doc.filename}</Text>
+                          <Text className={`text-[9px] font-bold uppercase tracking-wider ${
+                            isFailed ? "text-red-500" : isReady ? "text-[#0fb5a1]" : "text-[var(--app-text-soft)]"
+                          }`}>
+                            {isReady
+                              ? `Ready${doc.page_count ? ` • ${doc.page_count}p` : ""}`
+                              : isFailed
+                                ? "Failed"
+                                : `${doc.status} ${doc.progress_pct}%`}
+                          </Text>
+                        </Flex>
+                        <button
+                          onClick={() => handleRemoveEphemeralDoc(doc.doc_id)}
+                          className="absolute -top-1.5 -right-1.5 w-5 h-5 bg-red-500 text-white rounded-full flex items-center justify-center hover:bg-red-600 transition-colors shadow-sm cursor-pointer"
+                        >
+                          <FiX size={11} />
+                        </button>
+                      </div>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+            )}
+
             {attachedFile && (
               <div className="px-3 pt-2 pb-1 animate-in fade-in duration-200">
                 <div className="inline-flex align-center gap-3 bg-[var(--app-surface)] border border-[var(--app-border)]/80 p-2.5 rounded-xl relative group shadow-sm max-w-xs">
@@ -4385,6 +4881,57 @@ export default function ChatPlaygroundPage() {
                 </Upload>
 
                
+                {agentTempPdfs.length > 0 && (
+                  <Dropdown
+                    trigger={["click"]}
+                    popupRender={() => (
+                      <div className="bg-[var(--app-surface)] border border-[var(--app-border)] rounded-xl shadow-lg p-2.5 min-w-[260px] max-w-[340px]">
+                        <div className="text-[10px] font-extrabold uppercase tracking-wider text-[var(--app-text-soft)] px-1 pb-1.5 border-b border-[var(--app-border)]/40 mb-1.5">
+                          Temporary PDFs on {agent?.name || "Agent"}
+                        </div>
+                        <div className="flex flex-col gap-1 max-h-[220px] overflow-y-auto">
+                          {agentTempPdfs.map((pdf) => (
+                            <div
+                              key={pdf.doc_id}
+                              className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[var(--app-surface-muted)]/70 border border-[var(--app-border)]/40"
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                                <LuFileText size={13} className="text-indigo-500 shrink-0" />
+                                <span className="text-xs font-semibold truncate text-[var(--app-text)]" title={pdf.filename}>
+                                  {pdf.filename}
+                                </span>
+                                {pdf.page_count > 0 && (
+                                  <span className="text-[10px] text-[var(--app-text-soft)] shrink-0">
+                                    ({pdf.page_count}p)
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveEphemeralDoc(pdf.doc_id)}
+                                className="text-[var(--app-text-soft)] hover:text-red-500 transition-colors cursor-pointer shrink-0 p-0.5"
+                                title="Remove temporary PDF"
+                              >
+                                <FiX size={12} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  >
+                    <Tooltip title="Manage temporary PDFs reused across conversations for this agent" placement="top">
+                      <button
+                        type="button"
+                        className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-600 dark:text-indigo-300 border border-indigo-500/30 cursor-pointer transition-colors"
+                      >
+                        <LuFileText size={12} />
+                        <span>{agentTempPdfs.length} PDF{agentTempPdfs.length > 1 ? "s" : ""}</span>
+                      </button>
+                    </Tooltip>
+                  </Dropdown>
+                )}
+
                 {activeMode === 'agent' && (
                   <Dropdown
                     menu={{
@@ -4478,25 +5025,27 @@ export default function ChatPlaygroundPage() {
                 </span>
               </div>
             </Flex>
-            {sourcesDrawerPreviewUrl && (
-              <a
-                href={sourcesDrawerPreviewUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-xs font-semibold text-[#0fb5a1] hover:underline flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0fb5a1]/10 hover:bg-[#0fb5a1]/20 transition-colors shrink-0"
-                title="Open full original file in new tab"
-              >
-                <FiExternalLink size={13} />
-                <span>Open Original File</span>
-              </a>
-            )}
+            <Flex align="center" gap={8} className="shrink-0">
+              {sourcesDrawerPreviewUrl && (
+                <a
+                  href={sourcesDrawerPreviewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs font-semibold text-[#0fb5a1] hover:underline flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0fb5a1]/10 hover:bg-[#0fb5a1]/20 transition-colors shrink-0"
+                  title="Open full highlighted PDF in new tab"
+                >
+                  <FiExternalLink size={13} />
+                  <span>Open Original File</span>
+                </a>
+              )}
+            </Flex>
           </Flex>
         }
         placement="right"
         onClose={() => {
           setIsSourcesDrawerOpen(false);
           setSelectedSourceForPreview(null);
-          if (sourcesDrawerPreviewUrl) {
+          if (sourcesDrawerPreviewUrl && !Object.values(ephemeralBlobUrlsRef.current).includes(sourcesDrawerPreviewUrl)) {
             URL.revokeObjectURL(sourcesDrawerPreviewUrl);
           }
           setSourcesDrawerPreviewUrl("");
@@ -4736,6 +5285,13 @@ export default function ChatPlaygroundPage() {
                     )}
                   </div>
                 </div>
+              ) : sourcesDrawerPreviewType === "pdf" && sourcesDrawerPreviewUrl ? (
+                <iframe
+                  key={`${sourcesDrawerPreviewUrl}_${selectedSourceForPreview.page || 1}`}
+                  src={`${sourcesDrawerPreviewUrl}#page=${selectedSourceForPreview.page || 1}`}
+                  className="w-full h-full flex-1 border-0 bg-white min-h-[600px]"
+                  title="Highlighted Original PDF"
+                />
               ) : (selectedSourceForPreview.source_type === "database_record" || selectedSourceForPreview.source_type === "duckdb_table" || selectedSourceForPreview.ticket_num) && !isAllEvidenceMode ? (
                 <div className="p-6 overflow-y-auto custom-scrollbar flex flex-col gap-4">
                   <TicketEvidenceCard source={selectedSourceForPreview} />
