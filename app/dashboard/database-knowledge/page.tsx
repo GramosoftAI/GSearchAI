@@ -989,6 +989,8 @@ export default function DatabaseKnowledgePage() {
     }
   };
 
+  const [savingColumnKey, setSavingColumnKey] = useState<string | null>(null);
+
   const updateLocalColumnField = (
     tableName: string,
     columnName: string,
@@ -1005,6 +1007,63 @@ export default function DatabaseKnowledgePage() {
       }
       return { ...prev, [tableName]: nextList };
     });
+  };
+
+  const handleSaveSingleColumnBusinessName = async (
+    tableName: string,
+    columnName: string,
+    businessName: string,
+    fallbackComment?: string | null
+  ) => {
+    if (!selectedKb?.id) return;
+    const colKey = `${tableName}.${columnName}`;
+    setSavingColumnKey(colKey);
+    try {
+      const existingList = columnMappings[tableName] || [];
+      const existing = existingList.find((c: any) => c.column_name === columnName) || {};
+      const existingSyns: string[] =
+        existing.synonyms ||
+        (columnCustomNames[tableName] && columnCustomNames[tableName][columnName]) ||
+        [];
+      const trimmed = businessName.trim();
+      const updatedAliases = trimmed
+        ? Array.from(new Set([...existingSyns, trimmed]))
+        : existingSyns;
+
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-aliases`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          table_name: tableName,
+          column_name: columnName,
+          aliases: updatedAliases,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "Save failed");
+
+      updateLocalColumnField(tableName, columnName, {
+        business_name: trimmed || null,
+        synonyms: updatedAliases,
+        status: trimmed ? "verified" : "needs_review",
+      });
+      setColumnCustomNames((prev) => {
+        const nextState = {
+          ...prev,
+          [tableName]: {
+            ...(prev[tableName] || {}),
+            [columnName]: updatedAliases,
+          },
+        };
+        localStorage.setItem(`k2b_col_names_${selectedKb.id}`, JSON.stringify(nextState));
+        return nextState;
+      });
+      toast.success(`Saved business name for ${tableName}.${columnName}`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to save column business name.");
+    } finally {
+      setSavingColumnKey(null);
+    }
   };
 
   const handleProfileTables = async (tableName?: string) => {
@@ -1027,6 +1086,8 @@ export default function DatabaseKnowledgePage() {
     }
   };
 
+  const [removingAiDrafts, setRemovingAiDrafts] = useState<string | null>(null);
+
   const handleDraftWithAI = async (tableName?: string) => {
     if (!selectedKb?.id) return;
     setDraftingTable(tableName || "__ALL__");
@@ -1039,7 +1100,38 @@ export default function DatabaseKnowledgePage() {
       const json = await res.json();
       if (!res.ok) throw new Error(json.detail || "AI drafting failed");
       if (json.tables) {
+        // Track AI-added words in localStorage so Remove AI Drafts preserves manual entries
+        try {
+          const storageKey = `k2b_ai_drafts_${selectedKb.id}`;
+          const existingAi = JSON.parse(localStorage.getItem(storageKey) || "{}");
+          Object.entries(json.tables as Record<string, any[]>).forEach(([tbl, cols]) => {
+            const tblAi = { ...(existingAi[tbl] || {}) };
+            cols.forEach((c: any) => {
+              if (Array.isArray(c.ai_added) && c.ai_added.length > 0) {
+                const prevWords: string[] = Array.isArray(tblAi[c.column_name]) ? tblAi[c.column_name] : [];
+                tblAi[c.column_name] = Array.from(new Set([...prevWords, ...c.ai_added]));
+              }
+            });
+            if (Object.keys(tblAi).length > 0) existingAi[tbl] = tblAi;
+          });
+          localStorage.setItem(storageKey, JSON.stringify(existingAi));
+        } catch (e) { }
+
         setColumnMappings((prev) => ({ ...prev, ...json.tables }));
+        setColumnCustomNames((prev) => {
+          const nextState = { ...prev };
+          Object.entries(json.tables as Record<string, any[]>).forEach(([tbl, cols]) => {
+            const tblMap = { ...(nextState[tbl] || {}) };
+            cols.forEach((c: any) => {
+              if (Array.isArray(c.synonyms) && c.synonyms.length > 0) {
+                tblMap[c.column_name] = c.synonyms;
+              }
+            });
+            nextState[tbl] = tblMap;
+          });
+          localStorage.setItem(`k2b_col_names_${selectedKb.id}`, JSON.stringify(nextState));
+          return nextState;
+        });
       }
       if (json.summary && !tableName) {
         setColumnMappingSummary(json.summary);
@@ -1051,6 +1143,80 @@ export default function DatabaseKnowledgePage() {
       toast.error(err.message || "Failed to draft column descriptions.");
     } finally {
       setDraftingTable(null);
+    }
+  };
+
+  const handleRemoveAiDrafts = async (tableName?: string) => {
+    if (!selectedKb?.id) return;
+    setRemovingAiDrafts(tableName || "__ALL__");
+    try {
+      const storageKey = `k2b_ai_drafts_${selectedKb.id}`;
+      let aiAliasesPayload: Record<string, Record<string, string[]>> | null = null;
+      try {
+        const storedAi = JSON.parse(localStorage.getItem(storageKey) || "{}");
+        if (storedAi && typeof storedAi === "object" && Object.keys(storedAi).length > 0) {
+          if (tableName) {
+            if (storedAi[tableName] && Object.keys(storedAi[tableName]).length > 0) {
+              aiAliasesPayload = { [tableName]: storedAi[tableName] };
+            }
+          } else {
+            aiAliasesPayload = storedAi;
+          }
+        }
+      } catch (e) { }
+
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings/draft`, {
+        method: "DELETE",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          table_name: tableName || null,
+          ai_aliases: aiAliasesPayload,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.detail || "Failed to remove AI drafts");
+
+      const remainingAliases: Record<string, Record<string, string[]>> = json.column_aliases || {};
+      setColumnCustomNames(remainingAliases);
+      localStorage.setItem(`k2b_col_names_${selectedKb.id}`, JSON.stringify(remainingAliases));
+
+      // Clear tracked AI drafts for the removed scope
+      try {
+        if (tableName) {
+          const storedAi = JSON.parse(localStorage.getItem(storageKey) || "{}");
+          delete storedAi[tableName];
+          localStorage.setItem(storageKey, JSON.stringify(storedAi));
+        } else {
+          localStorage.removeItem(storageKey);
+        }
+      } catch (e) { }
+
+      await fetchColumnMappings(selectedKb.id);
+      if (!aiAliasesPayload) {
+        // Also clear local columnMappings synonyms for cleared tables if fetch returned empty
+        setColumnMappings((prev) => {
+          const next = { ...prev };
+          Object.keys(next).forEach((tbl) => {
+            if (tableName && tbl !== tableName) return;
+            const remTbl = remainingAliases[tbl] || {};
+            next[tbl] = (next[tbl] || []).map((c: any) => {
+              const syns = remTbl[c.column_name] || [];
+              return {
+                ...c,
+                business_name: syns[0] || null,
+                synonyms: syns,
+                status: syns.length > 0 ? "verified" : "needs_review",
+              };
+            });
+          });
+          return next;
+        });
+      }
+      toast.success(`Removed ${json.removed_count || 0} AI-drafted alternative name(s)!`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to remove AI-drafted names.");
+    } finally {
+      setRemovingAiDrafts(null);
     }
   };
 
@@ -6988,6 +7154,28 @@ export default function DatabaseKnowledgePage() {
                     >
                       Draft All with AI
                     </Button>
+                    <Popconfirm
+                      title="Remove all AI-drafted alternative names?"
+                      description="This will remove all AI-generated synonyms across your tables."
+                      onConfirm={() => handleRemoveAiDrafts()}
+                      okText="Remove"
+                      cancelText="Cancel"
+                      okButtonProps={{ danger: true }}
+                    >
+                      <Button
+                        size="small"
+                        danger
+                        icon={<DeleteOutlined />}
+                        loading={removingAiDrafts === "__ALL__"}
+                        style={{
+                          borderRadius: 8,
+                          fontWeight: 600,
+                          fontSize: 12,
+                        }}
+                      >
+                        Remove AI Drafts
+                      </Button>
+                    </Popconfirm>
                     {columnMappingSummary.total_columns > 0 && (
                       <Tag color="green" style={{ borderRadius: 8, fontWeight: 600, fontSize: 11, margin: 0 }}>
                         {columnMappingSummary.verified_count} / {columnMappingSummary.total_columns} verified
@@ -7224,6 +7412,23 @@ export default function DatabaseKnowledgePage() {
                               >
                                 Draft with AI
                               </Button>
+                              <Popconfirm
+                                title={`Remove AI drafts for ${tblName}?`}
+                                onConfirm={() => handleRemoveAiDrafts(tblName)}
+                                okText="Remove"
+                                cancelText="Cancel"
+                                okButtonProps={{ danger: true }}
+                              >
+                                <Button
+                                  size="small"
+                                  danger
+                                  icon={<DeleteOutlined />}
+                                  loading={removingAiDrafts === tblName}
+                                  style={{ borderRadius: 8, fontSize: 12, fontWeight: 600 }}
+                                >
+                                  Remove AI Drafts
+                                </Button>
+                              </Popconfirm>
                               <Button
                                 size="small"
                                 icon={<CheckCircleOutlined />}
@@ -7295,21 +7500,62 @@ export default function DatabaseKnowledgePage() {
                                 render: (_: any, record: TableColumn) => {
                                   const colName = record.name;
                                   const m = mappedByCol[colName] || {};
+                                  const colKey = `${tblName}.${colName}`;
+                                  const isSavingCol = savingColumnKey === colKey;
                                   return (
                                     <div className="space-y-1">
-                                      <Input
-                                        size="small"
-                                        placeholder="Describe this column"
-                                        value={m.business_name ?? ""}
-                                        onChange={(e) =>
-                                          updateLocalColumnField(tblName, colName, {
-                                            business_name: e.target.value,
-                                            status: m.status === "verified" ? "verified" : "needs_review",
-                                          })
-                                        }
-                                        style={{ fontSize: 12, borderRadius: 6 }}
-                                      />
-                                      <Input
+                                      <div className="flex items-center gap-1.5">
+                                        <Input
+                                          size="small"
+                                          placeholder="Describe this column"
+                                          value={m.business_name ?? ""}
+                                          onChange={(e) =>
+                                            updateLocalColumnField(tblName, colName, {
+                                              business_name: e.target.value,
+                                              status: m.status === "verified" ? "verified" : "needs_review",
+                                            })
+                                          }
+                                          onPressEnter={() =>
+                                            handleSaveSingleColumnBusinessName(
+                                              tblName,
+                                              colName,
+                                              m.business_name ?? "",
+                                              record.comment
+                                            )
+                                          }
+                                          className="!bg-slate-50 !border-slate-300 !text-slate-900 placeholder:!text-slate-500 hover:!border-slate-400 focus:!bg-white focus:!border-teal-500 transition-colors"
+                                          style={{
+                                            fontSize: 12,
+                                            borderRadius: 6,
+                                            padding: "4px 10px",
+                                          }}
+                                        />
+                                        <Button
+                                          size="small"
+                                          type="primary"
+                                          loading={isSavingCol}
+                                          onClick={() =>
+                                            handleSaveSingleColumnBusinessName(
+                                              tblName,
+                                              colName,
+                                              m.business_name ?? "",
+                                              record.comment
+                                            )
+                                          }
+                                          style={{
+                                            borderRadius: 6,
+                                            backgroundColor: "#0d9488",
+                                            borderColor: "#0d9488",
+                                            fontSize: 11,
+                                            height: 26,
+                                            paddingInline: 10,
+                                            flexShrink: 0,
+                                          }}
+                                        >
+                                          Save
+                                        </Button>
+                                      </div>
+                                      {/* <Input
                                         size="small"
                                         placeholder={`Table context description (e.g. for ${tblName})...`}
                                         value={m.description ?? record.comment ?? ""}
@@ -7319,7 +7565,8 @@ export default function DatabaseKnowledgePage() {
                                           })
                                         }
                                         style={{ fontSize: 11, borderRadius: 6, color: "#475569" }}
-                                      />
+                                      /> */
+                                      }
                                     </div>
                                   );
                                 },
@@ -7371,11 +7618,11 @@ export default function DatabaseKnowledgePage() {
                                             Samples: {samplesList.slice(0, 6).map((s) => String(s)).join(", ")}
                                           </span>
                                         )}
-                                        {namesList.length === 0 && samplesList.length === 0 && (
+                                        {/* {namesList.length === 0 && samplesList.length === 0 && (
                                           <span className="text-[11px] text-gray-400 italic">
                                             No synonyms added
                                           </span>
-                                        )}
+                                        )} */}
                                       </div>
 
                                       {namesList.length > 0 && samplesList.length > 0 && (
@@ -7402,10 +7649,12 @@ export default function DatabaseKnowledgePage() {
                                               handleAddColumnName(tblName, colName);
                                             }
                                           }}
+                                          className="!bg-slate-50 !border-slate-300 !text-slate-900 placeholder:!text-slate-500 hover:!border-slate-400 focus:!bg-white focus:!border-teal-500 transition-colors"
                                           style={{
                                             maxWidth: 220,
                                             fontSize: 11,
                                             borderRadius: 6,
+                                            padding: "4px 10px",
                                           }}
                                         />
                                         <Button
@@ -7447,41 +7696,41 @@ export default function DatabaseKnowledgePage() {
                                   );
                                 },
                               },
-                              {
-                                title: "Status",
-                                key: "status",
-                                width: "14%",
-                                render: (_: any, record: TableColumn) => {
-                                  const colName = record.name;
-                                  const m = mappedByCol[colName] || {};
-                                  const st = m.status || "needs_review";
-                                  const label = st === "verified" ? "Verified" : st === "ai_draft" ? "AI draft" : "Needs review";
-                                  const color = st === "verified" ? "green" : st === "ai_draft" ? "blue" : "orange";
-                                  return (
-                                    <Tooltip title={st === "verified" ? "Verified by client" : "Click to mark Verified"}>
-                                      <Tag
-                                        color={color}
-                                        style={{
-                                          cursor: "pointer",
-                                          fontWeight: 700,
-                                          fontSize: 11,
-                                          borderRadius: 6,
-                                          padding: "2px 10px",
-                                          margin: 0,
-                                        }}
-                                        onClick={() => {
-                                          if (st !== "verified") {
-                                            updateLocalColumnField(tblName, colName, { status: "verified" });
-                                            handleVerifyTableColumns(tblName, [colName]);
-                                          }
-                                        }}
-                                      >
-                                        {label}
-                                      </Tag>
-                                    </Tooltip>
-                                  );
-                                },
-                              },
+                                // {
+                                //   title: "Status",
+                                //   key: "status",
+                                //   width: "14%",
+                                //   render: (_: any, record: TableColumn) => {
+                                //     const colName = record.name;
+                                //     const m = mappedByCol[colName] || {};
+                                //     const st = m.status || "needs_review";
+                                //     const label = st === "verified" ? "Verified" : st === "ai_draft" ? "AI draft" : "Needs review";
+                                //     const color = st === "verified" ? "green" : st === "ai_draft" ? "blue" : "orange";
+                                //     return (
+                                //       <Tooltip title={st === "verified" ? "Verified by client" : "Click to mark Verified"}>
+                                //         <Tag
+                                //           color={color}
+                                //           style={{
+                                //             cursor: "pointer",
+                                //             fontWeight: 700,
+                                //             fontSize: 11,
+                                //             borderRadius: 6,
+                                //             padding: "2px 10px",
+                                //             margin: 0,
+                                //           }}
+                                //           onClick={() => {
+                                //             if (st !== "verified") {
+                                //               updateLocalColumnField(tblName, colName, { status: "verified" });
+                                //               handleVerifyTableColumns(tblName, [colName]);
+                                //             }
+                                //           }}
+                                //         >
+                                //           {label}
+                                //         </Tag>
+                                //       </Tooltip>
+                                //     );
+                                //   },
+                                // },
                             ]}
                             pagination={false}
                             className="border border-[#e2e8f0] rounded-lg overflow-hidden bg-white dark:bg-slate-900"
@@ -7687,7 +7936,13 @@ export default function DatabaseKnowledgePage() {
                                     handleAddTableName(tableName);
                                   }
                                 }}
-                                style={{ width: 200, fontSize: 12, borderRadius: 6 }}
+                                className="!bg-slate-50 !border-slate-300 !text-slate-900 placeholder:!text-slate-500 hover:!border-slate-400 focus:!bg-white focus:!border-teal-500 transition-colors"
+                                style={{
+                                  width: 200,
+                                  fontSize: 12,
+                                  borderRadius: 6,
+                                  padding: "4px 10px",
+                                }}
                               />
                               <Button
                                 size="small"
