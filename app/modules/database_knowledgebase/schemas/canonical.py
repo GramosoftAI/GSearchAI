@@ -190,10 +190,36 @@ class DatabaseSchema(BaseModel):
     def get_schema(self, schema_name: str = "public") -> Optional[SchemaInfo]:
         return self.schemas.get(schema_name)
 
-    def get_table(self, table_name: str, schema_name: str = "public") -> Optional[TableSchema]:
-        sch = self.get_schema(schema_name)
+    def get_table(self, table_name: str, schema_name: Optional[str] = None) -> Optional[TableSchema]:
+        if not table_name:
+            return None
+        # Support "schema.table" notation
+        if "." in table_name and schema_name is None:
+            parts = table_name.split(".", 1)
+            schema_name, table_name = parts[0], parts[1]
+
+        # 1. Exact/case-insensitive lookup in target schema (or "public" first if unspecified)
+        target_sch_name = schema_name or "public"
+        sch = self.get_schema(target_sch_name)
         if sch:
-            return sch.get_table(table_name)
+            t = sch.get_table(table_name)
+            if t:
+                return t
+            t_lower = table_name.lower()
+            for k, v in sch.tables.items():
+                if k.lower() == t_lower:
+                    return v
+
+        # 2. Fallback across all schemas (handles MariaDB db-named schemas, SQL Server 'dbo', etc.)
+        if schema_name is None:
+            t_lower = table_name.lower()
+            for s in self.schemas.values():
+                t = s.get_table(table_name)
+                if t:
+                    return t
+                for k, v in s.tables.items():
+                    if k.lower() == t_lower:
+                        return v
         return None
 
     @property

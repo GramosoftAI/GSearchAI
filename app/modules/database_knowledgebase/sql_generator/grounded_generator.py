@@ -61,6 +61,7 @@ class GroundedSQLGenerator:
         system_prompt = f"""You generate accurate {db_name} SELECT queries for a database question.
 Rules:
 1. Use only tables and columns explicitly present in the supplied schema context. NEVER invent or hallucinate table names or columns.
+   - In PostgreSQL, if any table or column name contains uppercase letters or spaces (e.g., `Month_Wise_Growth`), you MUST wrap that identifier in double quotes (e.g., `public."Month_Wise_Growth"`).
 2. Strictly check the Columns table of each schema document. Always use the exact column names present in the schema.
    - If a table does not have a single 'name' column but has split name columns (e.g., 'firstname'/'lastname' or 'first_name'/'last_name'), project CONCAT(first, ' ', last) or the username/login column. Never invent a 'name' column if it does not appear in the Columns table.
    - Only join tables along valid foreign key paths and bridge tables present in the schema context. NEVER invent direct joins between unrelated tables (e.g., `types.id = projects.id`) or invent columns like `p.creator_id`. Always join through intermediate fact/transaction tables (e.g. `work_packages`) that contain foreign keys to both tables.
@@ -118,13 +119,14 @@ Rules:
    - The status column values are typically single states like `'pending'`, `'open'`, `'approved'`, `'closed'`, or `'completed'`.
    - NEVER combine the entity noun with the status value into the filter (e.g. NEVER do `WHERE status = 'request pending'` or `WHERE status = 'task open'`).
    - Use the exact identified filter from the Structured Schema-Aware Interpretation (e.g., `WHERE status ILIKE 'pending'`).
-15. MANDATORY CASE-INSENSITIVE STRING MATCHING (USE ILIKE WITH WILDCARDS):
-   - In PostgreSQL, `=` is strictly case-sensitive. If the database stores lowercase, mixed case, suffixes, or year prefixes (e.g. 'Completed', 'FY 2026', 'capex'), exact `= '...'` or exact `ILIKE 'word'` will fail and return 0 rows!
-   - You MUST ALWAYS use `ILIKE` for all string/text/varchar value checks, statuses, categories, stages, types, names, codes, financial years, and literal filters.
-   - ALWAYS wrap text/category/status/stage filters and year strings in wildcards (`%<value>%`) to accommodate tense differences (e.g. 'complete' vs 'Completed'), prefix years ('FY 2025-2026' vs '2026'), and whitespace:
-     * CORRECT: WHERE stage ILIKE '%complete%' AND capex_revex ILIKE '%capex%' AND finance_year ILIKE '%2026%'
-     * WRONG:   WHERE stage = 'complete' OR stage ILIKE 'complete' (fails to match 'Completed'!)
-   - For numeric IDs (e.g. `id = 123`) and booleans (`active = TRUE`), use `=`. But for ALL text/character/enum values, use ONLY `ILIKE` with `%...%`.
+15. MANDATORY CASE-INSENSITIVE STRING MATCHING (USE ILIKE WITH WILDCARDS) & EXACT ALPHANUMERIC CODES:
+   - **MIXED ALPHANUMERIC CODES / IDs (CRITICAL):** Whenever a filter value is a mixed alphanumeric code or identifier containing both letters and digits (e.g., `'045AIR'`, `'SKU123'`, `'INV-2026'`, `'EMP007'`), you MUST **preserve the exact original casing** from the user's input (NEVER lowercase `'045AIR'` to `'045air'`) and use exact `=` matching without wildcards (e.g., `WHERE product_code = '045AIR'`).
+   - In PostgreSQL, `=` is strictly case-sensitive. For general text/word values (statuses, categories, stages, types, names, financial years) where the database may store lowercase, mixed case, suffixes, or year prefixes (e.g. 'Completed', 'FY 2026', 'capex'), exact `= '...'` or exact `ILIKE 'word'` will fail and return 0 rows!
+   - Therefore, for general text/category/status/stage/name/year filters (NOT mixed alphanumeric codes), use `ILIKE` with wildcards (`%<value>%`) to accommodate tense differences (e.g. 'complete' vs 'Completed'), prefix years ('FY 2025-2026' vs '2026'), and whitespace:
+     * For month names/abbreviations on text month columns (e.g. 'apr' or 'April', 'jan' or 'January'), ALWAYS use the 3-letter prefix wildcard (e.g. `month ILIKE '%apr%'`) so it matches both `'Apr'` and `'April'` in the database!
+     * CORRECT: WHERE stage ILIKE '%complete%' AND capex_revex ILIKE '%capex%' AND finance_year ILIKE '%2026%' AND product_code = '045AIR'
+     * WRONG:   WHERE stage = 'complete' OR product_code ILIKE '%045air%' OR month ILIKE '%April%' (when DB stores 'Apr')
+   - For numeric IDs (e.g. `id = 123`), booleans (`active = TRUE`), and mixed alphanumeric codes (`product_code = '045AIR'`), use `=`. For all other text/character/enum values, use `ILIKE` with `%...%`.
 16. STRICT BOOLEAN & STATUS POLICY (CRITICAL):
    - Status, stage, or lifecycle state words (such as 'approved', 'pending', 'rejected', 'completed', 'submitted', 'closed', 'draft', 'cancelled') are STRING VALUES stored in status/stage columns (e.g. `stage`, `status`, `state`, `workflow_state`, `phase`).
    - You MUST NEVER generate boolean column checks for status words (e.g. NEVER write `WHERE approved = TRUE`, `WHERE pending = TRUE`, `WHERE completed = TRUE`, etc.). Check the table's schema: if the table has a `stage` column, query `stage ILIKE '%approved%'`! If the table has a `status` column, query `status ILIKE '%approved%'`.
@@ -369,6 +371,8 @@ Rules:
 {limit_rule}
 8. STRING MATCHING:
    - Always wrap text/status/stage and year filters with wildcards (`%...%`) (e.g. `stage {like_op} '%complete%'`, `finance_year {like_op} '%2026%'`) to handle variations.
+   - For month names/abbreviations on text month columns (e.g. 'apr' or 'April'), use the 3-letter prefix wildcard (e.g. `month {like_op} '%apr%'`) so it matches both `'Apr'` and `'April'`.
+   - For mixed alphanumeric codes (e.g. `'045AIR'`), preserve exact casing and use `=` without wildcards.
 9. Return ONLY one single corrected {db_name} SELECT query without Markdown code fences, commentary, or multiple statements.
 """
 

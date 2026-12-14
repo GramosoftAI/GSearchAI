@@ -269,6 +269,7 @@ Respond with ONLY the JSON array (no markdown code blocks, no explanations):"""
         selected_tables: Optional[List[str]] = None,
         resolved_entities: Optional[List[Dict[str, Any]]] = None,
         table_alias_mappings: Optional[List[Dict[str, str]]] = None,
+        column_alias_mappings: Optional[List[Dict[str, str]]] = None,
         model: Optional[str] = None,
     ) -> str:
         """
@@ -337,6 +338,27 @@ Respond with ONLY the JSON array (no markdown code blocks, no explanations):"""
                     "3. The user simply used the alias word to indicate which table to query.\n"
                 )
 
+        col_alias_notice = ""
+        if column_alias_mappings:
+            col_alias_lines = []
+            for m in column_alias_mappings:
+                if isinstance(m, dict):
+                    a_name = m.get("alias", "")
+                    t_name = m.get("table", "")
+                    c_name = m.get("column", "")
+                    if a_name and t_name and c_name:
+                        col_alias_lines.append(f"- '{a_name}' is an alternative name (alias) for column `{t_name}.{c_name}`")
+            if col_alias_lines:
+                col_alias_notice = (
+                    "\nCRITICAL COLUMN ALIAS INSTRUCTION:\n"
+                    "The following words/phrases in the user question are user-configured ALTERNATIVE NAMES for specific columns:\n"
+                    + "\n".join(col_alias_lines) + "\n"
+                    "Rules for column aliases:\n"
+                    "1. You MUST map each alias directly to its assigned column (e.g. if 'gain' -> `Month_Wise_Growth.growth_pct`, select/use `growth_pct` directly).\n"
+                    "2. NEVER reinterpret a mapped column alias as a calculated formula or subtraction (e.g. do NOT replace 'gain' with `sales - target` when 'gain' maps to `growth_pct`).\n"
+                    "3. NEVER use the alias word itself as a WHERE filter value.\n"
+                )
+
         prompt = f"""You are a dynamic schema-grounded query enricher for relational databases.
 Users often ask vague, informal, or conversational questions (e.g., "list all duplicate name", "show pending items", "best recent customers").
 Your task is to enrich and clarify the user's question into an explicit, unambiguous natural language instruction that maps directly to the actual database schema.
@@ -350,11 +372,12 @@ Rules:
    - "budget available in 0 / budget is 0 / count = 0 / zero amount" -> filter using numeric comparison on the amount/budget column (e.g. "where the `budget` is 0" or "where `balance` is 0"). NEVER write "where budgeted is false"!
    - "budgetcode / project code / category name / foreign entity code or name" -> Columns ending in `_id` (e.g. `budget_id`, `project_id`) are foreign keys referencing parent table `id`s, NOT business codes! When the user specifies a code or name for a referenced entity (e.g. "budgetcode 5010172804"), specify joining the child table to the parent table on the foreign key (`cm_budget_requests.budget_id = cm_budgets.id`) and filtering on the parent table's `code` column (`cm_budgets.code` is "5010172804"). NEVER write "where budget_id is '5010172804'"!
    - "list all duplicate name" -> select the name column and count, grouped by the name column having count > 1 (do NOT ask for a single aggregate count if user asked to "list all").
-3. PRESERVE INTENT: Do not change what the user wants to know; only make it crystal clear, referencing the exact table and column names.
+3. PRESERVE INTENT & EXACT USER LITERALS: Do not change what the user wants to know; only make it crystal clear, referencing the exact table and column names. NEVER expand or alter abbreviated filter values or codes from the user question (e.g., keep `'apr'` as `'apr'`, NOT `'April'`; keep `'045AIR'` as `'045AIR'`).
 4. Keep the enriched query concise (1-3 sentences). Return ONLY the enriched question without explanations or code fences.
 
 {selected_notice}
 {alias_notice}
+{col_alias_notice}
 Available Database Schema:
 {schema_context}
 

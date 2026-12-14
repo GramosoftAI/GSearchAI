@@ -2084,6 +2084,26 @@ class DatabaseKnowledgebaseService:
                     if c_clean and c_clean not in target_column_names:
                         target_column_names.append(c_clean)
 
+            # Pre-SQL Value Resolution with Fuzzy Fallback (probes non-sensitive columns on selected tables)
+            try:
+                from ..semantic.value_resolver import resolve_values_for_tables
+                _probe_table_cols: Dict[str, List[str]] = {}
+                for _t in (effective_selected_tables or [])[:3]:
+                    if target_column_names:
+                        _probe_table_cols[_t] = target_column_names[:6]
+                if _probe_table_cols and connector is not None:
+                    _val_matches = await resolve_values_for_tables(
+                        db_id=str(kb_id),
+                        user_query=user_query,
+                        table_columns=_probe_table_cols,
+                        connector=connector,
+                        dialect=effective_dialect,
+                    )
+                    if _val_matches:
+                        resolved_dimension_entities = list(resolved_dimension_entities or []) + _val_matches
+            except Exception as _vr_err:
+                logger.debug(f"[VALUE_RESOLVER] Skipped pre-SQL value resolution: {_vr_err}")
+
             # Dynamic Schema-Aware Query Enrichment (Rewrites ambiguous/informal questions using actual schema)
             from ..sql_generator.query_enricher import DynamicQueryEnricher
             enriched_user_query = await DynamicQueryEnricher.enrich_query(
@@ -2092,6 +2112,7 @@ class DatabaseKnowledgebaseService:
                 selected_tables=effective_selected_tables,
                 resolved_entities=resolved_dimension_entities,
                 table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
             )
 
             candidate_sql_raw = await GroundedSQLGenerator.generate_sql(
@@ -2109,6 +2130,21 @@ class DatabaseKnowledgebaseService:
                 available_columns=target_column_names if target_column_names else None,
             )
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
+
+            # Quote unquoted table names that contain spaces (e.g., `tabDynamic Link`) before sqlglot parsing
+            _all_known_tables = list(effective_selected_tables or []) + [
+                str(d.get("table_name")) for d in (docs_for_sql or []) if d.get("table_name")
+            ]
+            if candidate_sql_raw and _all_known_tables:
+                _q_char = "`" if "mysql" in (effective_dialect or "").lower() or "mariadb" in (effective_dialect or "").lower() else '"'
+                for _tbl in set(_all_known_tables):
+                    if " " in _tbl:
+                        _escaped_tbl = re.escape(_tbl)
+                        candidate_sql_raw = re.sub(
+                            rf"(?<![`\"'\w]){_escaped_tbl}(?![`\"'\w])",
+                            f"{_q_char}{_tbl}{_q_char}",
+                            candidate_sql_raw,
+                        )
 
             if event_sink:
                 await event_sink.emit(
@@ -3446,6 +3482,21 @@ class DatabaseKnowledgebaseService:
                 audit_context=audit_ctx,
             )
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
+
+            # Quote unquoted table names that contain spaces (e.g., `tabDynamic Link`) before sqlglot parsing
+            _all_known_tables = list(effective_selected_tables or []) + [
+                str(d.get("table_name")) for d in (docs_for_sql or []) if d.get("table_name")
+            ]
+            if candidate_sql_raw and _all_known_tables:
+                _q_char = "`" if "mysql" in (effective_dialect or "").lower() or "mariadb" in (effective_dialect or "").lower() else '"'
+                for _tbl in set(_all_known_tables):
+                    if " " in _tbl:
+                        _escaped_tbl = re.escape(_tbl)
+                        candidate_sql_raw = re.sub(
+                            rf"(?<![`\"'\w]){_escaped_tbl}(?![`\"'\w])",
+                            f"{_q_char}{_tbl}{_q_char}",
+                            candidate_sql_raw,
+                        )
             tracer.record_sql_generation(
                 candidate_sql=candidate_sql.parameterized.parameterized_sql,
                 parameters=candidate_sql.parameterized.parameters,

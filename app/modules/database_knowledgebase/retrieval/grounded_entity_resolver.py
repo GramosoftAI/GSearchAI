@@ -88,8 +88,9 @@ class GroundedEntityResolver:
 
         dims: List[DimensionTableMeta] = []
         for t in canonical_schema.all_tables:
-            t_name = t.table_name.split('.')[-1].lower()
-            if any(t_name.startswith(p) for p in SYSTEM_TABLE_PREFIXES):
+            raw_t_name = t.table_name.split('.')[-1]
+            t_name_lower = raw_t_name.lower()
+            if any(t_name_lower.startswith(p) for p in SYSTEM_TABLE_PREFIXES):
                 continue
             pks = t.primary_key_columns
             if not pks or len(pks) > 1:
@@ -104,10 +105,10 @@ class GroundedEntityResolver:
             label_cols = priority_labels if priority_labels else text_cols[:2]
 
             dims.append(DimensionTableMeta(
-                table_name=t_name,
+                table_name=raw_t_name,
                 pk_col=pk_col,
                 label_cols=label_cols,
-                inbound_fks=inbound_fks.get(t_name, 0),
+                inbound_fks=inbound_fks.get(t_name_lower, 0),
             ))
 
         # Sort by inbound foreign key references descending, then number of label columns
@@ -132,10 +133,19 @@ class GroundedEntityResolver:
 
         db_type_str = str(getattr(conn_config, "db_type", None) or getattr(conn_config, "database_type", "")).lower()
         is_tsql = any(k in db_type_str for k in ("sqlserver", "mssql", "tsql"))
+        is_mysql = any(k in db_type_str for k in ("mysql", "mariadb"))
         if is_tsql:
-            sql = f"SELECT TOP ({limit}) {dim.pk_col}, {', '.join(dim.label_cols)} FROM {dim.table_name}"
+            q_tbl = f"[{dim.table_name}]"
+            q_cols = ", ".join(f"[{c}]" for c in [dim.pk_col, *dim.label_cols])
+            sql = f"SELECT TOP ({limit}) {q_cols} FROM {q_tbl}"
+        elif is_mysql:
+            q_tbl = f"`{dim.table_name}`"
+            q_cols = ", ".join(f"`{c}`" for c in [dim.pk_col, *dim.label_cols])
+            sql = f"SELECT {q_cols} FROM {q_tbl} LIMIT {limit}"
         else:
-            sql = f"SELECT {dim.pk_col}, {', '.join(dim.label_cols)} FROM {dim.table_name} LIMIT {limit}"
+            q_tbl = f'"{dim.table_name}"'
+            q_cols = ", ".join(f'"{c}"' for c in [dim.pk_col, *dim.label_cols])
+            sql = f"SELECT {q_cols} FROM {q_tbl} LIMIT {limit}"
         conn = None
         try:
             conn = await connect_to_database(
@@ -149,7 +159,7 @@ class GroundedEntityResolver:
                 rows = [dict(r) for r in records]
             else:
                 cur = conn.cursor()
-                if inspect.iscoroutinefunction(cur.execute) or hasattr(cur, "__aenter__"):
+                if hasattr(cur, "__aenter__") or (hasattr(cur, "execute") and inspect.iscoroutinefunction(cur.execute)):
                     async with conn.cursor() as cur_async:
                         await cur_async.execute(sql)
                         records = await cur_async.fetchall()

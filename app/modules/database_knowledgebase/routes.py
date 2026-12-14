@@ -919,6 +919,277 @@ async def save_column_aliases(
         )
 
 
+@router.get(
+    "/{id}/column-mappings",
+    summary="Get Column Mappings",
+    description="Returns stored column aliases/synonyms formatted as column mappings per table.",
+)
+async def get_column_mappings(
+    id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    aliases_map = await service.get_column_aliases(kb_id=id)
+    tables_out: Dict[str, List[Dict[str, Any]]] = {}
+    for tbl_name, cols_map in aliases_map.items():
+        items = []
+        for col_name, syns in cols_map.items():
+            items.append({
+                "table_name": tbl_name,
+                "column_name": col_name,
+                "business_name": syns[0] if syns else None,
+                "synonyms": syns,
+                "status": "verified" if syns else "needs_review",
+            })
+        tables_out[tbl_name] = items
+    return {"success": True, "tables": tables_out}
+
+
+@router.post(
+    "/{id}/column-mappings/draft",
+    summary="Draft Column Synonyms with AI",
+    description="Generates 5-10 simple everyday synonyms per column using LLM, avoiding duplicates within and across columns in the same table, and persists them.",
+)
+async def draft_column_mappings_with_ai(
+    id: uuid.UUID,
+    payload: Optional[Dict[str, Any]] = None,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    import json as _json
+    import re as _re
+    from app.core.config import get_settings
+    from .schemas.canonical import DatabaseSchema
+    from ..NEW_DB.service import convert_canonical_to_database_schema
+    from .sql_generator.grounded_generator import GroundedSQLGenerator
+
+    payload = payload or {}
+    target_table = payload.get("table_name")
+
+    snapshot = await service.repo.get_latest_schema_snapshot(id)
+    if not snapshot or not snapshot.schema_data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No schema snapshot found for knowledgebase '{id}'.",
+        )
+
+    if isinstance(snapshot.schema_data, dict) and "tables" in snapshot.schema_data and "schemas" not in snapshot.schema_data:
+        canonical_schema = convert_canonical_to_database_schema(snapshot.schema_data)
+    else:
+        canonical_schema = DatabaseSchema(**snapshot.schema_data)
+
+    existing_aliases = await service.get_column_aliases(kb_id=id)
+
+    # Track all normalized aliases globally across the KB to prevent any collisions
+    used_global = set()
+    for tbl_cols in existing_aliases.values():
+        for c_list in tbl_cols.values():
+            for a in c_list:
+                used_global.add(str(a).strip().lower())
+
+    settings = get_settings()
+    client = GroundedSQLGenerator._get_client()
+    model_name = getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")
+
+    updated_tables: Dict[str, List[Dict[str, Any]]] = {}
+    batch_to_save: Dict[str, Dict[str, List[str]]] = {}
+    drafted_count = 0
+
+    def _iter_values(obj):
+        if isinstance(obj, dict):
+            return list(obj.values())
+        if isinstance(obj, list):
+            return obj
+        return []
+
+    all_tables: List[tuple[str, Any]] = []
+    schemas_container = getattr(canonical_schema, "schemas", {}) or {}
+    if isinstance(schemas_container, dict):
+        for sch in schemas_container.values():
+            tbls = getattr(sch, "tables", {}) or {}
+            if isinstance(tbls, dict):
+                for t_key, tbl in tbls.items():
+                    all_tables.append((getattr(tbl, "name", None) or t_key, tbl))
+            else:
+                for tbl in _iter_values(tbls):
+                    t_n = getattr(tbl, "name", None) or getattr(tbl, "table_name", None)
+                    if t_n:
+                        all_tables.append((t_n, tbl))
+    else:
+        for sch in _iter_values(schemas_container):
+            for tbl in _iter_values(getattr(sch, "tables", []) or []):
+                t_n = getattr(tbl, "name", None) or getattr(tbl, "table_name", None)
+                if t_n:
+                    all_tables.append((t_n, tbl))
+
+    for tbl_name, tbl in all_tables:
+        if not tbl_name or (target_table and tbl_name != target_table):
+            continue
+
+        cols_container = getattr(tbl, "columns", {}) or {}
+        col_list: List[tuple[str, Any]] = []
+        if isinstance(cols_container, dict):
+            for c_key, col in cols_container.items():
+                col_list.append((getattr(col, "name", None) or c_key, col))
+        else:
+            for col in _iter_values(cols_container):
+                c_n = getattr(col, "name", None) or getattr(col, "column_name", None)
+                if c_n:
+                    col_list.append((c_n, col))
+
+        tbl_aliases: Dict[str, List[str]] = dict(existing_aliases.get(tbl_name, {}))
+
+        col_inputs = []
+        eligible_cols = set()
+        for col_name, _ in col_list:
+            current_syns = tbl_aliases.get(col_name, [])
+            if current_syns:
+                col_inputs.append({"column_name": col_name, "existing_names": current_syns})
+                eligible_cols.add(col_name)
+
+        if not col_inputs:
+            continue
+
+        prompt = (
+            f"For table '{tbl_name}', generate 5 to 10 simple, everyday, common words or short phrases "
+            f"that normal users would type when searching for each column. "
+            f"Do NOT use deep or formal English. Use any existing_names as context for the meaning. "
+            f"Every synonym MUST be unique across all columns (no overlapping words between columns).\n"
+            f"Return ONLY valid JSON mapping each column_name to a list of 5-10 lowercase strings, with no markdown or extra text.\n"
+            f"Columns:\n{_json.dumps(col_inputs)}"
+        )
+
+        generated_map: Dict[str, Any] = {}
+        try:
+            resp = await client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                max_tokens=2048,
+            )
+            raw = (resp.choices[0].message.content or "").strip()
+            raw = _re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=_re.IGNORECASE).strip()
+            start_idx = raw.find("{")
+            end_idx = raw.rfind("}")
+            if start_idx != -1 and end_idx > start_idx:
+                raw = raw[start_idx:end_idx + 1]
+            parsed = _json.loads(raw or "{}")
+            if isinstance(parsed, dict):
+                if len(parsed) == 1 and isinstance(next(iter(parsed.values())), dict):
+                    generated_map = next(iter(parsed.values()))
+                else:
+                    generated_map = parsed
+        except Exception as llm_err:
+            logger.warning(f"[DraftColumnSynonyms] LLM generation failed for {tbl_name}: {llm_err}")
+            generated_map = {}
+
+        generated_lower = {str(k).lower(): v for k, v in generated_map.items()}
+        table_items = []
+        for col_name, _ in col_list:
+            current_syns = list(tbl_aliases.get(col_name, []))
+            candidates = (
+                (generated_map.get(col_name) or generated_lower.get(col_name.lower()) or [])
+                if col_name in eligible_cols
+                else []
+            )
+            ai_added: List[str] = []
+            if isinstance(candidates, list):
+                for cand in candidates:
+                    if not isinstance(cand, str):
+                        continue
+                    clean = cand.strip()
+                    norm = clean.lower()
+                    if clean and norm not in used_global:
+                        current_syns.append(clean)
+                        used_global.add(norm)
+                        drafted_count += 1
+                        ai_added.append(clean)
+
+            if ai_added:
+                batch_to_save.setdefault(tbl_name, {})[col_name] = current_syns
+
+            table_items.append({
+                "table_name": tbl_name,
+                "column_name": col_name,
+                "business_name": current_syns[0] if current_syns else None,
+                "synonyms": current_syns,
+                "ai_added": ai_added,
+                "status": "verified" if current_syns else "needs_review",
+            })
+
+        updated_tables[tbl_name] = table_items
+
+    if batch_to_save:
+        await service.save_column_aliases(
+            kb_id=id,
+            column_aliases_data={"column_aliases": batch_to_save},
+        )
+
+    return {
+        "success": True,
+        "tables": updated_tables,
+        "drafted_count": drafted_count,
+    }
+
+
+@router.delete(
+    "/{id}/column-mappings/draft",
+    summary="Remove AI Drafted Column Synonyms",
+    description="Removes AI-drafted column aliases (or all column aliases if no specific list is provided) for a table or the entire knowledgebase.",
+)
+async def remove_ai_drafted_column_mappings(
+    id: uuid.UUID,
+    payload: Optional[Dict[str, Any]] = None,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    payload = payload or {}
+    target_table = payload.get("table_name")
+    ai_aliases = payload.get("ai_aliases")
+
+    existing_aliases = await service.get_column_aliases(kb_id=id)
+    removed_count = 0
+
+    if isinstance(ai_aliases, dict) and ai_aliases:
+        batch_to_save: Dict[str, Dict[str, List[str]]] = {}
+        for tbl_name, cols_map in ai_aliases.items():
+            if target_table and tbl_name != target_table:
+                continue
+            if not isinstance(cols_map, dict):
+                continue
+            existing_tbl = existing_aliases.get(tbl_name, {})
+            for col_name, to_remove in cols_map.items():
+                if not isinstance(to_remove, list):
+                    continue
+                remove_set = {str(w).strip().lower() for w in to_remove if str(w).strip()}
+                if not remove_set:
+                    continue
+                current_list = existing_tbl.get(col_name, [])
+                remaining_list = [w for w in current_list if str(w).strip().lower() not in remove_set]
+                removed_count += max(0, len(current_list) - len(remaining_list))
+                if remaining_list:
+                    batch_to_save.setdefault(tbl_name, {})[col_name] = remaining_list
+                elif col_name in existing_tbl:
+                    await service.delete_column_alias(kb_id=id, table_name=tbl_name, column_name=col_name)
+
+        if batch_to_save:
+            await service.save_column_aliases(
+                kb_id=id,
+                column_aliases_data={"column_aliases": batch_to_save},
+            )
+    else:
+        for tbl_name, cols_map in existing_aliases.items():
+            if target_table and tbl_name != target_table:
+                continue
+            for col_name, syns in cols_map.items():
+                removed_count += len(syns or [])
+                await service.delete_column_alias(kb_id=id, table_name=tbl_name, column_name=col_name)
+
+    remaining_aliases = await service.get_column_aliases(kb_id=id)
+    return {
+        "success": True,
+        "removed_count": removed_count,
+        "column_aliases": remaining_aliases,
+    }
+
+
 @router.delete(
     "/{id}/column-aliases/{table_name}/{column_name}",
     response_model=ColumnAliasResponse,
