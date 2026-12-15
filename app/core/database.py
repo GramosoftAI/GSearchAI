@@ -376,6 +376,7 @@ async def init_rls_policies():
         "db_reconcile_stage",
         "db_structured_records",
         "db_duckdb_tables",
+        "k2b_value_aliases",
         "user_profiles",
     ]
 
@@ -642,6 +643,7 @@ async def verify_rls_enabled():
         "db_reconcile_stage",
         "db_structured_records",
         "db_duckdb_tables",
+        "k2b_value_aliases",
         "user_profiles",
     ]
 

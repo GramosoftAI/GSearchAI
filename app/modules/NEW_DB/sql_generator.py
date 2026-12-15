@@ -34,6 +34,7 @@ class SQLGenerator:
         retrieved_docs: List[Dict[str, Any]],
         target_user: Optional[Dict[str, Any]] = None,
         resolved_users: Optional[List[Dict[str, Any]]] = None,
+        resolved_column_values: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
     ) -> str:
         """
@@ -104,6 +105,20 @@ Rules:
                 "you MUST filter with distinct IDs (e.g. `wp.author_id = <X_id> AND wp.assigned_to_id = <Y_id>`). "
                 "NEVER use the same user ID for both author and assignee unless the user specifically asked for self-authored / self-assigned tasks!\n"
                 "3. If multiple people are mentioned under the SAME role (e.g. 'authored by X or Y'), use `IN` or `OR` (e.g. `wp.author_id IN (<X_id>, <Y_id>)`).\n"
+            )
+
+        if resolved_column_values:
+            user_content += "\n\nResolved Column Filter Values (VERIFIED DISTINCT VALUES FROM DATABASE):\n"
+            for cv in resolved_column_values:
+                tbl = cv.get("table", "")
+                col = cv.get("column", "")
+                val = cv.get("value") if cv.get("value") is not None else cv.get("matched_value")
+                orig = cv.get("original_term") or cv.get("user_term") or ""
+                tbl_prefix = f"{tbl}." if tbl else ""
+                orig_note = f" (from user term '{orig}')" if orig else ""
+                user_content += f"- Column `{tbl_prefix}{col}` -> EXACT DB value: '{val}'{orig_note}\n"
+            user_content += (
+                "\nUse the EXACT verified DB value(s) above in the WHERE clause instead of the original misspelled or abbreviated user term.\n"
             )
 
         user_content += "\nSQL:"

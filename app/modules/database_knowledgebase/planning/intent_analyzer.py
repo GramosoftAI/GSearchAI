@@ -90,7 +90,7 @@ class QueryIntentAnalyzer:
 
     # Aggregation keywords mapping
     AGG_PATTERNS = [
-        (r"\b(total|sum of|sum|revenue)\b", AggregateFunction.SUM),
+        (r"\b(how much|total|sum of|sum|revenue)\b", AggregateFunction.SUM),
         (r"\b(average|mean|avg)\b", AggregateFunction.AVG),
         (r"\b(how many|count of|count|number of|item counts|total count|headcount)\b", AggregateFunction.COUNT),
         (r"\b(highest|maximum|max|most|top)\b", AggregateFunction.MAX),
@@ -942,7 +942,10 @@ class QueryIntentAnalyzer:
             group_match = m
             break
 
-        which_group_match = re.search(r"\bwhich\s+([a-zA-Z0-9_]+)\s+has\s+(?:the\s+)?(most|highest|lowest|least|maximum|minimum)\b", q_lower)
+        which_group_match = re.search(
+            r"\bwhich\s+([a-zA-Z0-9_]+(?:\s+[a-zA-Z0-9_]+)?)\s+(?:has|is|had|got|with|did|achieved|recorded)\s+(?:the\s+)?(most|highest|largest|top|lowest|least|smallest|maximum|minimum)\b",
+            q_lower,
+        )
         who_group_match = re.search(r"\b(?:who|which employee)\s+(?:has\s+|had\s+|took\s+|taken\s+|worked\s+)?(?:the\s+)?(most|highest|lowest|least|maximum|minimum)\b", q_lower)
 
         if group_match:
@@ -955,8 +958,10 @@ class QueryIntentAnalyzer:
                 grouping_required = True
                 grouping_concept = candidate_concept
                 superlative = which_group_match.group(2).lower()
-                direction = OrderDirection.DESC if superlative in ("most", "highest", "maximum") else OrderDirection.ASC
+                direction = OrderDirection.DESC if superlative in ("most", "highest", "largest", "top", "maximum") else OrderDirection.ASC
                 ranking = ExtractedRanking(direction=direction, limit=1, raw_match=superlative)
+                if not aggregations and any(m in q_lower for m in ("sales", "revenue", "amount", "total", "profit", "qty", "quantity", "hours", "cost", "budget", "spend")):
+                    aggregations.append(ExtractedAggregation(function=AggregateFunction.SUM, target_concept=None, raw_match=superlative))
         elif who_group_match:
             superlative = who_group_match.group(1).lower()
             direction = OrderDirection.DESC if superlative in ("most", "highest", "maximum") else OrderDirection.ASC

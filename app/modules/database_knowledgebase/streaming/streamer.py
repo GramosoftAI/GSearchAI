@@ -85,6 +85,7 @@ async def stream_database_query(
                         "candidate_tables": getattr(exc, "candidate_tables", []),
                         "all_tables": getattr(exc, "all_tables", []),
                         "table_aliases": getattr(exc, "table_aliases", {}),
+                        "disambiguation_context": getattr(exc, "disambiguation_context", {}),
                         "correlation_id": correlation_id,
                     },
                 )

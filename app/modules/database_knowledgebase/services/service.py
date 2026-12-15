@@ -1447,6 +1447,11 @@ class DatabaseKnowledgebaseService:
             # Track resolved column and table alias mappings
             resolved_column_alias_mappings: List[Dict[str, str]] = []
             resolved_table_alias_mappings: List[Dict[str, str]] = []
+            db_column_aliases: Dict[str, Dict[str, List[str]]] = {}
+            try:
+                db_column_aliases = await self.get_column_aliases(kb_id=kb_id)
+            except Exception as ex_col_alias:
+                logger.debug(f"Failed to fetch column aliases: {ex_col_alias}")
 
             # If user explicitly selected tables from interactive prompt
             if selected_tables:
@@ -1506,13 +1511,6 @@ class DatabaseKnowledgebaseService:
                     db_table_aliases = await self.get_table_aliases(kb_id=kb_id)
                 except Exception as ex_alias:
                     logger.debug(f"Failed to fetch table aliases: {ex_alias}")
-
-                # Fetch existing column aliases from database catalog
-                db_column_aliases: Dict[str, Dict[str, List[str]]] = {}
-                try:
-                    db_column_aliases = await self.get_column_aliases(kb_id=kb_id)
-                except Exception as ex_col_alias:
-                    logger.debug(f"Failed to fetch column aliases: {ex_col_alias}")
 
                 # Track resolved column alias mappings: alias_token -> {table, column, alias}
                 resolved_column_alias_mappings: List[Dict[str, str]] = []
@@ -1733,9 +1731,44 @@ class DatabaseKnowledgebaseService:
             disambiguation_notices: List[str] = []
 
             # 1. Pre-resolved entities from prior interactive turn
+            has_pk_resolved = False
             if resolved_entities:
+                from ..semantic.value_alias_store import ValueAliasStore
                 for ent in resolved_entities:
-                    if ent.get("id"):
+                    if not isinstance(ent, dict):
+                        continue
+                    is_col_val = (
+                        ent.get("type") == "column_value"
+                        or (
+                            ent.get("column")
+                            and (ent.get("value") is not None or ent.get("matched_value") is not None)
+                            and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                        )
+                    )
+                    if is_col_val:
+                        resolved_dimension_entities.append(ent)
+                        tbl = ent.get("table", "")
+                        col = ent.get("column", "")
+                        val = ent.get("value") if ent.get("value") is not None else ent.get("matched_value")
+                        orig = ent.get("original_term") or ent.get("user_term") or ""
+                        disambiguation_notices.append(f"Targeting {tbl}.{col} = '{val}'" + (f" (for '{orig}')" if orig else ""))
+                        if orig and tbl and col and val is not None and ent.get("save_to_knowledge", True):
+                            await ValueAliasStore.record_learned_value(
+                                session=self.db,
+                                kb_id=kb_id,
+                                tenant_id=self.tenant_id,
+                                table_name=tbl,
+                                column_name=col,
+                                user_term=orig,
+                                resolved_value=str(val),
+                                source="user_disambiguation",
+                            )
+                            try:
+                                await self.db.commit()
+                            except Exception:
+                                pass
+                    elif ent.get("id"):
+                        has_pk_resolved = True
                         resolved_dimension_entities.append(ent)
                         tbl = ent.get("table", "entity")
                         name_str = ent.get("name") or ent.get("label") or str(ent.get("id"))
@@ -1743,7 +1776,7 @@ class DatabaseKnowledgebaseService:
 
             # 2. Dynamic Schema-Driven Dimension Discovery & Entity Resolution
             config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
-            if not resolved_dimension_entities and canonical_schema:
+            if not has_pk_resolved and canonical_schema:
                 from ..retrieval.grounded_entity_resolver import GroundedEntityResolver
                 try:
                     retrieved_candidate_tables = [d.get("table_name") for d in schema_docs if d.get("table_name")]
@@ -1802,9 +1835,11 @@ class DatabaseKnowledgebaseService:
                                 f"(identical_names={not has_differentiated}, has_specific_code={has_specific_code})"
                             )
 
-                    resolved_dimension_entities = res_outcome.get("resolved_entities", [])
+                    pk_resolved = res_outcome.get("resolved_entities", []) or []
+                    if pk_resolved:
+                        resolved_dimension_entities.extend(pk_resolved)
                     disambiguation_notices.extend(res_outcome.get("notices", []))
-                    for ent in resolved_dimension_entities:
+                    for ent in pk_resolved:
                         logger.info(f"[GROUNDED_PIPELINE] Dynamically resolved entity: {ent['table']}.{ent['column']}={ent['id']} ('{ent.get('name')}')")
                 except DisambiguationRequiredError:
                     raise
@@ -1818,7 +1853,7 @@ class DatabaseKnowledgebaseService:
                     status="in_progress",
                     data={
                         "resolved_entities": [
-                            {"table": e.get("table"), "id": e.get("id"), "name": e.get("name"), "role": e.get("role")}
+                            {"table": e.get("table"), "id": e.get("id"), "name": e.get("name") or e.get("value"), "role": e.get("role")}
                             for e in resolved_dimension_entities
                         ],
                         "notices": disambiguation_notices,
@@ -2084,23 +2119,106 @@ class DatabaseKnowledgebaseService:
                     if c_clean and c_clean not in target_column_names:
                         target_column_names.append(c_clean)
 
-            # Pre-SQL Value Resolution with Fuzzy Fallback (probes non-sensitive columns on selected tables)
+            # Pre-SQL Column-Scoped Value Resolution (Hybrid ILIKE 3-to-max + pg_trgm + KB Knowledge Cache)
             try:
-                from ..semantic.value_resolver import resolve_values_for_tables
+                from ..semantic.value_resolver import resolve_column_values_with_disambiguation
+                from ..execution.connection_helper import connect_to_database
+                from ..execution.transaction import TransactionManager
+
                 _probe_table_cols: Dict[str, List[str]] = {}
-                for _t in (effective_selected_tables or [])[:3]:
-                    if target_column_names:
-                        _probe_table_cols[_t] = target_column_names[:6]
-                if _probe_table_cols and connector is not None:
-                    _val_matches = await resolve_values_for_tables(
-                        db_id=str(kb_id),
-                        user_query=user_query,
-                        table_columns=_probe_table_cols,
-                        connector=connector,
-                        dialect=effective_dialect,
-                    )
-                    if _val_matches:
-                        resolved_dimension_entities = list(resolved_dimension_entities or []) + _val_matches
+                _probe_col_types: Dict[str, Dict[str, str]] = {}
+                for doc in docs_for_sql[:4]:
+                    doc_tbl = doc.get("table_name")
+                    if not doc_tbl:
+                        continue
+                    d_cols = list(doc.get("column_names") or [])
+                    if not d_cols and doc.get("text"):
+                        parsed_cols = re.findall(r"^\|\s*([a-zA-Z0-9_]+)\s*\|", doc.get("text", ""), re.MULTILINE)
+                        d_cols = [c for c in parsed_cols if c.lower() not in ("column", "column_name", "name", "---")]
+                    if d_cols:
+                        _probe_table_cols[doc_tbl] = d_cols
+                    if canonical_schema:
+                        t_obj = canonical_schema.get_table(doc_tbl) or canonical_schema.get_table(doc_tbl.split(".")[-1])
+                        if t_obj:
+                            _probe_col_types[doc_tbl] = {
+                                c_name: (getattr(c_obj, "raw_data_type", None) or str(getattr(c_obj, "data_type", "")))
+                                for c_name, c_obj in t_obj.columns.items()
+                            }
+
+                if _probe_table_cols:
+                    _probe_conn_holder: Dict[str, Any] = {"conn": None}
+
+                    async def _readonly_probe_query(sql_str: str) -> List[Dict[str, Any]]:
+                        if _probe_conn_holder["conn"] is None:
+                            _probe_conn_holder["conn"] = await connect_to_database(
+                                db_config=config,
+                                timeout_seconds=5.0,
+                                statement_timeout_ms=4000,
+                                read_only=True,
+                                tenant_id=str(self.tenant_id),
+                            )
+                        recs = await TransactionManager.execute_in_readonly_transaction(
+                            conn=_probe_conn_holder["conn"],
+                            sql=sql_str,
+                            args=[],
+                            timeout_seconds=4.0,
+                            dialect=effective_dialect,
+                            tenant_id=str(self.tenant_id),
+                        )
+                        out_rows: List[Dict[str, Any]] = []
+                        for r in recs or []:
+                            if isinstance(r, dict):
+                                out_rows.append(r)
+                            else:
+                                try:
+                                    out_rows.append(dict(r))
+                                except Exception:
+                                    out_rows.append({"val": r[0] if r else None})
+                        return out_rows
+
+                    try:
+                        val_outcome = await resolve_column_values_with_disambiguation(
+                            kb_id=kb_id,
+                            user_query=user_query,
+                            table_columns=_probe_table_cols,
+                            dialect=effective_dialect,
+                            query_fn=_readonly_probe_query,
+                            app_session=self.db,
+                            tenant_id=self.tenant_id,
+                            column_aliases=db_column_aliases if db_column_aliases else None,
+                            column_types=_probe_col_types if _probe_col_types else None,
+                            pre_resolved_entities=resolved_entities,
+                        )
+                    finally:
+                        if _probe_conn_holder["conn"] is not None:
+                            try:
+                                _c = _probe_conn_holder["conn"]
+                                if hasattr(_c, "close"):
+                                    res_close = _c.close()
+                                    if asyncio.iscoroutine(res_close):
+                                        await res_close
+                            except Exception:
+                                pass
+
+                    if val_outcome.get("disambiguation"):
+                        disambig = val_outcome["disambiguation"]
+                        raise DisambiguationRequiredError(
+                            message=disambig["message"],
+                            options=disambig["options"],
+                            entity_type="column_value",
+                            disambiguation_context={
+                                "original_term": disambig.get("original_term"),
+                                "table": disambig.get("table"),
+                                "column": disambig.get("column"),
+                            },
+                        )
+
+                    if val_outcome.get("resolved_values"):
+                        resolved_dimension_entities = list(resolved_dimension_entities or []) + val_outcome["resolved_values"]
+                    if val_outcome.get("notices"):
+                        disambiguation_notices.extend(val_outcome["notices"])
+            except DisambiguationRequiredError:
+                raise
             except Exception as _vr_err:
                 logger.debug(f"[VALUE_RESOLVER] Skipped pre-SQL value resolution: {_vr_err}")
 
@@ -4102,6 +4220,7 @@ class DatabaseKnowledgebaseService:
                         "candidate_tables": getattr(disambig_err, "candidate_tables", []),
                         "all_tables": getattr(disambig_err, "all_tables", []),
                         "table_aliases": getattr(disambig_err, "table_aliases", {}),
+                        "disambiguation_context": getattr(disambig_err, "disambiguation_context", {}),
                         "correlation_id": tracer.request_id or query_id,
                     },
                 )
