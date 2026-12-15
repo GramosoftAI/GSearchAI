@@ -1450,8 +1450,20 @@ export default function DatabaseKnowledgePage() {
   const [streamError, setStreamError] = useState<string | null>(null);
   const [isCancelled, setIsCancelled] = useState<boolean>(false);
   const [abortController, setAbortController] = useState<AbortController | null>(null);
-  const [disambiguationData, setDisambiguationData] = useState<{ message: string; options: any[]; entity_type?: string; candidate_tables?: any[]; all_tables?: string[]; table_aliases?: Record<string, string[]> } | null>(null);
+  const [disambiguationData, setDisambiguationData] = useState<{
+    message: string;
+    options: any[];
+    entity_type?: string;
+    candidate_tables?: any[];
+    all_tables?: string[];
+    table_aliases?: Record<string, string[]>;
+    matched_term?: string;
+    disambiguation_context?: { original_term?: string; table?: string; column?: string };
+  } | null>(null);
   const [selectedTablesForExecution, setSelectedTablesForExecution] = useState<string[]>([]);
+  const [activeSelectedTables, setActiveSelectedTables] = useState<string[]>([]);
+  const [activeExecutionStrategy, setActiveExecutionStrategy] = useState<"separate" | "union" | undefined>(undefined);
+  const [activeResolvedEntities, setActiveResolvedEntities] = useState<any[]>([]);
   const [multiTableStrategy, setMultiTableStrategy] = useState<"separate" | "union">("separate");
   const [tableSearchFilter, setTableSearchFilter] = useState<string>('');
   const [allDbTablesList, setAllDbTablesList] = useState<string[]>([]);
@@ -2552,40 +2564,89 @@ export default function DatabaseKnowledgePage() {
   };
 
   const handleSelectDisambiguation = (option: any) => {
+    const mergeResolved = (newEnt: any) => {
+      const next = [
+        ...activeResolvedEntities.filter(
+          (e) =>
+            !(
+              e.type === newEnt.type &&
+              e.table === newEnt.table &&
+              e.column === newEnt.column &&
+              (e.original_term || e.matched_term || "") === (newEnt.original_term || newEnt.matched_term || "")
+            )
+        ),
+        newEnt,
+      ];
+      setActiveResolvedEntities(next);
+      return next;
+    };
+
+    const preservedTables = activeSelectedTables.length > 0 ? activeSelectedTables : undefined;
+
+    if (disambiguationData?.entity_type === "column_value" || option.type === "column_value") {
+      const ctx = disambiguationData?.disambiguation_context || {};
+      const tbl = option.table || ctx.table;
+      const col = option.column || ctx.column;
+      const origTerm = option.original_term || ctx.original_term;
+      const val = option.value ?? option.name;
+      const nextResolved = mergeResolved({
+        type: "column_value",
+        id: option.id,
+        table: tbl,
+        column: col,
+        original_term: origTerm,
+        value: val,
+        matched_value: val,
+        save_to_knowledge: true,
+      });
+      setDisambiguationData(null);
+      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
+      return;
+    }
+
     if (disambiguationData?.entity_type === "column" || option.type === "column") {
+      const nextResolved = mergeResolved({
+        type: "column",
+        table: option.table,
+        column: option.column,
+        matched_term: option.matched_term || (disambiguationData as any)?.matched_term,
+        save_synonym: true,
+      });
       setDisambiguationData(null);
-      handleRunQuery(userQuery, [
-        {
-          type: "column",
-          table: option.table,
-          column: option.column,
-          matched_term: option.matched_term || (disambiguationData as any)?.matched_term,
-          save_synonym: true,
-        },
-      ]);
+      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
       return;
     }
+
     if (disambiguationData?.entity_type === "value" || option.type === "value") {
+      const nextResolved = mergeResolved({
+        type: "value",
+        table: option.table,
+        column: option.column,
+        stored_value: option.stored_value,
+        matched_term: option.matched_term || (disambiguationData as any)?.matched_term,
+        save_synonym: true,
+      });
       setDisambiguationData(null);
-      handleRunQuery(userQuery, [
-        {
-          type: "value",
-          table: option.table,
-          column: option.column,
-          stored_value: option.stored_value,
-          matched_term: option.matched_term || (disambiguationData as any)?.matched_term,
-          save_synonym: true,
-        },
-      ]);
+      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
       return;
     }
-    const isTable = disambiguationData?.entity_type === 'table' || option.table_name || option.table;
-    const tblName = option.table_name || option.table || (typeof option.id === 'string' ? option.id : null);
+
+    const isTable =
+      disambiguationData?.entity_type === "table" ||
+      (disambiguationData?.entity_type !== "column_value" &&
+        (Boolean(option.table_name) || (Boolean(option.table) && !option.column)));
+    const tblName = option.table_name || option.table || (typeof option.id === "string" ? option.id : null);
     setDisambiguationData(null);
     if (isTable && tblName) {
-      handleRunQuery(userQuery, undefined, [tblName]);
+      handleRunQuery(
+        userQuery,
+        activeResolvedEntities.length > 0 ? activeResolvedEntities : undefined,
+        [tblName],
+        activeExecutionStrategy
+      );
     } else {
-      handleRunQuery(userQuery, [option]);
+      const nextResolved = mergeResolved(option);
+      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
     }
   };
 
@@ -2616,8 +2677,20 @@ export default function DatabaseKnowledgePage() {
     setStreamEvents([]);
     setStreamError(null);
     setIsCancelled(false);
+
     if (!explicitResolvedEntities && !explicitSelectedTables) {
       setDisambiguationData(null);
+      setActiveSelectedTables([]);
+      setActiveExecutionStrategy(undefined);
+      setActiveResolvedEntities([]);
+    } else {
+      if (explicitSelectedTables && explicitSelectedTables.length > 0) {
+        setActiveSelectedTables(explicitSelectedTables);
+        setActiveExecutionStrategy(explicitStrategy);
+      }
+      if (explicitResolvedEntities) {
+        setActiveResolvedEntities(explicitResolvedEntities);
+      }
     }
 
     try {
@@ -4163,17 +4236,48 @@ export default function DatabaseKnowledgePage() {
                                         {isRephraseEnabled ? "Activate Rephrasing !!" : "Rephrasing: OFF"}
                                       </span>
                                     </div>
-                                    <Tag color={(disambiguationData.entity_type !== "column" && disambiguationData.entity_type !== "value" && (disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name)))) ? "cyan" : "orange"} style={{ borderRadius: 8, fontWeight: 700, padding: "2px 10px", margin: 0 }}>
-                                      {disambiguationData.entity_type === "column"
-                                        ? "Column Clarification"
-                                        : disambiguationData.entity_type === "value"
-                                        ? "Value Clarification"
-                                        : (disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name))) ? "Table Selection Required" : "Action Required"}
-                                    </Tag>
+                                    {(() => {
+                                      const isTableDisambig =
+                                        disambiguationData.entity_type !== "column" &&
+                                        disambiguationData.entity_type !== "value" &&
+                                        disambiguationData.entity_type !== "column_value" &&
+                                        (disambiguationData.entity_type === "table" ||
+                                          Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) ||
+                                          (disambiguationData.options &&
+                                            disambiguationData.options.length > 0 &&
+                                            Boolean(
+                                              disambiguationData.options[0].table_name ||
+                                                (disambiguationData.options[0].table && !disambiguationData.options[0].column)
+                                            )));
+                                      return (
+                                        <Tag
+                                          color={isTableDisambig ? "cyan" : disambiguationData.entity_type === "column_value" ? "purple" : "orange"}
+                                          style={{ borderRadius: 8, fontWeight: 700, padding: "2px 10px", margin: 0 }}
+                                        >
+                                          {disambiguationData.entity_type === "column"
+                                            ? "Column Clarification"
+                                            : disambiguationData.entity_type === "value" || disambiguationData.entity_type === "column_value"
+                                            ? "Value Clarification"
+                                            : isTableDisambig
+                                            ? "Table Selection Required"
+                                            : "Action Required"}
+                                        </Tag>
+                                      );
+                                    })()}
                                   </div>
                                 </div>
 
-                                {(disambiguationData.entity_type !== "column" && disambiguationData.entity_type !== "value" && (disambiguationData.entity_type === "table" || Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) || (disambiguationData.options && disambiguationData.options.length > 0 && Boolean(disambiguationData.options[0].table || disambiguationData.options[0].table_name)))) ? (
+                                {(disambiguationData.entity_type !== "column" &&
+                                  disambiguationData.entity_type !== "value" &&
+                                  disambiguationData.entity_type !== "column_value" &&
+                                  (disambiguationData.entity_type === "table" ||
+                                    Boolean(disambiguationData.candidate_tables && disambiguationData.candidate_tables.length > 0) ||
+                                    (disambiguationData.options &&
+                                      disambiguationData.options.length > 0 &&
+                                      Boolean(
+                                        disambiguationData.options[0].table_name ||
+                                          (disambiguationData.options[0].table && !disambiguationData.options[0].column)
+                                      )))) ? (
                                   <div className="mt-3 space-y-3.5">
                                     <p className="text-xs text-gray-600 dark:text-gray-300 m-0">
                                       Your question was broad. Choose which candidate table(s) to query, or search any other table in this database:
@@ -4669,6 +4773,9 @@ export default function DatabaseKnowledgePage() {
                                               onClick={() => {
                                                 setDisambiguationData(null);
                                                 setSelectedTablesForExecution([]);
+                                                setActiveSelectedTables([]);
+                                                setActiveExecutionStrategy(undefined);
+                                                setActiveResolvedEntities([]);
                                                 setTableSearchFilter("");
                                               }}
                                             >
@@ -4686,11 +4793,22 @@ export default function DatabaseKnowledgePage() {
                                         ? "Multiple columns matched equally well. Pick one below — your choice will be saved as a synonym for future questions:"
                                         : disambiguationData.entity_type === "value"
                                         ? "Multiple stored values matched. Pick the exact value you meant — your choice will be saved as a synonym for future questions:"
+                                        : disambiguationData.entity_type === "column_value"
+                                        ? `Close matching values found${disambiguationData.disambiguation_context?.table && disambiguationData.disambiguation_context?.column ? ` in ${disambiguationData.disambiguation_context.table}.${disambiguationData.disambiguation_context.column}` : ""}${disambiguationData.disambiguation_context?.original_term ? ` for "${disambiguationData.disambiguation_context.original_term}"` : ""}. Pick the exact value — it will be cached in KB knowledge for future queries:`
                                         : "Multiple matching records were found in the database. Please select which one you want to inspect, or query all of them:"}
                                     </p>
+                                    {activeSelectedTables.length > 0 && disambiguationData.entity_type === "column_value" && (
+                                      <div className="mb-3 flex items-center gap-1.5 flex-wrap text-xs text-teal-800 dark:text-teal-300">
+                                        <span>Target table(s):</span>
+                                        {activeSelectedTables.map((t) => (
+                                          <Tag key={t} color="cyan" style={{ margin: 0, borderRadius: 6 }}>{t}</Tag>
+                                        ))}
+                                      </div>
+                                    )}
                                     <div className="flex flex-wrap items-center gap-2.5">
                                       {disambiguationData.options.map((opt: any, idx: number) => {
                                         const isAll = opt.id === "all" || Array.isArray(opt.id);
+                                        const probPct = typeof opt.probability === "number" ? Math.round(opt.probability * 100) : null;
                                         return (
                                           <Button
                                             key={idx}
@@ -4705,7 +4823,12 @@ export default function DatabaseKnowledgePage() {
                                             }}
                                             onClick={() => handleSelectDisambiguation(opt)}
                                           >
-                                            {opt.label || opt.name}
+                                            <span>{opt.value || opt.label || opt.name}</span>
+                                            {probPct !== null && (
+                                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-white/20">
+                                                {probPct}%
+                                              </span>
+                                            )}
                                           </Button>
                                         );
                                       })}
@@ -4713,7 +4836,12 @@ export default function DatabaseKnowledgePage() {
                                         type="text"
                                         danger
                                         size="small"
-                                        onClick={() => setDisambiguationData(null)}
+                                        onClick={() => {
+                                          setDisambiguationData(null);
+                                          setActiveSelectedTables([]);
+                                          setActiveExecutionStrategy(undefined);
+                                          setActiveResolvedEntities([]);
+                                        }}
                                       >
                                         Cancel
                                       </Button>
