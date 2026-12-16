@@ -80,28 +80,91 @@ async def kb_resolution_node(state: GraphState) -> GraphState:
     ):
         # Skip unstructured retrieval cleanly ONLY when router confidently selects STRUCTURED_DB alone
         doc_kbs = []
-    if effective_target_kb_id:
-        selected_kb = next((k for k in excel_kbs if str(k.id) == effective_target_kb_id), None)
-        if selected_kb:
-            excel_kbs = [selected_kb]
-            updates["target_kb_id"] = str(selected_kb.id)
+    # --- Intelligent Query Intent & Resource Identification (evaluated BEFORE target_kb_id lock so user can switch docs) ---
+    from app.modules.rag.orchestrator.query_intent_detector import (
+        QueryIntentDetector,
+        QueryScope,
+        _tokenize_substantive,
+    )
 
-    # --- INJECT KBResolver HERE for unstructured/structured disambiguation ---
-    if not updates.get("target_kb_id") and not effective_target_kb_id:
-        from app.modules.rag.orchestrator.kb_resolver import KBResolver
-        resolver = KBResolver(tenant_id)
-        resolved_id = resolver.resolve(query, doc_kbs + excel_kbs)
-        if resolved_id:
-            resolved_doc = next((k for k in doc_kbs if str(k.id) == resolved_id), None)
-            if resolved_doc:
-                doc_kbs = [resolved_doc]
-                logger.info(f"[KB_RESOLVER_GATE_GRAPH] Hard-filtering unstructured search to resolved KB {resolved_id}")
-            
-            resolved_excel = next((k for k in excel_kbs if str(k.id) == resolved_id), None)
-            if resolved_excel:
-                excel_kbs = [resolved_excel]
-                updates["target_kb_id"] = str(resolved_excel.id)
-                logger.info(f"[KB_RESOLVER_GATE_GRAPH] Hard-filtering structured search to resolved KB {resolved_id}")
+    ephemeral_doc_names = list(state.get("ephemeral_doc_names") or [])
+    all_descriptors = QueryIntentDetector.build_descriptors(doc_kbs, excel_kbs, db_kbs)
+
+    # Fast optional chunk-content probe when multiple doc_kbs exist and no explicit target is locked
+    chunk_probe_kb_ids = []
+    if not effective_target_kb_id and len(doc_kbs) > 1:
+        topic_tokens = _tokenize_substantive(query)
+        if topic_tokens:
+            try:
+                from sqlalchemy import select
+                from app.modules.knowledge_bases.models import DocumentChunk
+
+                probe_tok = max(topic_tokens, key=len)
+                doc_kb_uuids = [k.id for k in doc_kbs]
+                async with get_db_with_tenant(tenant_id) as probe_session:
+                    stmt = (
+                        select(DocumentChunk.kb_id)
+                        .where(DocumentChunk.kb_id.in_(doc_kb_uuids))
+                        .where(DocumentChunk.text.ilike(f"%{probe_tok}%"))
+                        .distinct()
+                    )
+                    res = await probe_session.execute(stmt)
+                    chunk_probe_kb_ids = [str(row[0]) for row in res.fetchall()]
+            except Exception as probe_err:
+                logger.debug(f"[KB_RESOLVER_PROBE] Chunk probe skipped: {probe_err}")
+
+    intent_decision = QueryIntentDetector.detect_intent(
+        query=query,
+        resources=all_descriptors,
+        ephemeral_doc_names=ephemeral_doc_names,
+        active_target_kb_id=effective_target_kb_id,
+        chunk_probe_kb_ids=chunk_probe_kb_ids,
+        just_attached_ephemeral=bool(state.get("just_attached_ephemeral", False)),
+        ephemeral_doc_items=list(state.get("ephemeral_doc_items") or []),
+        ephemeral_strong_match=bool(state.get("ephemeral_strong_match", False)),
+    )
+
+    if intent_decision.scope == QueryScope.CONVERSATION_UPLOAD:
+        doc_kbs = []
+        excel_kbs = []
+        updates["db_kbs"] = []
+        updates["has_structured_sources"] = False
+        updates["doc_kbs"] = doc_kbs
+        updates["excel_kbs"] = excel_kbs
+        logger.info("[KB_RESOLVER] Intent=CONVERSATION_UPLOAD -> isolating to attached PDF(s).")
+        return updates
+
+    if intent_decision.scope == QueryScope.AMBIGUOUS_GENERAL and len(intent_decision.candidates) > 1:
+        updates["doc_kbs"] = []
+        updates["excel_kbs"] = []
+        updates["requires_clarification"] = True
+        updates["clarification_payload"] = {
+            "type": "clarification_needed",
+            "reason": intent_decision.reason,
+            "message": "Multiple Knowledge Base resources are available. Please select which resource you want me to use:",
+            "candidates": intent_decision.candidates,
+            "plain_text_fallback": "Multiple Knowledge Base resources are available. Please select one to continue.",
+        }
+        logger.info(f"[KB_RESOLVER] Intent=AMBIGUOUS_GENERAL ({intent_decision.reason}) -> requesting user selection.")
+        return updates
+
+    # Apply explicit/retained target filtering (either newly matched by QueryIntentDetector or retained from session)
+    filter_ids = intent_decision.matched_kb_ids if intent_decision.scope == QueryScope.SPECIFIC_KB else (
+        [effective_target_kb_id] if effective_target_kb_id else []
+    )
+    if filter_ids:
+        matched_set = set(filter_ids)
+        filtered_docs = [k for k in doc_kbs if str(k.id) in matched_set]
+        filtered_excels = [k for k in excel_kbs if str(k.id) in matched_set]
+        filtered_dbs = [k for k in db_kbs if str(k.id) in matched_set]
+        if filtered_docs or filtered_excels or filtered_dbs:
+            doc_kbs = filtered_docs
+            excel_kbs = filtered_excels
+            if filtered_dbs:
+                updates["db_kbs"] = filtered_dbs
+            if len(matched_set) == 1:
+                updates["target_kb_id"] = next(iter(matched_set))
+            logger.info(f"[KB_RESOLVER] Intent={intent_decision.scope.value} ({intent_decision.reason}) -> filtered to {list(matched_set)}")
 
     updates["excel_kbs"] = excel_kbs
     updates["doc_kbs"] = doc_kbs

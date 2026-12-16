@@ -11,5 +11,7 @@ class LoopEvent(BaseModel):
     message_id: Optional[str] = None
     clarification: Optional[Dict[str, Any]] = None
     candidates: Optional[List[Dict[str, Any]]] = None
+    source_origin: Optional[str] = None
+    attached_filenames: Optional[List[str]] = None
 
 

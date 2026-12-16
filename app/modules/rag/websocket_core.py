@@ -84,6 +84,7 @@ async def run_unified_rag_websocket_loop(
 
     channel = getattr(adapter, "channel", "websocket")
     active_session_id = session_id
+    active_target_kb_id: Optional[str] = None
 
     while True:
         try:
@@ -114,12 +115,15 @@ async def run_unified_rag_websocket_loop(
             except Exception as e:
                 logger.error(f"Failed to auto-create session: {e}")
 
-        if active_session_id:
+        strict_ephemeral = bool(request.strict_ephemeral_chat)
+        if active_session_id and not strict_ephemeral:
             try:
+                user_msg_meta = {"file": request.file} if getattr(request, "file", None) else None
                 await chat_service.chat_repo.add_message(
                     session_id=active_session_id,
                     role="user",
-                    content=request.query
+                    content=request.query,
+                    metadata=user_msg_meta,
                 )
                 await db.commit()
             except Exception as e:
@@ -151,113 +155,181 @@ async def run_unified_rag_websocket_loop(
                 )
 
 
-            # 4. LangGraph Execution & Streaming
+            # 4. Retrieve any active Instant PDF evidence (session or agent-scoped) AND run unified LangGraph RAG pipeline
+            from app.modules.instant_pdf.integration.conversation_adapter import ConversationPDFAdapter
+
+            req_target_kb = getattr(request, "target_kb_id", None)
+            req_ephem_ids = list(request.ephemeral_doc_ids or [])
+            req_just_attached = bool(getattr(request, "just_attached_ephemeral", False))
+            # Support clicking an ephem_* candidate from clarification_needed
+            if req_target_kb and str(req_target_kb).startswith("ephem_"):
+                req_ephem_ids = [req_target_kb]
+                req_target_kb = None
+                req_just_attached = True
+
+            has_ephemeral_pdfs = await ConversationPDFAdapter.should_handle(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=active_session_id,
+                ephemeral_doc_ids=req_ephem_ids or None,
+                target_kb_id=req_target_kb,
+                agent_id=agent_id,
+            )
+
+            ephemeral_context_text = ""
+            ephemeral_sources = []
+            ephemeral_doc_names = []
+            ephemeral_doc_items = []
+            ephemeral_strong_match = False
+            source_origin = None
+            attached_filenames = []
             has_error = False
             msg_metadata = {"status": "complete"}
             response_buffer = []
             collected_sources = []
-            
-            from app.modules.rag.graph.workflow import build_rag_graph
-            import asyncio
-            
-            stream_queue = asyncio.Queue()
-            
-            initial_state = {
-                "query": original_query,
-                "original_query": original_query,
-                "tenant_id": tenant_id,
-                "agent_id": agent_id,
-                "session_id": active_session_id,
-                "user_id": user_id,
-                "kb_ids": kb_ids,
-                "chat_history": chat_history_str,
-                "skip_search": False,
-                "top_k": request.top_k,
-                "max_depth": request.max_depth,
-                "stream_queue": stream_queue
-            }
-            
-            # Fetch target_kb_id if explicitly requested
-            if getattr(request, "target_kb_id", None):
-                initial_state["target_kb_id"] = request.target_kb_id
-                
-            graph = build_rag_graph().compile()
-            graph_task = asyncio.create_task(graph.ainvoke(initial_state))
-            
-            # Watchdog: ensure sentinel None is queued if graph_task dies prematurely
-            def _on_graph_done(t):
-                if t.cancelled() or t.exception():
-                    try:
-                        stream_queue.put_nowait(None)
-                    except Exception:
-                        pass
-            graph_task.add_done_callback(_on_graph_done)
 
-            # Consumer Loop for LLM Tokens with watchdog protection
-            final_state = {}
-            while True:
-                if stream_queue.empty() and graph_task.done():
-                    break
-
-                get_task = asyncio.create_task(stream_queue.get())
-                done, _ = await asyncio.wait(
-                    [graph_task, get_task],
-                    return_when=asyncio.FIRST_COMPLETED
+            if has_ephemeral_pdfs:
+                ephem_res = await ConversationPDFAdapter.retrieve_evidence(
+                    query=original_query,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    session_id=active_session_id,
+                    ephemeral_doc_ids=req_ephem_ids or None,
+                    agent_id=agent_id,
                 )
+                if ephem_res.error:
+                    has_error = True
+                    await adapter.send_error(websocket, ephem_res.error)
+                    full_response = ""
+                else:
+                    ephemeral_context_text = ephem_res.context_text
+                    ephemeral_sources = ephem_res.sources
+                    ephemeral_doc_names = ephem_res.doc_names
+                    ephemeral_doc_items = ephem_res.doc_items
+                    ephemeral_strong_match = ephem_res.has_strong_match
 
-                if get_task in done:
-                    chunk = get_task.result()
-                    if chunk is None:
+            if not has_error:
+                from app.modules.rag.graph.workflow import build_rag_graph
+                import asyncio
+                
+                stream_queue = asyncio.Queue()
+                
+                initial_state = {
+                    "query": original_query,
+                    "original_query": original_query,
+                    "tenant_id": tenant_id,
+                    "agent_id": agent_id,
+                    "session_id": active_session_id,
+                    "user_id": user_id,
+                    "kb_ids": kb_ids,
+                    "chat_history": chat_history_str,
+                    "skip_search": False,
+                    "top_k": request.top_k,
+                    "max_depth": request.max_depth,
+                    "stream_queue": stream_queue,
+                    "ephemeral_context_text": ephemeral_context_text,
+                    "ephemeral_sources": ephemeral_sources,
+                    "ephemeral_doc_names": ephemeral_doc_names,
+                    "ephemeral_doc_items": ephemeral_doc_items,
+                    "ephemeral_strong_match": ephemeral_strong_match,
+                    "just_attached_ephemeral": req_just_attached,
+                }
+                
+                # Track and retain selected target_kb_id across follow-up turns
+                if req_target_kb:
+                    active_target_kb_id = req_target_kb
+                effective_target_kb = req_target_kb or active_target_kb_id
+                if effective_target_kb:
+                    initial_state["target_kb_id"] = effective_target_kb
+                    
+                graph = build_rag_graph().compile()
+                graph_task = asyncio.create_task(graph.ainvoke(initial_state))
+                
+                # Watchdog: ensure sentinel None is queued if graph_task dies prematurely
+                def _on_graph_done(t):
+                    if t.cancelled() or t.exception():
+                        try:
+                            stream_queue.put_nowait(None)
+                        except Exception:
+                            pass
+                graph_task.add_done_callback(_on_graph_done)
+
+                # Consumer Loop for LLM Tokens with watchdog protection
+                final_state = {}
+                while True:
+                    if stream_queue.empty() and graph_task.done():
                         break
-                    response_buffer.append(chunk)
-                    await adapter.send(websocket, LoopEvent(type="token", text=chunk))
-                elif graph_task in done:
-                    get_task.cancel()
-                    # Drain any tokens that were already pushed to the queue
-                    while not stream_queue.empty():
-                        chunk = stream_queue.get_nowait()
+
+                    get_task = asyncio.create_task(stream_queue.get())
+                    done, _ = await asyncio.wait(
+                        [graph_task, get_task],
+                        return_when=asyncio.FIRST_COMPLETED
+                    )
+
+                    if get_task in done:
+                        chunk = get_task.result()
                         if chunk is None:
                             break
                         response_buffer.append(chunk)
                         await adapter.send(websocket, LoopEvent(type="token", text=chunk))
-                    break
-                
-            try:
-                final_state = await graph_task
-            except Exception as e:
-                has_error = True
-                logger.error(f"[LANGGRAPH] Execution failed: {e}", exc_info=True)
-                await adapter.send_error(websocket, str(e))
-                final_state = {}
-                
-            if final_state.get("requires_clarification"):
-                parsed = final_state["clarification_payload"]
-                plain_fallback = parsed.get("message", "Please choose a file.")
-                response_buffer.append(plain_fallback)
-                msg_metadata["clarification"] = parsed
-                await adapter.send(
-                    websocket, 
-                    LoopEvent(
-                        type="clarification_needed", 
-                        text=plain_fallback, 
-                        clarification=parsed,
-                        candidates=parsed.get("candidates")
+                    elif graph_task in done:
+                        get_task.cancel()
+                        # Drain any tokens that were already pushed to the queue
+                        while not stream_queue.empty():
+                            chunk = stream_queue.get_nowait()
+                            if chunk is None:
+                                break
+                            response_buffer.append(chunk)
+                            await adapter.send(websocket, LoopEvent(type="token", text=chunk))
+                        break
+                    
+                try:
+                    final_state = await graph_task
+                except Exception as e:
+                    has_error = True
+                    logger.error(f"[LANGGRAPH] Execution failed: {e}", exc_info=True)
+                    await adapter.send_error(websocket, str(e))
+                    final_state = {}
+                    
+                if final_state.get("requires_clarification"):
+                    parsed = final_state["clarification_payload"]
+                    plain_fallback = parsed.get("message", "Please choose a file.")
+                    response_buffer.append(plain_fallback)
+                    msg_metadata["clarification"] = parsed
+                    await adapter.send(
+                        websocket, 
+                        LoopEvent(
+                            type="clarification_needed", 
+                            text=plain_fallback, 
+                            clarification=parsed,
+                            candidates=parsed.get("candidates")
+                        )
                     )
-                )
-                
-            if final_state.get("source_documents"):
-                sources_payload = final_state["source_documents"]
-            elif final_state.get("sources"):
-                sources_payload = [{"source": s} for s in final_state["sources"]]
-            else:
-                sources_payload = []
+                    
+                if final_state.get("source_documents"):
+                    sources_payload = final_state["source_documents"]
+                elif final_state.get("sources"):
+                    sources_payload = [{"source": s} for s in final_state["sources"]]
+                else:
+                    sources_payload = []
 
-            if sources_payload:
-                collected_sources = sources_payload
-                await adapter.send(websocket, LoopEvent(type="sources", sources=sources_payload, triplets=[]))
+                source_origin = final_state.get("source_origin")
+                attached_filenames = list(final_state.get("attached_filenames") or [])
 
+                if sources_payload:
+                    collected_sources = sources_payload
+                    await adapter.send(
+                        websocket,
+                        LoopEvent(
+                            type="sources",
+                            sources=sources_payload,
+                            triplets=[],
+                            source_origin=source_origin,
+                            attached_filenames=attached_filenames,
+                        ),
+                    )
 
-            full_response = "".join(response_buffer)
+                full_response = "".join(response_buffer)
 
             if has_error:
                 try:
@@ -306,7 +378,7 @@ async def run_unified_rag_websocket_loop(
             )
 
             # Persist response and send completion event
-            if active_session_id:
+            if active_session_id and not strict_ephemeral:
                 try:
                     await chat_service.chat_repo.add_message(
                         session_id=active_session_id,
@@ -314,6 +386,8 @@ async def run_unified_rag_websocket_loop(
                         content=full_response,
                         metadata={
                             "sources": collected_sources,
+                            "source_origin": source_origin,
+                            "attached_filenames": attached_filenames,
                             "status": "complete",
                             "escalation_detected": is_escalated,
                             "channel": channel,

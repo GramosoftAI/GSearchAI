@@ -1,0 +1,308 @@
+"""Clean facade orchestrating Instant PDF uploads, lifecycle, and conversational QA."""
+
+from contextlib import AsyncExitStack
+import logging
+from typing import AsyncIterator, List, Optional, Tuple
+import uuid
+from fastapi import UploadFile
+
+from .config import InstantPDFConfig, get_instant_pdf_config
+from .context.context_manager import ContextManager, get_context_manager
+from .context.lifecycle import EphemeralDocumentContext
+from .exceptions import DocumentNotFoundError, DocumentNotReadyError
+from .intelligence.qa_engine import EphemeralQAEngine
+from .processing.manager import ProcessingManager, get_processing_manager
+from .schemas import (
+    AgentDocumentsResponse,
+    DeleteDocumentResponse,
+    DocumentStatus,
+    DocumentStatusResponse,
+    EphemeralCitation,
+    SessionDocumentItem,
+    SessionDocumentsResponse,
+    UploadPDFResponse,
+)
+from .upload.handler import EphemeralUploadHandler
+
+logger = logging.getLogger(__name__)
+
+
+class InstantPDFOrchestrator:
+    """Single clean entrypoint for REST routes and the Conversation Integration Adapter."""
+
+    def __init__(
+        self,
+        config: Optional[InstantPDFConfig] = None,
+        context_manager: Optional[ContextManager] = None,
+        processing_manager: Optional[ProcessingManager] = None,
+    ):
+        self.config = config or get_instant_pdf_config()
+        self.context_manager = context_manager or get_context_manager()
+        self.processing_manager = processing_manager or get_processing_manager()
+        self.upload_handler = EphemeralUploadHandler(self.config)
+        self.qa_engine = EphemeralQAEngine(self.config)
+
+    async def upload_and_process(
+        self,
+        upload_file: UploadFile,
+        tenant_id: str,
+        user_id: str,
+        session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> UploadPDFResponse:
+        target_session = session_id or f"ephem_sess_{uuid.uuid4().hex[:12]}"
+        target_agent = str(agent_id or "default")
+        payload = await self.upload_handler.receive_and_validate(upload_file)
+
+        # Deduplicate identical PDF already uploaded for this (tenant, user, agent)
+        existing = await self.context_manager.find_by_hash(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            agent_id=target_agent,
+            file_hash=payload.file_hash,
+        )
+        if existing is not None:
+            payload.discard_raw_bytes()
+            logger.info(
+                f"[INSTANT_PDF] Deduplicated upload doc_id={existing.doc_id} agent={target_agent} filename={existing.filename}"
+            )
+            return UploadPDFResponse(
+                doc_id=existing.doc_id,
+                session_id=existing.session_id,
+                agent_id=existing.agent_id,
+                filename=existing.filename,
+                status=existing.status,
+                page_count=existing.page_count,
+                file_size_bytes=existing.file_size_bytes,
+                deduplicated=True,
+                message="Reusing previously processed temporary PDF for this agent.",
+            )
+
+        doc_id = f"ephem_{uuid.uuid4().hex[:16]}"
+
+        try:
+            await self.context_manager.create_context(
+                doc_id=doc_id,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=target_session,
+                agent_id=target_agent,
+                file_hash=payload.file_hash,
+                filename=payload.filename,
+                file_size_bytes=payload.file_size_bytes,
+                page_count=payload.page_count,
+            )
+            await self.processing_manager.submit(doc_id, payload)
+        except Exception:
+            payload.discard_raw_bytes()
+            await self.context_manager.delete_document(doc_id, tenant_id, user_id, agent_id=target_agent)
+            raise
+
+        logger.info(
+            f"[INSTANT_PDF] Queued doc_id={doc_id} agent={target_agent} session={target_session} "
+            f"pages={payload.page_count} size={payload.file_size_bytes}"
+        )
+        return UploadPDFResponse(
+            doc_id=doc_id,
+            session_id=target_session,
+            agent_id=target_agent,
+            filename=payload.filename,
+            status=DocumentStatus.QUEUED,
+            page_count=payload.page_count,
+            file_size_bytes=payload.file_size_bytes,
+        )
+
+    async def get_status(
+        self, doc_id: str, tenant_id: str, user_id: str
+    ) -> DocumentStatusResponse:
+        ctx = await self.context_manager.get_context(doc_id=doc_id, tenant_id=tenant_id, user_id=user_id)
+        return DocumentStatusResponse(**ctx.to_status_dict())
+
+    async def list_agent_documents(
+        self, tenant_id: str, user_id: str, agent_id: str
+    ) -> AgentDocumentsResponse:
+        docs = await self.context_manager.list_agent_documents(tenant_id, user_id, agent_id)
+        items = [
+            SessionDocumentItem(
+                doc_id=d.doc_id,
+                agent_id=d.agent_id,
+                filename=d.filename,
+                status=d.status,
+                progress_pct=d.progress_pct,
+                page_count=d.page_count,
+                file_size_bytes=d.file_size_bytes,
+                expires_at=d.expires_at,
+            )
+            for d in docs
+        ]
+        return AgentDocumentsResponse(agent_id=agent_id, documents=items)
+
+    async def list_session_documents(
+        self, tenant_id: str, user_id: str, session_id: str
+    ) -> SessionDocumentsResponse:
+        docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
+        items = [
+            SessionDocumentItem(
+                doc_id=d.doc_id,
+                agent_id=d.agent_id,
+                filename=d.filename,
+                status=d.status,
+                progress_pct=d.progress_pct,
+                page_count=d.page_count,
+                file_size_bytes=d.file_size_bytes,
+                expires_at=d.expires_at,
+            )
+            for d in docs
+        ]
+        return SessionDocumentsResponse(session_id=session_id, documents=items)
+
+    async def delete_document(
+        self, doc_id: str, tenant_id: str, user_id: str
+    ) -> DeleteDocumentResponse:
+        await self.processing_manager.cancel(doc_id)
+        deleted = await self.context_manager.delete_document(doc_id, tenant_id, user_id)
+        return DeleteDocumentResponse(
+            doc_id=doc_id,
+            deleted=deleted,
+            message="Ephemeral document purged." if deleted else "Document not found.",
+        )
+
+    async def has_session_documents(
+        self,
+        tenant_id: str,
+        user_id: str,
+        session_id: Optional[str],
+        doc_ids: Optional[List[str]] = None,
+        agent_id: Optional[str] = None,
+    ) -> bool:
+        if doc_ids:
+            for did in doc_ids:
+                try:
+                    await self.context_manager.get_context(did, tenant_id, user_id)
+                    return True
+                except DocumentNotFoundError:
+                    continue
+        if agent_id:
+            agent_docs = await self.context_manager.list_agent_documents(tenant_id, user_id, agent_id)
+            if len(agent_docs) > 0:
+                return True
+        if session_id:
+            docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
+            return len(docs) > 0
+        return False
+
+    async def retrieve_evidence(
+        self,
+        query: str,
+        tenant_id: str,
+        user_id: str,
+        session_id: Optional[str],
+        doc_ids: Optional[List[str]] = None,
+        agent_id: Optional[str] = None,
+    ) -> Tuple[str, List[EphemeralCitation], int, List[str]]:
+        """Acquire ready ephemeral documents (session or agent-scoped), retrieve & rerank evidence."""
+        target_ids = list(doc_ids or [])
+        if not target_ids and agent_id:
+            agent_docs = await self.context_manager.list_agent_documents(tenant_id, user_id, agent_id)
+            ready_docs = [d for d in agent_docs if d.status == DocumentStatus.READY]
+            if not ready_docs and agent_docs:
+                # Raise readiness error on the processing doc if none are ready yet
+                target_ids = [agent_docs[0].doc_id]
+            else:
+                target_ids = [d.doc_id for d in ready_docs]
+        if not target_ids and session_id:
+            session_docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
+            target_ids = [d.doc_id for d in session_docs]
+
+        if not target_ids:
+            return "", [], 0, []
+
+        stack = AsyncExitStack()
+        acquired_docs: List[EphemeralDocumentContext] = []
+        try:
+            for did in target_ids:
+                try:
+                    ctx = await stack.enter_async_context(
+                        self.context_manager.acquire_for_query(
+                            doc_id=did,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            agent_id=agent_id,
+                        )
+                    )
+                    acquired_docs.append(ctx)
+                except DocumentNotFoundError:
+                    if doc_ids:
+                        continue
+                    raise
+
+            if not acquired_docs:
+                return "", [], 0, []
+
+            context_str, citations, max_page = await self.qa_engine.prepare_evidence(
+                query=query,
+                docs=acquired_docs,
+            )
+            doc_names = [d.filename for d in acquired_docs]
+            return context_str, citations, max_page, doc_names
+        finally:
+            await stack.aclose()
+
+    async def stream_qa(
+        self,
+        query: str,
+        tenant_id: str,
+        user_id: str,
+        session_id: Optional[str],
+        doc_ids: Optional[List[str]] = None,
+        chat_history: Optional[str] = None,
+    ) -> Tuple[AsyncIterator[str], List[EphemeralCitation], int]:
+        """Acquire all target ready documents with ref-count protection and stream grounded answer."""
+        target_ids = list(doc_ids or [])
+        if not target_ids and session_id:
+            session_docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
+            target_ids = [d.doc_id for d in session_docs]
+
+        if not target_ids:
+            raise DocumentNotFoundError("No active ephemeral PDF documents found for this conversation.")
+
+        stack = AsyncExitStack()
+        acquired_docs: List[EphemeralDocumentContext] = []
+        try:
+            for did in target_ids:
+                ctx = await stack.enter_async_context(
+                    self.context_manager.acquire_for_query(
+                        doc_id=did,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                    )
+                )
+                acquired_docs.append(ctx)
+
+            token_iter, citations, max_page = await self.qa_engine.stream_answer(
+                query=query,
+                docs=acquired_docs,
+                chat_history=chat_history,
+            )
+
+            async def _managed_stream() -> AsyncIterator[str]:
+                try:
+                    async for tok in token_iter:
+                        yield tok
+                finally:
+                    await stack.aclose()
+
+            return _managed_stream(), citations, max_page
+        except Exception:
+            await stack.aclose()
+            raise
+
+
+_ORCHESTRATOR: Optional[InstantPDFOrchestrator] = None
+
+
+def get_instant_pdf_orchestrator() -> InstantPDFOrchestrator:
+    global _ORCHESTRATOR
+    if _ORCHESTRATOR is None:
+        _ORCHESTRATOR = InstantPDFOrchestrator()
+    return _ORCHESTRATOR

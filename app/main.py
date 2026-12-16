@@ -376,6 +376,19 @@ async def lifespan(app: FastAPI):
 
 
 
+    # Instant PDF Intelligence: sweep abandoned temp dirs & start TTL reaper
+    _instant_pdf_reaper = None
+    try:
+        from app.modules.instant_pdf.cleanup import CleanupManager, TTLReaper
+        from app.modules.instant_pdf.context import get_context_manager
+
+        CleanupManager.sweep_abandoned_temp_dirs()
+        _instant_pdf_reaper = TTLReaper(get_context_manager())
+        _instant_pdf_reaper.start()
+        logger.info("[STARTUP] Instant PDF Intelligence TTL reaper started.")
+    except Exception as e:
+        logger.warning(f"[STARTUP] Instant PDF reaper initialization skipped: {e}")
+
     yield  # Application is running
 
 
@@ -383,6 +396,20 @@ async def lifespan(app: FastAPI):
     # ============= SHUTDOWN =============
 
     logger.info("Shutting down application...")
+
+    try:
+        if _instant_pdf_reaper is not None:
+            await _instant_pdf_reaper.stop()
+        from app.modules.instant_pdf.cleanup import CleanupManager
+        from app.modules.instant_pdf.context import get_context_manager
+        from app.modules.instant_pdf.processing import get_processing_manager
+
+        await get_processing_manager().shutdown()
+        if not get_context_manager().config.enable_ephemeral_disk_cache:
+            await get_context_manager().purge_all()
+        CleanupManager.purge_all_temp_dirs()
+    except Exception as e:
+        logger.warning(f"Instant PDF shutdown cleanup warning: {e}")
 
     try:
 

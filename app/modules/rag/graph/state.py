@@ -58,6 +58,16 @@ class GraphState(TypedDict):
     structured_sources: Optional[List[Dict[str, Any]]]
     structured_result: Optional[Any]
 
+    # Ephemeral Conversation PDF Attachments
+    ephemeral_context_text: Optional[str]
+    ephemeral_sources: Optional[List[Dict[str, Any]]]
+    ephemeral_doc_names: Optional[List[str]]
+    ephemeral_doc_items: Optional[List[Dict[str, Any]]]
+    ephemeral_strong_match: bool
+    just_attached_ephemeral: bool
+    source_origin: Optional[str]
+    attached_filenames: Optional[List[str]]
+
     # ==========================================
     # 5. RERANKING STATE
     # ==========================================

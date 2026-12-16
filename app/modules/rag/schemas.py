@@ -3,7 +3,7 @@ RAG API schemas - Pydantic models for request/response validation
 """
 
 from uuid import UUID
-from typing import List, Optional, Dict
+from typing import Any, List, Optional, Dict
 from pydantic import BaseModel, Field
 
 
@@ -117,6 +117,10 @@ class UnifiedChatRequest(BaseModel):
     top_k: int = 10
     max_depth: int = 2
     session_id: Optional[str] = None
+    file: Optional[Dict[str, Any]] = None
+    ephemeral_doc_ids: Optional[List[str]] = None
+    just_attached_ephemeral: bool = False
+    strict_ephemeral_chat: Optional[bool] = None
 
     @classmethod
     def from_raw(cls, payload: dict) -> "UnifiedChatRequest":
@@ -129,6 +133,10 @@ class UnifiedChatRequest(BaseModel):
             top_k=10,
             max_depth=2,
             session_id=payload.get("session_id"),
+            file=payload.get("file"),
+            ephemeral_doc_ids=payload.get("ephemeral_doc_ids"),
+            just_attached_ephemeral=bool(payload.get("just_attached_ephemeral", False)),
+            strict_ephemeral_chat=payload.get("strict_ephemeral_chat"),
         )
 
 class CSVDisambiguationCandidate(BaseModel):

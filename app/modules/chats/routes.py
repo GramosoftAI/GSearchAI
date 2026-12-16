@@ -98,6 +98,8 @@ def _format_message_for_list(message) -> dict:
         msg_dict["nodes"] = nodes
     if sources:
         msg_dict["sources"] = sources
+    if metadata.get("file"):
+        msg_dict["file"] = metadata["file"]
     if message.created_at:
         msg_dict["timestamp"] = message.created_at.isoformat()
 
@@ -431,6 +433,13 @@ async def delete_session(
 
             if not deleted:
                 raise HTTPException(status_code=404, detail="Session not found")
+
+            try:
+                from ..instant_pdf.context import get_context_manager
+
+                await get_context_manager().delete_session(tenant_id, user_id, clean_session_id)
+            except Exception:
+                pass
 
             return format_success({"deleted": True, "session_id": clean_session_id})
 

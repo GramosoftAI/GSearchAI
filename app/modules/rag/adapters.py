@@ -27,6 +27,10 @@ class DashboardAdapter:
             payload = {"type": "metadata", "sources": event.sources}
             if event.escalation_detected is not None:
                 payload["escalation_detected"] = event.escalation_detected
+            if event.source_origin:
+                payload["source_origin"] = event.source_origin
+            if event.attached_filenames:
+                payload["attached_filenames"] = event.attached_filenames
             await websocket.send_text(json.dumps(payload))
         elif event.type == "done":
             payload = {"type": "done"}
@@ -59,6 +63,10 @@ class EmbedAdapter:
             payload = {"type": "sources", "sources": event.sources}
             if event.escalation_detected is not None:
                 payload["escalation_detected"] = event.escalation_detected
+            if event.source_origin:
+                payload["source_origin"] = event.source_origin
+            if event.attached_filenames:
+                payload["attached_filenames"] = event.attached_filenames
             await websocket.send_json(payload)
         elif event.type == "done":
             payload = {"type": "done"}

@@ -288,6 +288,8 @@ test_*.py
 *_test.py
 !tests/test_query_path_entity_resolution.py
 *cleanup*
+!app/modules/instant_pdf/cleanup/
+!app/modules/instant_pdf/cleanup/*.py
 
 frontend/
 data/parquet/*.parquet
