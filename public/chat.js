@@ -26,18 +26,133 @@
   const targetAgentId = agentId || "24b3d80f-aed6-4b70-b5b2-48c64cb616c1";
   const apiHost = script.getAttribute("data-api-host") || (baseUrl && (baseUrl.includes(":3000") || baseUrl.includes(":3001")) ? "http://localhost:8001" : baseUrl) || window.location.origin || "https://uat.gramosoft.tech";
   const cleanApiHost = apiHost.endsWith("/api/v1") ? apiHost : apiHost + "/api/v1";
-  const configApiUrl = `${cleanApiHost}/embed/configs/${targetAgentId}?device=${getDeviceType()}${tenantId ? `&tenant_id=${tenantId}` : ""}`;
 
-  fetch(configApiUrl)
-    .then(res => res.json())
-    .then(response => {
-      const config = (response && response.success && response.data) ? response.data : {};
-      initWidget(config);
-    })
-    .catch(err => {
-      console.warn("GragWidget: Failed to fetch embed config, falling back to script attributes.", err);
-      initWidget({});
-    });
+  const getVisitorSessionKey = () => {
+    try {
+      const storageKey = `grag_session_key_${targetAgentId}`;
+      let sk = window.sessionStorage.getItem(storageKey);
+      if (!sk) {
+        sk = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        window.sessionStorage.setItem(storageKey, sk);
+      }
+      return sk;
+    } catch (e) {
+      return "";
+    }
+  };
+  const getVisitorId = () => {
+    try {
+      const storageKey = `grag_visitor_id_${tenantId || targetAgentId}`;
+      let vid = window.localStorage.getItem(storageKey);
+      if (!vid) {
+        vid = `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        window.localStorage.setItem(storageKey, vid);
+      }
+      return vid;
+    } catch (e) {
+      return "";
+    }
+  };
+  const visitorId = getVisitorId();
+  const sessionKey = getVisitorSessionKey();
+  const configApiUrl = `${cleanApiHost}/embed/configs/${targetAgentId}?device=${getDeviceType()}${tenantId ? `&tenant_id=${tenantId}` : ""}${visitorId ? `&visitor_id=${encodeURIComponent(visitorId)}` : ""}${sessionKey ? `&session_key=${encodeURIComponent(sessionKey)}` : ""}`;
+
+  const DEFAULT_UNAVAILABLE_MESSAGE =
+    "The website application is temporarily unavailable. The administrator has currently disabled this service. Please try again later.";
+
+  let unavailableContainer = null;
+
+  function renderUnavailableWidget(messageText) {
+    const themeColor = script.getAttribute("data-theme-color") || "#0fb5a1";
+    const position = script.getAttribute("data-position") || "right";
+    const isRight = position !== "left";
+    const msg = messageText || DEFAULT_UNAVAILABLE_MESSAGE;
+
+    if (unavailableContainer && unavailableContainer.parentNode) {
+      unavailableContainer.parentNode.removeChild(unavailableContainer);
+    }
+
+    const wrapper = document.createElement("div");
+    wrapper.id = "grag-unavailable-widget";
+    wrapper.style.cssText = `position: fixed; bottom: 24px; ${isRight ? "right: 24px" : "left: 24px"}; z-index: 2147483647; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; align-items: ${isRight ? "flex-end" : "flex-start"}; gap: 12px;`;
+
+    const card = document.createElement("div");
+    card.style.cssText = "display: none; width: 340px; max-width: calc(100vw - 32px); background: #ffffff; border: 1px solid #e4e4e7; border-radius: 16px; box-shadow: 0 12px 32px rgba(0,0,0,0.12); overflow: hidden;";
+
+    const header = document.createElement("div");
+    header.style.cssText = "padding: 14px 16px; border-bottom: 1px solid #f4f4f5; display: flex; align-items: center; justify-content: space-between; background: #fafafa;";
+    header.innerHTML = `<span style="font-weight: 600; font-size: 14px; color: #18181b;">Service Notice</span>`;
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.style.cssText = "background: transparent; border: none; font-size: 20px; line-height: 1; cursor: pointer; color: #71717a; padding: 0 4px;";
+    closeBtn.onclick = () => { card.style.display = "none"; };
+    header.appendChild(closeBtn);
+
+    const body = document.createElement("div");
+    body.style.cssText = "padding: 20px 18px; text-align: center;";
+    body.innerHTML = `
+      <div style="width: 44px; height: 44px; margin: 0 auto 12px; border-radius: 12px; background: #fef2f2; color: #dc2626; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 700;">!</div>
+      <div style="font-size: 15px; font-weight: 600; color: #18181b; margin-bottom: 8px;">Service Temporarily Unavailable</div>
+      <p style="margin: 0 0 16px; font-size: 13px; line-height: 1.5; color: #52525b;">${msg}</p>
+    `;
+
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.textContent = "Check Availability";
+    retryBtn.style.cssText = `background: ${themeColor}; color: #ffffff; border: none; border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer;`;
+    retryBtn.onclick = () => {
+      retryBtn.disabled = true;
+      retryBtn.textContent = "Checking...";
+      loadEmbedWidget();
+    };
+    body.appendChild(retryBtn);
+
+    card.appendChild(header);
+    card.appendChild(body);
+
+    const pillBtn = document.createElement("button");
+    pillBtn.type = "button";
+    pillBtn.title = "Service Temporarily Unavailable";
+    pillBtn.style.cssText = `display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 999px; border: 1px solid #fecaca; background: #ffffff; color: #b91c1c; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.12);`;
+    pillBtn.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #ef4444; display: inline-block;"></span><span>Chat Unavailable</span>`;
+    pillBtn.onclick = () => {
+      card.style.display = card.style.display === "none" ? "block" : "none";
+    };
+
+    wrapper.appendChild(card);
+    wrapper.appendChild(pillBtn);
+    document.body.appendChild(wrapper);
+    unavailableContainer = wrapper;
+  }
+
+  function loadEmbedWidget() {
+    fetch(configApiUrl, { cache: "no-store" })
+      .then(async res => {
+        const response = await res.json().catch(() => ({}));
+        if (
+          res.status === 503 ||
+          (response && (response.service_status === "STOPPED" || response.error === "WEBSITE_PLUGIN_STOPPED"))
+        ) {
+          const msg = (response && (response.message || response.detail)) || DEFAULT_UNAVAILABLE_MESSAGE;
+          renderUnavailableWidget(msg);
+          return;
+        }
+        if (unavailableContainer && unavailableContainer.parentNode) {
+          unavailableContainer.parentNode.removeChild(unavailableContainer);
+          unavailableContainer = null;
+        }
+        const config = (response && response.success && response.data) ? response.data : {};
+        initWidget(config);
+      })
+      .catch(err => {
+        console.warn("GragWidget: Failed to fetch embed config, falling back to script attributes.", err);
+        initWidget({});
+      });
+  }
+
+  loadEmbedWidget();
 
   function initWidget(config) {
     const chatType = config.chat_type || script.getAttribute("data-chat-type") || "icon"; // "icon" or "search"

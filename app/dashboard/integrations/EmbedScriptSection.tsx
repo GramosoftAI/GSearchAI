@@ -1,5 +1,6 @@
 "use client";
-import { Flex, Typography, Card, Button, Tooltip, App, Radio, Input, Modal, Switch, Spin, Tabs, message} from "antd";
+import Link from "next/link";
+import { Alert, Flex, Typography, Card, Button, Tooltip, App, Radio, Input, Modal, Switch, Spin, Tabs, Tag, message} from "antd";
 import {
   CopyOutlined,
   CheckCircleOutlined,
@@ -118,7 +119,14 @@ export default function EmbedScriptSection() {
   const [getAgents] = useAxios<AgentListResponse>({ endpoint: "GETAGENTLIST", hideErrorMsg: true });
   const [getWidgetConfig] = useAxios({ endpoint: "GET_WIDGET_CONFIG", hideErrorMsg: true });
   const [saveWidgetConfig] = useAxios({ endpoint: "SAVE_WIDGET_CONFIG", hideErrorMsg: false });
+  const [registerEmbedPlugin, , registeringEmbed] = useAxios({
+    endpoint: "REGISTER_EMBED_PLUGIN",
+    hideErrorMsg: false,
+  });
   const [expectedVersion, setExpectedVersion] = useState<number>(1);
+  const [isEmbeddedRegistered, setIsEmbeddedRegistered] = useState<boolean>(false);
+  const [confirmEmbedModalOpen, setConfirmEmbedModalOpen] = useState<boolean>(false);
+  const [embedWebsiteUrl, setEmbedWebsiteUrl] = useState<string>("");
 
   
   const [chatType, setChatType] = useState<"icon" | "search">("icon");
@@ -168,6 +176,7 @@ export default function EmbedScriptSection() {
   const [draftEscalationLink, setDraftEscalationLink] = useState<string>("");
 
   const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
+  const [pluginServiceStatus, setPluginServiceStatus] = useState<"ACTIVE" | "STOPPED">("ACTIVE");
   const [draftChatType, setDraftChatType] = useState<"icon" | "search">("icon");
   const [draftSearchMobileIcon, setDraftSearchMobileIcon] = useState<boolean>(false);
   const [draftPosition, setDraftPosition] = useState<"center" | "right">("center");
@@ -296,6 +305,9 @@ export default function EmbedScriptSection() {
 
   const fetchWidgetConfig = useCallback((agentId: string) => {
     getWidgetConfig({ path: `/${agentId}` }, (payload) => {
+      const configStatus = payload?.data?.service_status;
+      setPluginServiceStatus(configStatus === "STOPPED" ? "STOPPED" : "ACTIVE");
+      setIsEmbeddedRegistered(Boolean(payload?.data?.is_embedded_registered));
       if (payload?.success && payload?.data && payload?.data.exists) {
         const data = payload.data;
         setExpectedVersion(data.version || 1);
@@ -354,6 +366,8 @@ export default function EmbedScriptSection() {
       fetchWidgetConfig(agent.id);
     } else {
       resetToDefaults();
+      setPluginServiceStatus("ACTIVE");
+      setIsEmbeddedRegistered(false);
     }
   }, [agent?.id, fetchWidgetConfig]);
 
@@ -741,6 +755,52 @@ export default function EmbedScriptSection() {
 >
 </script>`;
 
+  const copyScriptToClipboard = () => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(scriptCode).catch(() => {
+        const textarea = document.createElement("textarea");
+        textarea.value = scriptCode;
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand("copy");
+        document.body.removeChild(textarea);
+      });
+    } else {
+      const textarea = document.createElement("textarea");
+      textarea.value = scriptCode;
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+    }
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleConfirmAndRegisterEmbed = async (alsoCopy: boolean) => {
+    if (!agent?.id) return;
+    const res = await registerEmbedPlugin({
+      path: `/${agent.id}/register`,
+      data: {
+        website_url: embedWebsiteUrl.trim() || undefined,
+      },
+    });
+    if (res?.success) {
+      setIsEmbeddedRegistered(true);
+      setConfirmEmbedModalOpen(false);
+      if (alsoCopy) {
+        copyScriptToClipboard();
+      }
+      notification.success({
+        message: alsoCopy
+          ? "Website Plugin Confirmed & Code Copied"
+          : "Website Plugin Confirmed",
+        description: `${agent.name} is now registered for website embedding and visible in Admin → Website Plugins.`,
+        placement: "topRight",
+      });
+    }
+  };
+
   const handleCopy = () => {
     if (!agent?.id) {
       notification.warning({
@@ -751,21 +811,18 @@ export default function EmbedScriptSection() {
       return;
     }
 
-    const textarea = document.createElement("textarea");
-    textarea.value = scriptCode;
-    document.body.appendChild(textarea);
-    textarea.select();
-    document.execCommand("copy");
-    document.body.removeChild(textarea);
+    if (!isEmbeddedRegistered) {
+      setEmbedWebsiteUrl("");
+      setConfirmEmbedModalOpen(true);
+      return;
+    }
 
-    setCopied(true);
+    copyScriptToClipboard();
     notification.success({
       message: "Copied to Clipboard",
       description: "The snippet is ready to be pasted into your web code base.",
       placement: "topRight",
     });
-
-    setTimeout(() => setCopied(false), 2000);
   };
 
   const loadSession = (session: ChatSession) => {
@@ -871,26 +928,76 @@ export default function EmbedScriptSection() {
                   onClick={handleCopy}
                   className="w-full sm:w-auto !h-11 !px-6 !rounded-xl !bg-[#0fb5a1] !border-none !font-semibold transition-transform active:scale-95 flex items-center justify-center gap-2"
                 >
-                  {copied ? "Copied" : "Copy Code"}
+                  {copied ? "Copied" : isEmbeddedRegistered ? "Copy Code" : "Confirm & Copy Code"}
                 </Button>
               </Tooltip>
             </Flex>
           </Flex>
-          <div className="flex items-center gap-4 bg-[var(--app-surface-muted)] p-3 rounded-2xl border border-[var(--app-border)] max-w-sm">
-            <Text className="text-xs font-bold uppercase tracking-wider text-[var(--app-text-muted)] shrink-0">Select AI Agent:</Text>
-            <div className="flex-1" style={{ minWidth: "150px", maxWidth: "240px" }}>
-              <AgentList
-                selectedId={agent?.id}
-                size="middle"
-                style={{ width: "100%", height: 38 }}
-                onChange={(id: string, name: string) => {
-                  const existing = sessions.find((s) => s.agentId === id);
-                  if (existing) loadSession(existing);
-                  else startNewChat({ id, name });
-                }}
-              />
+          <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 bg-[var(--app-surface-muted)] p-3.5 rounded-2xl border border-[var(--app-border)]">
+            <div className="flex items-center gap-4">
+              <Text className="text-xs font-bold uppercase tracking-wider text-[var(--app-text-muted)] shrink-0">Select AI Agent:</Text>
+              <div className="flex-1" style={{ minWidth: "180px", maxWidth: "260px" }}>
+                <AgentList
+                  selectedId={agent?.id}
+                  size="middle"
+                  style={{ width: "100%", height: 38 }}
+                  onChange={(id: string, name: string) => {
+                    const existing = sessions.find((s) => s.agentId === id);
+                    if (existing) loadSession(existing);
+                    else startNewChat({ id, name });
+                  }}
+                />
+              </div>
             </div>
+
+            {agent?.id && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Tag
+                  color={isEmbeddedRegistered ? "success" : "default"}
+                  className="!m-0 !rounded-full !px-3 !py-0.5 !text-xs !font-semibold"
+                >
+                  {isEmbeddedRegistered ? "Confirmed Website Plugin" : "Not Yet Confirmed for Website"}
+                </Tag>
+                {!isEmbeddedRegistered ? (
+                  <Button
+                    size="small"
+                    type="primary"
+                    onClick={() => {
+                      setEmbedWebsiteUrl("");
+                      setConfirmEmbedModalOpen(true);
+                    }}
+                    className="!rounded-lg !bg-[#0fb5a1] !border-none !text-xs !font-semibold"
+                  >
+                    Confirm Embed
+                  </Button>
+                ) : (
+                  <Link
+                    href="/dashboard/admin/website-plugins"
+                    className="text-xs font-semibold text-[#0fb5a1] hover:underline"
+                  >
+                    Manage in Website Plugins →
+                  </Link>
+                )}
+              </div>
+            )}
           </div>
+
+          {pluginServiceStatus === "STOPPED" && (
+            <Alert
+              type="warning"
+              showIcon
+              className="!rounded-xl"
+              message="Website Plugin Service Stopped"
+              description={
+                <span>
+                  This agent&apos;s website plugin is currently disabled by an administrator and will display an unavailable notice to website visitors.{" "}
+                  <Link href="/dashboard/admin/website-plugins" className="font-semibold underline">
+                    Manage in Admin Portal
+                  </Link>
+                </span>
+              }
+            />
+          )}
 
           
           <div className="relative group rounded-2xl border border-[var(--app-border)] bg-[var(--app-surface-muted)] overflow-hidden">
@@ -921,6 +1028,67 @@ export default function EmbedScriptSection() {
           </div>
         </Flex>
       </Card>
+
+      <Modal
+        open={confirmEmbedModalOpen}
+        onCancel={() => setConfirmEmbedModalOpen(false)}
+        title="Confirm Website Plugin Embedding"
+        footer={[
+          <Button
+            key="cancel"
+            onClick={() => setConfirmEmbedModalOpen(false)}
+            disabled={registeringEmbed}
+          >
+            Cancel
+          </Button>,
+          <Button
+            key="confirm"
+            type="primary"
+            loading={registeringEmbed}
+            onClick={() => handleConfirmAndRegisterEmbed(true)}
+            className="!bg-[#0fb5a1] hover:!bg-[#0a8576] !border-none !font-semibold"
+          >
+            Confirm &amp; Copy Code
+          </Button>,
+        ]}
+      >
+        <div className="space-y-4 pt-2">
+          <Alert
+            type="info"
+            showIcon
+            message={`Highlight & confirm "${agent?.name || "Selected Agent"}" for website deployment`}
+            description="Only confirmed or live website-embedded agents appear in Admin Portal → Website Plugins."
+          />
+
+          <div className="rounded-xl border border-[var(--app-border)] bg-[var(--app-surface-muted)] p-3.5 space-y-2 text-xs">
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--app-text-muted)]">Selected Agent:</span>
+              <span className="font-semibold text-[var(--app-text)]">{agent?.name || "—"}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--app-text-muted)]">Agent ID:</span>
+              <code className="font-mono text-[11px] text-[#0fb5a1]">{agent?.id || "—"}</code>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-[var(--app-text-muted)]">Tenant ID:</span>
+              <code className="font-mono text-[11px] text-[var(--app-text)]">
+                {agentresp?.[0]?.tenant_id || "—"}
+              </code>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[var(--app-text-muted)] mb-1">
+              Target Website URL (optional)
+            </label>
+            <Input
+              placeholder="e.g. https://support.yourcompany.com"
+              value={embedWebsiteUrl}
+              onChange={(e) => setEmbedWebsiteUrl(e.target.value)}
+            />
+          </div>
+        </div>
+      </Modal>
 
       <Modal
         title={

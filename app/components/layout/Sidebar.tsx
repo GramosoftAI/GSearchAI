@@ -13,7 +13,7 @@ import { useTheme } from "../provider/ThemeProvider";
 import ThemeModeSwitch from "../ui/ThemeModeSwitch";
 import { Button} from "antd";
 import { MenuUnfoldOutlined, MenuFoldOutlined } from "@ant-design/icons";
-import { Home, Users,ThumbsUp, CreditCard, Settings, DollarSign, AlertCircle, Shield } from "lucide-react";
+import { Home, Users,ThumbsUp, CreditCard, Settings, DollarSign, AlertCircle, Shield, Globe } from "lucide-react";
 import { useStore } from "../../hooks/useStore";
 
 type MenuItem = {
@@ -37,6 +37,7 @@ export const menuItems: MenuItem[] = [
 export const adminMenuItems = [
   { label: "Overview", icon: Home, path: "/dashboard/admin/overview" },
   { label: "User Management", icon: Users, path: "/dashboard/admin/users" },
+  { label: "Website Plugins", icon: Globe, path: "/dashboard/admin/website-plugins" },
   { label: "Feedback", icon: ThumbsUp, path: "/dashboard/admin/feedback" },
   { label: "Token Usage & Costs", icon: CreditCard, path: "/dashboard/admin/billing" },
   { label: "Global Settings", icon: Settings, path: "/dashboard/admin/settings" },

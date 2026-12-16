@@ -160,7 +160,31 @@ export const endpoints = {
   ADMIN_DELETE_ANNOUNCEMENT: {
     url: "/admin/announcements",
     method: methods.delete,
-  }
+  },
+  ADMIN_WEBSITE_PLUGINS: {
+    url: "/admin/website-plugins",
+    method: methods.get,
+  },
+  ADMIN_WEBSITE_PLUGIN_USAGE: {
+    url: "/admin/website-plugins",
+    method: methods.get,
+  },
+  ADMIN_WEBSITE_PLUGIN_STOP: {
+    url: "/admin/website-plugins",
+    method: methods.post,
+  },
+  ADMIN_WEBSITE_PLUGIN_START: {
+    url: "/admin/website-plugins",
+    method: methods.post,
+  },
+  ADMIN_WEBSITE_PLUGIN_AUDIT_LOGS: {
+    url: "/admin/website-plugins",
+    method: methods.get,
+  },
+  REGISTER_EMBED_PLUGIN: {
+    url: "/embed/configs",
+    method: methods.post,
+  },
 } as const;
 
 export type endpointsType = keyof typeof endpoints;

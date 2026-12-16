@@ -966,6 +966,17 @@ function WidgetContent() {
   const [leadSubmitted, setLeadSubmitted] = useState<boolean>(false);
   const [leadFormValues, setLeadFormValues] = useState<Record<string, string>>({});
   const [submittingLead, setSubmittingLead] = useState<boolean>(false);
+
+  // Website Plugin Service Availability State
+  const DEFAULT_UNAVAILABLE_MESSAGE =
+    "The website application is temporarily unavailable. The administrator has currently disabled this service. Please try again later.";
+  const [isServiceStopped, setIsServiceStopped] = useState<boolean>(false);
+  const [unavailableMessage, setUnavailableMessage] = useState<string>(DEFAULT_UNAVAILABLE_MESSAGE);
+  const [checkingStatus, setCheckingStatus] = useState<boolean>(false);
+  const isServiceStoppedRef = useRef<boolean>(false);
+  useEffect(() => {
+    isServiceStoppedRef.current = isServiceStopped;
+  }, [isServiceStopped]);
   useEffect(() => {
     isTypingRef.current = isTyping;
   }, [isTyping]);
@@ -1771,6 +1782,7 @@ function WidgetContent() {
 
   const connectWs = useCallback(() => {
     if (!agentId || !tenantId || tenantId === "null" || tenantId === "undefined") return;
+    if (isServiceStoppedRef.current) return;
 
     resetStreaming();
 
@@ -1782,9 +1794,24 @@ function WidgetContent() {
       } catch (e) { }
     }
 
+    let storedVToken = "";
+    let storedSessionKey = "";
+    try {
+      storedVToken = window.localStorage.getItem(`grag_vtoken_${tenantId}`) || "";
+      const skKey = `grag_session_key_${agentId}`;
+      storedSessionKey = window.sessionStorage.getItem(skKey) || "";
+      if (!storedSessionKey) {
+        storedSessionKey = `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+        window.sessionStorage.setItem(skKey, storedSessionKey);
+      }
+    } catch { }
+
     const wsHost = (process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:4915").replace(/\/$/, "");
     const wsBaseUrl = wsHost.includes("/api/v1") ? wsHost : `${wsHost}/api/v1`;
-    const wsUrl = `${wsBaseUrl}/embed/chats/${agentId}/ws?tenant_id=${tenantId}`;
+    const qs = new URLSearchParams({ tenant_id: tenantId });
+    if (storedVToken) qs.set("vtoken", storedVToken);
+    if (storedSessionKey) qs.set("session_key", storedSessionKey);
+    const wsUrl = `${wsBaseUrl}/embed/chats/${agentId}/ws?${qs.toString()}`;
     const socket = new WebSocket(wsUrl);
     ws.current = socket;
 
@@ -1833,6 +1860,31 @@ function WidgetContent() {
 
         // Reset inactivity timer on every message chunk received
         startTypingTimeout();
+
+        if (data.type === "session" && data.vtoken) {
+          try {
+            if (tenantId) {
+              window.localStorage.setItem(`grag_vtoken_${tenantId}`, String(data.vtoken));
+            }
+          } catch { }
+          return;
+        }
+
+        if (data.type === "service_unavailable") {
+          resetStreaming();
+          setIsTyping(false);
+          resetTypingTimeout();
+          setIsServiceStopped(true);
+          setUnavailableMessage(data.message || data.detail || DEFAULT_UNAVAILABLE_MESSAGE);
+          setMessages((prev) => {
+            const lastMsg = prev[prev.length - 1];
+            if (lastMsg && lastMsg.role === "assistant" && !lastMsg.content) {
+              return prev.slice(0, -1);
+            }
+            return prev;
+          });
+          return;
+        }
 
         if (data.type === "clarification_needed") {
           resetStreaming();
@@ -1942,9 +1994,14 @@ function WidgetContent() {
       }
     };
 
-    socket.onclose = () => {
+    socket.onclose = (closeEvent) => {
       setWsStatus("closed");
       resetTypingTimeout();
+      if (closeEvent.code === 4003 || isServiceStoppedRef.current) {
+        setIsServiceStopped(true);
+        setIsTyping(false);
+        return;
+      }
       if (isTypingRef.current && !bufferRef.current) {
         const friendlyError = "Something went wrong. Please try again later.";
         setMessages((prev) => {
@@ -1961,6 +2018,10 @@ function WidgetContent() {
     socket.onerror = () => {
       setWsStatus("error");
       resetTypingTimeout();
+      if (isServiceStoppedRef.current) {
+        setIsTyping(false);
+        return;
+      }
       if (isTypingRef.current && !bufferRef.current) {
         const friendlyError = "Something went wrong. Please try again later.";
         setMessages((prev) => {
@@ -1975,8 +2036,69 @@ function WidgetContent() {
     };
   }, [agentId, tenantId, searchParams]);
 
+  const checkServiceAvailability = useCallback(async (connectOnActive = false) => {
+    if (!agentId || !tenantId || tenantId === "null" || tenantId === "undefined") {
+      return true;
+    }
+    setCheckingStatus(true);
+    try {
+      let storedVToken = "";
+      let storedVisitorId = "";
+      let storedSessionKey = "";
+      try {
+        storedVToken = window.localStorage.getItem(`grag_vtoken_${tenantId}`) || "";
+        const vidKey = `grag_visitor_id_${tenantId}`;
+        storedVisitorId = window.localStorage.getItem(vidKey) || "";
+        if (!storedVisitorId) {
+          storedVisitorId = `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          window.localStorage.setItem(vidKey, storedVisitorId);
+        }
+        const skKey = `grag_session_key_${agentId}`;
+        storedSessionKey = window.sessionStorage.getItem(skKey) || "";
+        if (!storedSessionKey) {
+          storedSessionKey = `w_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+          window.sessionStorage.setItem(skKey, storedSessionKey);
+        }
+      } catch { }
+
+      const qs = new URLSearchParams({ tenant_id: tenantId });
+      if (storedVToken) qs.set("vtoken", storedVToken);
+      if (storedVisitorId) qs.set("visitor_id", storedVisitorId);
+      if (storedSessionKey) qs.set("session_key", storedSessionKey);
+      const res = await fetch(`${getApiBaseUrl()}/embed/status/${agentId}?${qs.toString()}`, {
+        cache: "no-store",
+      });
+      if (res.status === 503) {
+        const payload = await res.json().catch(() => ({}));
+        setIsServiceStopped(true);
+        isServiceStoppedRef.current = true;
+        setUnavailableMessage(payload?.message || DEFAULT_UNAVAILABLE_MESSAGE);
+        return false;
+      }
+      const json = await res.json().catch(() => ({}));
+      const statusData = json?.data;
+      if (statusData && statusData.service_status === "STOPPED") {
+        setIsServiceStopped(true);
+        isServiceStoppedRef.current = true;
+        setUnavailableMessage(statusData.unavailable_message || DEFAULT_UNAVAILABLE_MESSAGE);
+        return false;
+      }
+      setIsServiceStopped(false);
+      isServiceStoppedRef.current = false;
+      if (connectOnActive && (!ws.current || ws.current.readyState !== WebSocket.OPEN)) {
+        connectWs();
+      }
+      return true;
+    } catch {
+      if (connectOnActive) connectWs();
+      return true;
+    } finally {
+      setCheckingStatus(false);
+    }
+  }, [agentId, tenantId, connectWs]);
+
   useEffect(() => {
-    connectWs();
+    checkServiceAvailability(true);
     return () => {
       if (ws.current) {
         ws.current.onclose = null;
@@ -1984,7 +2106,7 @@ function WidgetContent() {
         ws.current.close();
       }
     };
-  }, [connectWs]);
+  }, [checkServiceAvailability]);
 
   const handleNewChat = useCallback(() => {
     resetStreaming();
@@ -2325,8 +2447,74 @@ function WidgetContent() {
           </div>
         )}
 
-        {/* Lead Form or Chat Content */}
-        {leadCollection && leadTiming === "pre-chat" && !leadSubmitted ? (
+        {/* Service Unavailable or Lead Form or Chat Content */}
+        {isServiceStopped ? (
+          <div
+            data-testid="widget-service-unavailable"
+            style={{
+              flex: 1,
+              padding: "32px 24px",
+              background: "#f9fafb",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "center",
+              alignItems: "center",
+              textAlign: "center",
+              gap: "14px",
+            }}
+          >
+            <div
+              style={{
+                width: "52px",
+                height: "52px",
+                borderRadius: "14px",
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                color: "#dc2626",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: "22px",
+                fontWeight: 700,
+              }}
+            >
+              !
+            </div>
+            <div style={{ fontSize: "17px", fontWeight: 700, color: "#18181b" }}>
+              Service Temporarily Unavailable
+            </div>
+            <p
+              style={{
+                margin: 0,
+                maxWidth: "320px",
+                fontSize: "14px",
+                lineHeight: "1.6",
+                color: "#52525b",
+              }}
+            >
+              {unavailableMessage}
+            </p>
+            <button
+              type="button"
+              disabled={checkingStatus}
+              onClick={() => checkServiceAvailability(true)}
+              style={{
+                marginTop: "6px",
+                padding: "9px 18px",
+                borderRadius: "8px",
+                border: "none",
+                background: themeColor,
+                color: "#ffffff",
+                fontSize: "13px",
+                fontWeight: 600,
+                cursor: checkingStatus ? "not-allowed" : "pointer",
+                opacity: checkingStatus ? 0.7 : 1,
+              }}
+            >
+              {checkingStatus ? "Checking..." : "Try Again"}
+            </button>
+          </div>
+        ) : leadCollection && leadTiming === "pre-chat" && !leadSubmitted ? (
           <div style={{
             flex: 1,
             padding: "24px",
