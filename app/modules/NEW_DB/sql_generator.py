@@ -34,6 +34,7 @@ class SQLGenerator:
         retrieved_docs: List[Dict[str, Any]],
         target_user: Optional[Dict[str, Any]] = None,
         resolved_users: Optional[List[Dict[str, Any]]] = None,
+        resolved_column_values: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
         shortlist_columns: Optional[List[Dict[str, Any]]] = None,
         matching_metrics: Optional[List[Dict[str, Any]]] = None,
@@ -138,6 +139,20 @@ Rules:
                     f"- `{j.get('source_table')}.{j.get('source_column')}` = "
                     f"`{j.get('target_table')}.{j.get('target_column')}`\n"
                 )
+
+        if resolved_column_values:
+            user_content += "\n\nResolved Column Filter Values (VERIFIED DISTINCT VALUES FROM DATABASE):\n"
+            for cv in resolved_column_values:
+                tbl = cv.get("table", "")
+                col = cv.get("column", "")
+                val = cv.get("value") if cv.get("value") is not None else cv.get("matched_value")
+                orig = cv.get("original_term") or cv.get("user_term") or ""
+                tbl_prefix = f"{tbl}." if tbl else ""
+                orig_note = f" (from user term '{orig}')" if orig else ""
+                user_content += f"- Column `{tbl_prefix}{col}` -> EXACT DB value: '{val}'{orig_note}\n"
+            user_content += (
+                "\nUse the EXACT verified DB value(s) above in the WHERE clause instead of the original misspelled or abbreviated user term.\n"
+            )
 
         user_content += "\nSQL:"
 

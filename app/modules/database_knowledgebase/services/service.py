@@ -8,7 +8,7 @@ import asyncio
 import logging
 import re
 import time
-from typing import Optional, List, Dict, Any, Set
+from typing import Optional, List, Dict, Any, Set, Tuple
 from datetime import datetime
 import uuid
 import sqlglot
@@ -1491,6 +1491,11 @@ class DatabaseKnowledgebaseService:
             # Track resolved column and table alias mappings
             resolved_column_alias_mappings: List[Dict[str, str]] = []
             resolved_table_alias_mappings: List[Dict[str, str]] = []
+            db_column_aliases: Dict[str, Dict[str, List[str]]] = {}
+            try:
+                db_column_aliases = await self.get_column_aliases(kb_id=kb_id)
+            except Exception as ex_col_alias:
+                logger.debug(f"Failed to fetch column aliases: {ex_col_alias}")
 
             # If user explicitly selected tables from interactive prompt
             if selected_tables:
@@ -1550,13 +1555,6 @@ class DatabaseKnowledgebaseService:
                     db_table_aliases = await self.get_table_aliases(kb_id=kb_id)
                 except Exception as ex_alias:
                     logger.debug(f"Failed to fetch table aliases: {ex_alias}")
-
-                # Fetch existing column aliases from database catalog
-                db_column_aliases: Dict[str, Dict[str, List[str]]] = {}
-                try:
-                    db_column_aliases = await self.get_column_aliases(kb_id=kb_id)
-                except Exception as ex_col_alias:
-                    logger.debug(f"Failed to fetch column aliases: {ex_col_alias}")
 
                 # Track resolved column alias mappings: alias_token -> {table, column, alias}
                 resolved_column_alias_mappings: List[Dict[str, str]] = []
@@ -1777,9 +1775,44 @@ class DatabaseKnowledgebaseService:
             disambiguation_notices: List[str] = []
 
             # 1. Pre-resolved entities from prior interactive turn
+            has_pk_resolved = False
             if resolved_entities:
+                from ..semantic.value_alias_store import ValueAliasStore
                 for ent in resolved_entities:
-                    if ent.get("id"):
+                    if not isinstance(ent, dict):
+                        continue
+                    is_col_val = (
+                        ent.get("type") == "column_value"
+                        or (
+                            ent.get("column")
+                            and (ent.get("value") is not None or ent.get("matched_value") is not None)
+                            and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                        )
+                    )
+                    if is_col_val:
+                        resolved_dimension_entities.append(ent)
+                        tbl = ent.get("table", "")
+                        col = ent.get("column", "")
+                        val = ent.get("value") if ent.get("value") is not None else ent.get("matched_value")
+                        orig = ent.get("original_term") or ent.get("user_term") or ""
+                        disambiguation_notices.append(f"Targeting {tbl}.{col} = '{val}'" + (f" (for '{orig}')" if orig else ""))
+                        if orig and tbl and col and val is not None and ent.get("save_to_knowledge", True):
+                            await ValueAliasStore.record_learned_value(
+                                session=self.db,
+                                kb_id=kb_id,
+                                tenant_id=self.tenant_id,
+                                table_name=tbl,
+                                column_name=col,
+                                user_term=orig,
+                                resolved_value=str(val),
+                                source="user_disambiguation",
+                            )
+                            try:
+                                await self.db.commit()
+                            except Exception:
+                                pass
+                    elif ent.get("id"):
+                        has_pk_resolved = True
                         resolved_dimension_entities.append(ent)
                         tbl = ent.get("table", "entity")
                         name_str = ent.get("name") or ent.get("label") or str(ent.get("id"))
@@ -1787,7 +1820,7 @@ class DatabaseKnowledgebaseService:
 
             # 2. Dynamic Schema-Driven Dimension Discovery & Entity Resolution
             config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
-            if not resolved_dimension_entities and canonical_schema:
+            if not has_pk_resolved and canonical_schema:
                 from ..retrieval.grounded_entity_resolver import GroundedEntityResolver
                 try:
                     retrieved_candidate_tables = [d.get("table_name") for d in schema_docs if d.get("table_name")]
@@ -1846,9 +1879,11 @@ class DatabaseKnowledgebaseService:
                                 f"(identical_names={not has_differentiated}, has_specific_code={has_specific_code})"
                             )
 
-                    resolved_dimension_entities = res_outcome.get("resolved_entities", [])
+                    pk_resolved = res_outcome.get("resolved_entities", []) or []
+                    if pk_resolved:
+                        resolved_dimension_entities.extend(pk_resolved)
                     disambiguation_notices.extend(res_outcome.get("notices", []))
-                    for ent in resolved_dimension_entities:
+                    for ent in pk_resolved:
                         logger.info(f"[GROUNDED_PIPELINE] Dynamically resolved entity: {ent['table']}.{ent['column']}={ent['id']} ('{ent.get('name')}')")
                 except DisambiguationRequiredError:
                     raise
@@ -1862,7 +1897,7 @@ class DatabaseKnowledgebaseService:
                     status="in_progress",
                     data={
                         "resolved_entities": [
-                            {"table": e.get("table"), "id": e.get("id"), "name": e.get("name"), "role": e.get("role")}
+                            {"table": e.get("table"), "id": e.get("id"), "name": e.get("name") or e.get("value"), "role": e.get("role")}
                             for e in resolved_dimension_entities
                         ],
                         "notices": disambiguation_notices,
@@ -2312,6 +2347,120 @@ class DatabaseKnowledgebaseService:
             except Exception as val_err:
                 logger.debug(f"[GROUNDED_PIPELINE] Value resolution notice: {val_err}")
 
+            # Pre-SQL Column-Scoped Value Resolution (Hybrid ILIKE 3-to-max + pg_trgm + KB Knowledge Cache)
+            try:
+                from ..semantic.value_resolver import resolve_column_values_with_disambiguation
+                from ..execution.connection_helper import connect_to_database
+                from ..execution.transaction import TransactionManager
+
+                _probe_table_cols: Dict[str, List[str]] = {}
+                _probe_col_types: Dict[str, Dict[str, str]] = {}
+                for doc in docs_for_sql[:4]:
+                    doc_tbl = doc.get("table_name")
+                    if not doc_tbl:
+                        continue
+                    d_cols = list(doc.get("column_names") or [])
+                    if not d_cols and doc.get("text"):
+                        parsed_cols = re.findall(r"^\|\s*([a-zA-Z0-9_]+)\s*\|", doc.get("text", ""), re.MULTILINE)
+                        d_cols = [c for c in parsed_cols if c.lower() not in ("column", "column_name", "name", "---")]
+                    if d_cols:
+                        _probe_table_cols[doc_tbl] = d_cols
+                    if canonical_schema:
+                        t_obj = canonical_schema.get_table(doc_tbl) or canonical_schema.get_table(doc_tbl.split(".")[-1])
+                        if t_obj:
+                            _probe_col_types[doc_tbl] = {
+                                c_name: (getattr(c_obj, "raw_data_type", None) or str(getattr(c_obj, "data_type", "")))
+                                for c_name, c_obj in t_obj.columns.items()
+                            }
+
+                if _probe_table_cols:
+                    _probe_conn_holder: Dict[str, Any] = {"conn": None}
+
+                    async def _readonly_probe_query(sql_str: str) -> List[Dict[str, Any]]:
+                        if _probe_conn_holder["conn"] is None:
+                            _probe_conn_holder["conn"] = await connect_to_database(
+                                db_config=config,
+                                timeout_seconds=5.0,
+                                statement_timeout_ms=4000,
+                                read_only=True,
+                                tenant_id=str(self.tenant_id),
+                            )
+                        recs = await TransactionManager.execute_in_readonly_transaction(
+                            conn=_probe_conn_holder["conn"],
+                            sql=sql_str,
+                            args=[],
+                            timeout_seconds=4.0,
+                            dialect=effective_dialect,
+                            tenant_id=str(self.tenant_id),
+                        )
+                        out_rows: List[Dict[str, Any]] = []
+                        for r in recs or []:
+                            if isinstance(r, dict):
+                                out_rows.append(r)
+                            else:
+                                try:
+                                    out_rows.append(dict(r))
+                                except Exception:
+                                    out_rows.append({"val": r[0] if r else None})
+                        return out_rows
+
+                    combined_pre_resolved = list(resolved_entities or [])
+                    for vf in (resolved_value_filters or []):
+                        if isinstance(vf, dict) and vf.get("column_name") and vf.get("stored_value") is not None:
+                            combined_pre_resolved.append({
+                                "type": "column_value",
+                                "table": vf.get("table_name"),
+                                "column": vf.get("column_name"),
+                                "value": vf.get("stored_value"),
+                                "original_term": vf.get("literal"),
+                            })
+
+                    try:
+                        val_outcome = await resolve_column_values_with_disambiguation(
+                            kb_id=kb_id,
+                            user_query=user_query,
+                            table_columns=_probe_table_cols,
+                            dialect=effective_dialect,
+                            query_fn=_readonly_probe_query,
+                            app_session=self.db,
+                            tenant_id=self.tenant_id,
+                            column_aliases=db_column_aliases if db_column_aliases else None,
+                            column_types=_probe_col_types if _probe_col_types else None,
+                            pre_resolved_entities=combined_pre_resolved or None,
+                        )
+                    finally:
+                        if _probe_conn_holder["conn"] is not None:
+                            try:
+                                _c = _probe_conn_holder["conn"]
+                                if hasattr(_c, "close"):
+                                    res_close = _c.close()
+                                    if asyncio.iscoroutine(res_close):
+                                        await res_close
+                            except Exception:
+                                pass
+
+                    if val_outcome.get("disambiguation"):
+                        disambig = val_outcome["disambiguation"]
+                        raise DisambiguationRequiredError(
+                            message=disambig["message"],
+                            options=disambig["options"],
+                            entity_type="column_value",
+                            disambiguation_context={
+                                "original_term": disambig.get("original_term"),
+                                "table": disambig.get("table"),
+                                "column": disambig.get("column"),
+                            },
+                        )
+
+                    if val_outcome.get("resolved_values"):
+                        resolved_dimension_entities = list(resolved_dimension_entities or []) + val_outcome["resolved_values"]
+                    if val_outcome.get("notices"):
+                        disambiguation_notices.extend(val_outcome["notices"])
+            except DisambiguationRequiredError:
+                raise
+            except Exception as _vr_err:
+                logger.debug(f"[VALUE_RESOLVER] Skipped pre-SQL value resolution: {_vr_err}")
+
             # Dynamic Schema-Aware Query Enrichment (Rewrites ambiguous/informal questions using actual schema)
             from ..sql_generator.query_enricher import DynamicQueryEnricher
             enriched_user_query = await DynamicQueryEnricher.enrich_query(
@@ -2320,6 +2469,7 @@ class DatabaseKnowledgebaseService:
                 selected_tables=effective_selected_tables,
                 resolved_entities=resolved_dimension_entities,
                 table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
             )
 
             candidate_sql_raw = await GroundedSQLGenerator.generate_sql(
@@ -2343,6 +2493,21 @@ class DatabaseKnowledgebaseService:
                 resolved_numbers=resolved_numbers,
             )
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
+
+            # Quote unquoted table names that contain spaces (e.g., `tabDynamic Link`) before sqlglot parsing
+            _all_known_tables = list(effective_selected_tables or []) + [
+                str(d.get("table_name")) for d in (docs_for_sql or []) if d.get("table_name")
+            ]
+            if candidate_sql_raw and _all_known_tables:
+                _q_char = "`" if "mysql" in (effective_dialect or "").lower() or "mariadb" in (effective_dialect or "").lower() else '"'
+                for _tbl in set(_all_known_tables):
+                    if " " in _tbl:
+                        _escaped_tbl = re.escape(_tbl)
+                        candidate_sql_raw = re.sub(
+                            rf"(?<![`\"'\w]){_escaped_tbl}(?![`\"'\w])",
+                            f"{_q_char}{_tbl}{_q_char}",
+                            candidate_sql_raw,
+                        )
 
             if event_sink:
                 await event_sink.emit(
@@ -3733,6 +3898,21 @@ class DatabaseKnowledgebaseService:
                 audit_context=audit_ctx,
             )
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
+
+            # Quote unquoted table names that contain spaces (e.g., `tabDynamic Link`) before sqlglot parsing
+            _all_known_tables = list(effective_selected_tables or []) + [
+                str(d.get("table_name")) for d in (docs_for_sql or []) if d.get("table_name")
+            ]
+            if candidate_sql_raw and _all_known_tables:
+                _q_char = "`" if "mysql" in (effective_dialect or "").lower() or "mariadb" in (effective_dialect or "").lower() else '"'
+                for _tbl in set(_all_known_tables):
+                    if " " in _tbl:
+                        _escaped_tbl = re.escape(_tbl)
+                        candidate_sql_raw = re.sub(
+                            rf"(?<![`\"'\w]){_escaped_tbl}(?![`\"'\w])",
+                            f"{_q_char}{_tbl}{_q_char}",
+                            candidate_sql_raw,
+                        )
             tracer.record_sql_generation(
                 candidate_sql=candidate_sql.parameterized.parameterized_sql,
                 parameters=candidate_sql.parameterized.parameters,
@@ -4338,6 +4518,7 @@ class DatabaseKnowledgebaseService:
                         "candidate_tables": getattr(disambig_err, "candidate_tables", []),
                         "all_tables": getattr(disambig_err, "all_tables", []),
                         "table_aliases": getattr(disambig_err, "table_aliases", {}),
+                        "disambiguation_context": getattr(disambig_err, "disambiguation_context", {}),
                         "correlation_id": tracer.request_id or query_id,
                     },
                 )
@@ -4956,7 +5137,10 @@ class DatabaseKnowledgebaseService:
             for col in tbl["columns"]:
                 c_n = col["name"]
                 rec = existing_records.get((t_n.lower(), c_n.lower()))
+                syns_val = (rec.aliases if (rec and isinstance(rec.aliases, list)) else []) or []
                 status_val = (rec.status if rec else None) or "needs_review"
+                if status_val == "needs_review" and syns_val:
+                    status_val = "verified"
                 item = {
                     "table_name": t_n,
                     "column_name": c_n,
@@ -4968,9 +5152,9 @@ class DatabaseKnowledgebaseService:
                     "distinct_count": rec.distinct_count if rec else None,
                     "sample_values": (rec.sample_values if (rec and isinstance(rec.sample_values, list)) else col.get("sample_values")) or [],
                     "is_sensitive": bool(rec.is_sensitive if rec else False),
-                    "business_name": rec.business_name if rec else None,
+                    "business_name": (rec.business_name if (rec and rec.business_name) else (syns_val[0] if syns_val else None)),
                     "description": (rec.description if rec else None) or col.get("description"),
-                    "synonyms": (rec.aliases if (rec and isinstance(rec.aliases, list)) else []) or [],
+                    "synonyms": syns_val,
                     "status": status_val,
                     "verified_at": rec.verified_at.isoformat() if (rec and rec.verified_at) else None,
                 }
@@ -5061,6 +5245,7 @@ class DatabaseKnowledgebaseService:
 
         tenant_uuid = uuid.UUID(str(self.tenant_id))
         drafted_count = 0
+        ai_added_map: Dict[Tuple[str, str], List[str]] = {}
         for tbl_n, cols in tables_dict.items():
             target_cols = [
                 c for c in cols
@@ -5079,7 +5264,12 @@ class DatabaseKnowledgebaseService:
                 if not d:
                     continue
                 existing_syns = [str(s).strip() for s in (c.get("synonyms") or []) if str(s).strip()]
-                merged_syns = list(dict.fromkeys(existing_syns + (d.get("synonyms") or [])))
+                existing_lower = {s.lower() for s in existing_syns}
+                drafted_syns = [str(s).strip() for s in (d.get("synonyms") or []) if str(s).strip()]
+                ai_added = [s for s in drafted_syns if s.lower() not in existing_lower]
+                if ai_added:
+                    ai_added_map[(tbl_n.lower(), c["column_name"].lower())] = ai_added
+                merged_syns = list(dict.fromkeys(existing_syns + drafted_syns))
                 new_status = "verified" if (c.get("status") == "verified" and not overwrite_verified) else "ai_draft"
 
                 stmt = pg_insert(KBColumnAlias).values(
@@ -5120,6 +5310,9 @@ class DatabaseKnowledgebaseService:
             table_name=table_name,
         )
         updated_view = await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
+        for tbl_n, cols in updated_view.get("tables", {}).items():
+            for col_item in cols:
+                col_item["ai_added"] = ai_added_map.get((tbl_n.lower(), col_item["column_name"].lower()), [])
         return {
             "success": True,
             "drafted_count": drafted_count,

@@ -269,6 +269,7 @@ Respond with ONLY the JSON array (no markdown code blocks, no explanations):"""
         selected_tables: Optional[List[str]] = None,
         resolved_entities: Optional[List[Dict[str, Any]]] = None,
         table_alias_mappings: Optional[List[Dict[str, str]]] = None,
+        column_alias_mappings: Optional[List[Dict[str, str]]] = None,
         model: Optional[str] = None,
     ) -> str:
         """
@@ -337,6 +338,64 @@ Respond with ONLY the JSON array (no markdown code blocks, no explanations):"""
                     "3. The user simply used the alias word to indicate which table to query.\n"
                 )
 
+        col_alias_notice = ""
+        if column_alias_mappings:
+            col_alias_lines = []
+            for m in column_alias_mappings:
+                if isinstance(m, dict):
+                    a_name = m.get("alias", "")
+                    t_name = m.get("table", "")
+                    c_name = m.get("column", "")
+                    if a_name and t_name and c_name:
+                        col_alias_lines.append(f"- '{a_name}' is an alternative name (alias) for column `{t_name}.{c_name}`")
+            if col_alias_lines:
+                col_alias_notice = (
+                    "\nCRITICAL COLUMN ALIAS INSTRUCTION:\n"
+                    "The following words/phrases in the user question are user-configured ALTERNATIVE NAMES for specific columns:\n"
+                    + "\n".join(col_alias_lines) + "\n"
+                    "Rules for column aliases:\n"
+                    "1. You MUST map each alias directly to its assigned column (e.g. if 'gain' -> `Month_Wise_Growth.growth_pct`, select/use `growth_pct` directly).\n"
+                    "2. NEVER reinterpret a mapped column alias as a calculated formula or subtraction (e.g. do NOT replace 'gain' with `sales - target` when 'gain' maps to `growth_pct`).\n"
+                    "3. NEVER use the alias word itself as a WHERE filter value.\n"
+                )
+
+        resolved_val_notice = ""
+        query_for_enricher = user_query
+        if resolved_entities:
+            val_lines = []
+            for ent in resolved_entities:
+                if not isinstance(ent, dict):
+                    continue
+                is_col_val = (
+                    ent.get("type") == "column_value"
+                    or (ent.get("column") and (ent.get("value") is not None or ent.get("matched_value") is not None) and not ent.get("id"))
+                )
+                if is_col_val:
+                    tbl = ent.get("table", "")
+                    col = ent.get("column", "")
+                    orig = ent.get("original_term") or ent.get("user_term") or ""
+                    val = ent.get("value") if ent.get("value") is not None else ent.get("matched_value")
+                    if col and val is not None:
+                        val_str = str(val)
+                        if orig and re.search(rf"\b{re.escape(orig)}\b", query_for_enricher, re.IGNORECASE):
+                            query_for_enricher = re.sub(
+                                rf"\b{re.escape(orig)}\b",
+                                f"'{val_str}'",
+                                query_for_enricher,
+                                flags=re.IGNORECASE,
+                            )
+                        orig_desc = f" (replacing '{orig}')" if orig else ""
+                        tbl_prefix = f"{tbl}." if tbl else ""
+                        val_lines.append(
+                            f"- Exact database value for `{tbl_prefix}{col}` is '{val_str}'{orig_desc}. You MUST copy '{val_str}' verbatim and NEVER expand/change it (e.g. keep 'Nov-27' as 'Nov-27', NOT 'November')."
+                        )
+            if val_lines:
+                resolved_val_notice = (
+                    "\nCRITICAL RESOLVED COLUMN VALUES (VERIFIED AGAINST DATABASE):\n"
+                    + "\n".join(val_lines)
+                    + "\n"
+                )
+
         prompt = f"""You are a dynamic schema-grounded query enricher for relational databases.
 Users often ask vague, informal, or conversational questions (e.g., "list all duplicate name", "show pending items", "best recent customers").
 Your task is to enrich and clarify the user's question into an explicit, unambiguous natural language instruction that maps directly to the actual database schema.
@@ -350,15 +409,19 @@ Rules:
    - "budget available in 0 / budget is 0 / count = 0 / zero amount" -> filter using numeric comparison on the amount/budget column (e.g. "where the `budget` is 0" or "where `balance` is 0"). NEVER write "where budgeted is false"!
    - "budgetcode / project code / category name / foreign entity code or name" -> Columns ending in `_id` (e.g. `budget_id`, `project_id`) are foreign keys referencing parent table `id`s, NOT business codes! When the user specifies a code or name for a referenced entity (e.g. "budgetcode 5010172804"), specify joining the child table to the parent table on the foreign key (`cm_budget_requests.budget_id = cm_budgets.id`) and filtering on the parent table's `code` column (`cm_budgets.code` is "5010172804"). NEVER write "where budget_id is '5010172804'"!
    - "list all duplicate name" -> select the name column and count, grouped by the name column having count > 1 (do NOT ask for a single aggregate count if user asked to "list all").
-3. PRESERVE INTENT: Do not change what the user wants to know; only make it crystal clear, referencing the exact table and column names.
+   - "how much <metric> / total <metric>" (e.g. "how much sales") -> explicitly identify the matching numeric/metric columns from the schema (such as sales, actual, achieved, revenue, amount, value, growth columns) and specify computing SUM / totals of those metric columns rather than retrieving all columns.
+   - "which <entity/dimension> has/is highest/most/top/lowest <metric>" (e.g. "which product line is highest sales") -> specify grouping by that entity/dimension column (e.g. `product_name`), calculating `SUM(<metric_col>)` ignoring NULLs, returning BOTH the dimension column and the aggregated total metric, and ordering by the aggregated total descending (or ascending for lowest) with NULLs excluded/last.
+3. PRESERVE INTENT & EXACT USER/RESOLVED LITERALS: Do not change what the user wants to know; only make it crystal clear, referencing the exact table and column names. NEVER expand or alter abbreviated/resolved filter values or codes (e.g., keep `'Nov-27'` as `'Nov-27'`, NOT `'November'`; keep `'apr'` as `'apr'`, NOT `'April'`; keep `'045AIR'` as `'045AIR'`).
 4. Keep the enriched query concise (1-3 sentences). Return ONLY the enriched question without explanations or code fences.
 
 {selected_notice}
 {alias_notice}
+{col_alias_notice}
+{resolved_val_notice}
 Available Database Schema:
 {schema_context}
 
-Original User Question: "{user_query}"
+Original User Question: "{query_for_enricher}"
 
 Enriched Schema-Grounded Question:"""
 

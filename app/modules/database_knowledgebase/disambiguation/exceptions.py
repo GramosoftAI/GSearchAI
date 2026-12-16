@@ -14,6 +14,7 @@ class DisambiguationRequiredError(Exception):
         all_tables: Optional[List[str]] = None,
         table_aliases: Optional[Dict[str, List[str]]] = None,
         matched_term: Optional[str] = None,
+        disambiguation_context: Optional[Dict[str, Any]] = None,
     ):
         self.message = message
         self.options = options
@@ -22,5 +23,6 @@ class DisambiguationRequiredError(Exception):
         self.all_tables = all_tables or []
         self.table_aliases = table_aliases or {}
         self.matched_term = matched_term
+        self.disambiguation_context = disambiguation_context or {}
         super().__init__(self.message)
 

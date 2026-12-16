@@ -327,11 +327,12 @@ class NewDBService:
         top_k: int = 6,
         model: Optional[str] = None,
         resolved_entities: Optional[List[Dict[str, Any]]] = None,
+        selected_tables: Optional[List[str]] = None,
     ) -> QueryResponse:
         """
         GROUNDED QUERY PIPELINE:
         1. Retrieve top-K table Markdown cheat sheets via pgvector cosine distance.
-        2. Resolve live concrete entities (e.g. Arun -> User ID 113).
+        2. Resolve live concrete entities (e.g. Arun -> User ID 113) + column distinct values.
         3. Generate grounded PostgreSQL via DeepSeek / OpenAI.
         4. Validate read-only AST safety via sqlglot.
         5. Execute query on client database with statement timeout and Zero-Row recovery.
@@ -348,26 +349,95 @@ class NewDBService:
             top_k=top_k,
         )
 
+        if selected_tables:
+            sel_set = {t.split(".")[-1].strip().lower() for t in selected_tables if t and t.strip()}
+            if sel_set:
+                matched_docs = [
+                    d for d in (retrieved_docs or [])
+                    if d.get("table_name", "").split(".")[-1].lower() in sel_set
+                ]
+                found_names = {d.get("table_name", "").split(".")[-1].lower() for d in matched_docs}
+                for missing_t in sel_set - found_names:
+                    emb_stmt = select(
+                        DatabaseSchemaEmbedding.entity_key,
+                        DatabaseSchemaEmbedding.document_text,
+                        DatabaseSchemaEmbedding.metadata_json,
+                    ).where(
+                        DatabaseSchemaEmbedding.tenant_id == self.tenant_id,
+                        DatabaseSchemaEmbedding.db_knowledgebase_id == kb_id,
+                        DatabaseSchemaEmbedding.entity_type == "table_doc",
+                        DatabaseSchemaEmbedding.entity_key.ilike(f"%{missing_t}%"),
+                    ).limit(1)
+                    emb_row = (await self.db.execute(emb_stmt)).first()
+                    if emb_row:
+                        meta = emb_row.metadata_json or {}
+                        matched_docs.append({
+                            "source": meta.get("source", f"{emb_row.entity_key}.md"),
+                            "title": meta.get("title", emb_row.entity_key),
+                            "text": emb_row.document_text,
+                            "score": 1.0,
+                            "table_name": meta.get("table_name", missing_t),
+                            "schema_name": meta.get("schema_name", "public"),
+                            "column_names": meta.get("column_names", []),
+                        })
+                if matched_docs:
+                    retrieved_docs = matched_docs
+
         if not retrieved_docs:
             raise ValueError("No schema context found. Please run sync on this database first.")
 
         candidate_table_names = [d.get("table_name", "") for d in retrieved_docs]
 
-        # 2. Dynamic Entity Resolution (User identification)
+        # 2. Dynamic Entity & Column-Value Resolution
         resolved_users_list: List[Dict[str, Any]] = []
+        resolved_col_values: List[Dict[str, Any]] = []
         disambiguation_notice = None
         disambig_options = None
+        disambig_entity_type = None
+        disambig_context = None
 
         if resolved_entities:
+            from app.modules.database_knowledgebase.semantic.value_alias_store import ValueAliasStore
             for ent in resolved_entities:
-                if ent.get("id"):
+                if not isinstance(ent, dict):
+                    continue
+                is_col_val = (
+                    ent.get("type") == "column_value"
+                    or (
+                        ent.get("column")
+                        and (ent.get("value") is not None or ent.get("matched_value") is not None)
+                        and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                    )
+                )
+                if is_col_val:
+                    resolved_col_values.append(ent)
+                    tbl = ent.get("table", "")
+                    col = ent.get("column", "")
+                    val = ent.get("value") if ent.get("value") is not None else ent.get("matched_value")
+                    orig = ent.get("original_term") or ent.get("user_term") or ""
+                    if orig and tbl and col and val is not None and ent.get("save_to_knowledge", True):
+                        await ValueAliasStore.record_learned_value(
+                            session=self.db,
+                            kb_id=kb_id,
+                            tenant_id=self.tenant_id,
+                            table_name=tbl,
+                            column_name=col,
+                            user_term=orig,
+                            resolved_value=str(val),
+                            source="user_disambiguation",
+                        )
+                        try:
+                            await self.db.commit()
+                        except Exception:
+                            pass
+                elif ent.get("id"):
                     resolved_users_list.append({
                         "id": ent.get("id"),
                         "name": ent.get("name") or ent.get("label"),
                         "role": ent.get("role"),
                         "suggested_columns": ent.get("suggested_columns", ["user_id", "author_id", "assigned_to_id"]),
                     })
-        else:
+        if not resolved_users_list:
             try:
                 users = await EntityResolver.get_all_users(config)
                 resolution_res = EntityResolver.resolve_all_user_entities(user_query, users)
@@ -383,6 +453,7 @@ class NewDBService:
                         for c in first_amb.get("candidates", [])[:8]
                     ]
                     disambiguation_notice = f"Found multiple matching users for '{first_amb.get('matched_term')}'"
+                    disambig_entity_type = "user"
                 else:
                     resolved_users_list = resolution_res.get("resolved_users", [])
                     if resolution_res.get("notices"):
@@ -424,6 +495,7 @@ class NewDBService:
                         execution_time_ms=0.0,
                         candidate_tables=candidate_table_names,
                         disambiguation_notice=amb["message"],
+                        disambiguation_entity_type="column",
                         disambiguation_options=[
                             {
                                 "id": f"{c['table_name']}.{c['column_name']}",
@@ -462,11 +534,87 @@ class NewDBService:
         except Exception as col_res_err:
             logger.debug(f"[NEW_DB] Column resolution skipped: {col_res_err}")
 
+        # 2b. Column-Scoped Distinct Value Resolution (Hybrid ILIKE 3-to-max + pg_trgm + KB Cache)
+        if not disambig_options:
+            try:
+                import re as _re
+                from app.modules.database_knowledgebase.semantic.value_resolver import resolve_column_values_with_disambiguation
+                from app.modules.database_knowledgebase.models.column_alias import KBColumnAlias
+
+                probe_table_cols: Dict[str, List[str]] = {}
+                for d in retrieved_docs[:4]:
+                    t_n = d.get("table_name")
+                    if not t_n:
+                        continue
+                    cols = list(d.get("column_names") or [])
+                    if not cols and d.get("text"):
+                        parsed_cols = _re.findall(r"^\|\s*([a-zA-Z0-9_]+)\s*\|", d.get("text", ""), _re.MULTILINE)
+                        cols = [c for c in parsed_cols if c.lower() not in ("column", "column_name", "name", "---")]
+                    if cols:
+                        probe_table_cols[t_n] = cols
+
+                col_aliases_map: Dict[str, Dict[str, List[str]]] = {}
+                try:
+                    ca_stmt = select(KBColumnAlias).where(KBColumnAlias.db_knowledgebase_id == kb_id)
+                    ca_rows = (await self.db.execute(ca_stmt)).scalars().all()
+                    for ca in ca_rows:
+                        col_aliases_map.setdefault(ca.table_name, {})[ca.column_name] = ca.aliases if isinstance(ca.aliases, list) else []
+                except Exception:
+                    pass
+
+                db_type_str = getattr(config.db_type, "value", str(config.db_type or "postgresql")).lower()
+
+                async def _newdb_probe_query(sql_str: str) -> List[Dict[str, Any]]:
+                    rows, _, _, _ = await DatabaseConnector.execute_readonly_query(
+                        config=config,
+                        sql=sql_str,
+                        timeout_seconds=5.0,
+                        max_rows=100,
+                    )
+                    return rows or []
+
+                val_outcome = await resolve_column_values_with_disambiguation(
+                    kb_id=kb_id,
+                    user_query=user_query,
+                    table_columns=probe_table_cols,
+                    dialect=db_type_str,
+                    query_fn=_newdb_probe_query,
+                    app_session=self.db,
+                    tenant_id=self.tenant_id,
+                    column_aliases=col_aliases_map if col_aliases_map else None,
+                    pre_resolved_entities=resolved_entities,
+                )
+                if val_outcome.get("disambiguation"):
+                    disambig = val_outcome["disambiguation"]
+                    return QueryResponse(
+                        success=False,
+                        query=user_query,
+                        answer=disambig["message"],
+                        sql="",
+                        candidate_tables=candidate_table_names,
+                        disambiguation_notice=disambig["message"],
+                        disambiguation_options=disambig["options"],
+                        disambiguation_entity_type="column_value",
+                        disambiguation_context={
+                            "original_term": disambig.get("original_term"),
+                            "table": disambig.get("table"),
+                            "column": disambig.get("column"),
+                        },
+                    )
+                if val_outcome.get("resolved_values"):
+                    resolved_col_values.extend(val_outcome["resolved_values"])
+                if val_outcome.get("notices"):
+                    joined = "; ".join(val_outcome["notices"])
+                    disambiguation_notice = f"{disambiguation_notice} | {joined}" if disambiguation_notice else joined
+            except Exception as vr_exc:
+                logger.debug(f"[NEW_DB] Column value resolution skipped: {vr_exc}")
+
         # 3. Grounded SQL Generation
         generated_sql_raw = await SQLGenerator.generate_sql(
             question=user_query,
             retrieved_docs=retrieved_docs,
             resolved_users=resolved_users_list,
+            resolved_column_values=resolved_col_values if resolved_col_values else None,
             model=model,
             shortlist_columns=shortlist_columns_dicts,
             matching_metrics=matching_metrics_dicts,
@@ -539,6 +687,8 @@ class NewDBService:
             candidate_tables=candidate_table_names,
             disambiguation_notice=disambiguation_notice,
             disambiguation_options=disambig_options,
+            disambiguation_entity_type=disambig_entity_type,
+            disambiguation_context=disambig_context,
         )
 
     async def get_table_docs(self, kb_id: uuid.UUID, table_name: Optional[str] = None) -> List[Dict[str, Any]]:

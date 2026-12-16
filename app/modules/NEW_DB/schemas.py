@@ -144,3 +144,5 @@ class QueryResponse(BaseModel):
     candidate_tables: List[str] = []
     disambiguation_notice: Optional[str] = None
     disambiguation_options: Optional[List[Dict[str, Any]]] = None
+    disambiguation_entity_type: Optional[str] = None
+    disambiguation_context: Optional[Dict[str, Any]] = None

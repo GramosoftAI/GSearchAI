@@ -378,6 +378,7 @@ async def init_rls_policies():
         "db_duckdb_tables",
         "k2b_semantic_metrics",
         "k2b_unmatched_terms",
+        "k2b_value_aliases",
         "user_profiles",
     ]
 
@@ -646,6 +647,7 @@ async def verify_rls_enabled():
         "db_duckdb_tables",
         "k2b_semantic_metrics",
         "k2b_unmatched_terms",
+        "k2b_value_aliases",
         "user_profiles",
     ]
 

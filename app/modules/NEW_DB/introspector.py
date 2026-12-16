@@ -34,7 +34,14 @@ class SchemaIntrospector:
         from app.modules.database_knowledgebase.connectors.factory import ConnectorFactory
         from pydantic import SecretStr
 
-        schemas_filter = config.schemas or (["dbo"] if config.db_type == DatabaseType.SQLSERVER else ["public"])
+        if config.schemas:
+            schemas_filter = config.schemas
+        elif config.db_type == DatabaseType.SQLSERVER:
+            schemas_filter = ["dbo"]
+        elif config.db_type in (DatabaseType.MARIADB, DatabaseType.MYSQL):
+            schemas_filter = [config.database_name]
+        else:
+            schemas_filter = ["public"]
         core_config = CoreDBConfig(
             db_type=CoreDBType(config.db_type.value),
             host=config.host,

@@ -61,10 +61,17 @@ class GroundedSQLGenerator:
         system_prompt = f"""You generate accurate {db_name} SELECT queries for a database question.
 Rules:
 1. Use only tables and columns explicitly present in the supplied schema context. NEVER invent or hallucinate table names or columns.
+   - In PostgreSQL, if any table or column name contains uppercase letters or spaces (e.g., `Month_Wise_Growth`), you MUST wrap that identifier in double quotes (e.g., `public."Month_Wise_Growth"`).
 2. Strictly check the Columns table of each schema document. Always use the exact column names present in the schema.
    - If a table does not have a single 'name' column but has split name columns (e.g., 'firstname'/'lastname' or 'first_name'/'last_name'), project CONCAT(first, ' ', last) or the username/login column. Never invent a 'name' column if it does not appear in the Columns table.
    - Only join tables along valid foreign key paths and bridge tables present in the schema context. NEVER invent direct joins between unrelated tables (e.g., `types.id = projects.id`) or invent columns like `p.creator_id`. Always join through intermediate fact/transaction tables (e.g. `work_packages`) that contain foreign keys to both tables.
-3. INCLUDE DESCRIPTIVE COLUMNS: When querying records for details, status, or progress, always project meaningful human-readable columns (e.g., name, subject, title, description, status, dates, assignees) alongside IDs so the answer can be clearly understood.
+3. INCLUDE DESCRIPTIVE COLUMNS & METRIC AGGREGATIONS:
+   - When querying records for details, status, or progress, always project meaningful human-readable columns (e.g., name, subject, title, description, status, dates, assignees) alongside IDs so the answer can be clearly understood.
+   - METRIC / "HOW MUCH" / "TOTAL" QUERIES (CRITICAL): When the user asks "how much <metric>", "total <metric>", or "what is <metric>" (e.g. "how much sales"), NEVER default to `SELECT *`! Inspect the table's numeric/metric columns (including columns whose name, comment, or column alias relates to `<metric>`, such as sales, actual, achieved, amount, revenue, value, quantity) and project `SUM(<metric_col>)` (or the relevant metric columns alongside grouping/dimension columns).
+   - RANKED AGGREGATIONS ("WHICH <ENTITY> HAS HIGHEST/MOST/TOP/LOWEST <METRIC>") (CRITICAL):
+     * Tables often have multiple rows per entity (e.g. one row per month/transaction for each product or branch). NEVER rank unaggregated single rows with `ORDER BY raw_metric_col DESC LIMIT 1` when the user asks which `<entity>` (product, branch, customer, etc.) has the highest/lowest/most `<metric>`!
+     * You MUST `GROUP BY` the entity column, aggregate with `SUM(<metric_col>)` (filtering `WHERE <metric_col> IS NOT NULL` or `HAVING SUM(<metric_col>) IS NOT NULL`), and **ALWAYS project BOTH the entity column AND the aggregated total** (e.g., `SELECT product_name, SUM(fy_2026_27_sales_inr) AS total_sales ... GROUP BY product_name ORDER BY total_sales DESC NULLS LAST LIMIT 1`).
+     * **POSTGRESQL NULLS ORDERING (CRITICAL):** In PostgreSQL, `ORDER BY col DESC` puts `NULL` values FIRST! Always include `NULLS LAST` on `ORDER BY ... DESC` (and `WHERE metric_col IS NOT NULL` when ranking) so `NULL` rows never win `LIMIT 1`!
 4. BOOLEAN OPERATOR PRECEDENCE (MANDATORY): When combining OR conditions with AND in a WHERE clause, you MUST wrap all OR conditions in parentheses!
    Example: WHERE (col1 {like_op} '%term%' OR col2 {like_op} '%term%') AND date_col = '2026-10-16'
    Never omit parentheses around the OR group, as AND binds tighter than OR.
@@ -118,13 +125,15 @@ Rules:
    - The status column values are typically single states like `'pending'`, `'open'`, `'approved'`, `'closed'`, or `'completed'`.
    - NEVER combine the entity noun with the status value into the filter (e.g. NEVER do `WHERE status = 'request pending'` or `WHERE status = 'task open'`).
    - Use the exact identified filter from the Structured Schema-Aware Interpretation (e.g., `WHERE status ILIKE 'pending'`).
-15. MANDATORY CASE-INSENSITIVE STRING MATCHING (USE ILIKE WITH WILDCARDS):
-   - In PostgreSQL, `=` is strictly case-sensitive. If the database stores lowercase, mixed case, suffixes, or year prefixes (e.g. 'Completed', 'FY 2026', 'capex'), exact `= '...'` or exact `ILIKE 'word'` will fail and return 0 rows!
-   - You MUST ALWAYS use `ILIKE` for all string/text/varchar value checks, statuses, categories, stages, types, names, codes, financial years, and literal filters.
-   - ALWAYS wrap text/category/status/stage filters and year strings in wildcards (`%<value>%`) to accommodate tense differences (e.g. 'complete' vs 'Completed'), prefix years ('FY 2025-2026' vs '2026'), and whitespace:
-     * CORRECT: WHERE stage ILIKE '%complete%' AND capex_revex ILIKE '%capex%' AND finance_year ILIKE '%2026%'
-     * WRONG:   WHERE stage = 'complete' OR stage ILIKE 'complete' (fails to match 'Completed'!)
-   - For numeric IDs (e.g. `id = 123`) and booleans (`active = TRUE`), use `=`. But for ALL text/character/enum values, use ONLY `ILIKE` with `%...%`.
+15. MANDATORY CASE-INSENSITIVE STRING MATCHING (USE ILIKE WITH WILDCARDS) & EXACT ALPHANUMERIC CODES:
+   - **RESOLVED COLUMN VALUES OVERRIDE ALL WILDCARD/ABBREVIATION RULES (CRITICAL):** If a "Resolved Column Filter Values" section below provides an exact DB value for a column (e.g. `month -> 'Nov-27'`, `branch_name -> 'ERODE'`), you MUST use that EXACT string literal verbatim (e.g. `WHERE month = 'Nov-27'` or `WHERE month ILIKE 'Nov-27'`). NEVER shorten `'Nov-27'` to `'Nov'` or expand it to `'November'`!
+   - **MIXED ALPHANUMERIC CODES / IDs (CRITICAL):** Whenever a filter value is a mixed alphanumeric code or identifier containing both letters and digits (e.g., `'045AIR'`, `'SKU123'`, `'INV-2026'`, `'EMP007'`), you MUST **preserve the exact original casing** from the user's input (NEVER lowercase `'045AIR'` to `'045air'`) and use exact `=` matching without wildcards (e.g., `WHERE product_code = '045AIR'`).
+   - In PostgreSQL, `=` is strictly case-sensitive. For general text/word values (statuses, categories, stages, types, names, financial years) where the database may store lowercase, mixed case, suffixes, or year prefixes (e.g. 'Completed', 'FY 2026', 'capex'), exact `= '...'` or exact `ILIKE 'word'` will fail and return 0 rows!
+   - Therefore, ONLY when no exact value was pre-resolved above, for general text/category/status/stage/name/year filters (NOT mixed alphanumeric codes), use `ILIKE` with wildcards (`%<value>%`) to accommodate tense differences (e.g. 'complete' vs 'Completed'), prefix years ('FY 2025-2026' vs '2026'), and whitespace:
+     * For month names/abbreviations on text month columns ONLY when NOT pre-resolved (e.g. 'apr' or 'April', 'jan' or 'January'), use the 3-letter prefix wildcard (e.g. `month ILIKE '%apr%'`) so it matches both `'Apr'` and `'April'` in the database!
+     * CORRECT: WHERE stage ILIKE '%complete%' AND capex_revex ILIKE '%capex%' AND finance_year ILIKE '%2026%' AND product_code = '045AIR'
+     * WRONG:   WHERE stage = 'complete' OR product_code ILIKE '%045air%' OR month ILIKE '%April%' (when DB stores 'Apr')
+   - For numeric IDs (e.g. `id = 123`), booleans (`active = TRUE`), and mixed alphanumeric codes (`product_code = '045AIR'`), use `=`. For all other text/character/enum values, use `ILIKE` with `%...%`.
 16. STRICT BOOLEAN & STATUS POLICY (CRITICAL):
    - Status, stage, or lifecycle state words (such as 'approved', 'pending', 'rejected', 'completed', 'submitted', 'closed', 'draft', 'cancelled') are STRING VALUES stored in status/stage columns (e.g. `stage`, `status`, `state`, `workflow_state`, `phase`).
    - You MUST NEVER generate boolean column checks for status words (e.g. NEVER write `WHERE approved = TRUE`, `WHERE pending = TRUE`, `WHERE completed = TRUE`, etc.). Check the table's schema: if the table has a `stage` column, query `stage ILIKE '%approved%'`! If the table has a `status` column, query `status ILIKE '%approved%'`.
@@ -155,35 +164,79 @@ Rules:
                 all_resolved.append(tu)
 
         if all_resolved:
-            user_content += "\n\nResolved Dimension Entities in Query:\n"
+            pk_entities = []
+            col_value_entities = []
             for ent in all_resolved:
-                tbl = ent.get("table", "entity")
-                pk = ent.get("column", "id")
-                e_id = ent.get("id")
-                e_name = ent.get("name", "")
-                role_str = f" [Role: '{ent['role']}']" if ent.get("role") else ""
-                col_hints = ent.get("suggested_columns")
-                col_str = f" -> Suggested column(s): {', '.join(col_hints)}" if col_hints else ""
-                user_content += f"- Table '{tbl}' (Key: {pk}) -> ID: {e_id}, Value: '{e_name}'{role_str}{col_str}\n"
+                if not isinstance(ent, dict):
+                    continue
+                is_col_val = (
+                    ent.get("type") == "column_value"
+                    or (
+                        ent.get("column")
+                        and (ent.get("value") is not None or ent.get("matched_value") is not None)
+                        and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                    )
+                )
+                if is_col_val:
+                    col_value_entities.append(ent)
+                else:
+                    pk_entities.append(ent)
 
-            user_content += (
-                "\nCRITICAL ENTITY FILTERING INSTRUCTIONS:\n"
-                "1. When dimension entities are resolved above (e.g. Table 'projects' ID 95, Table 'types' ID 7, Table 'users' ID 104):\n"
-                "   - Filter using the resolved entity IDs on the fact table foreign key columns (e.g. `work_packages.project_id = 95`, `work_packages.type_id = 7`, `work_packages.author_id = 104`) or join the dimension table on its primary key.\n"
-                "   - DO NOT filter project names or type names inside `work_packages.subject`! The project name belongs to `projects.name` (or `project_id`), NOT the work package title/subject.\n"
-                "2. When multiple people or entities are mentioned, map each to their respective role and column.\n"
-            )
+            if pk_entities:
+                user_content += "\n\nResolved Dimension Entities in Query:\n"
+                for ent in pk_entities:
+                    tbl = ent.get("table", "entity")
+                    pk = ent.get("column", "id")
+                    e_id = ent.get("id")
+                    e_name = ent.get("name", "")
+                    role_str = f" [Role: '{ent['role']}']" if ent.get("role") else ""
+                    col_hints = ent.get("suggested_columns")
+                    col_str = f" -> Suggested column(s): {', '.join(col_hints)}" if col_hints else ""
+                    user_content += f"- Table '{tbl}' (Key: {pk}) -> ID: {e_id}, Value: '{e_name}'{role_str}{col_str}\n"
+
+                user_content += (
+                    "\nCRITICAL ENTITY FILTERING INSTRUCTIONS:\n"
+                    "1. When dimension entities are resolved above (e.g. Table 'projects' ID 95, Table 'types' ID 7, Table 'users' ID 104):\n"
+                    "   - Filter using the resolved entity IDs on the fact table foreign key columns (e.g. `work_packages.project_id = 95`, `work_packages.type_id = 7`, `work_packages.author_id = 104`) or join the dimension table on its primary key.\n"
+                    "   - DO NOT filter project names or type names inside `work_packages.subject`! The project name belongs to `projects.name` (or `project_id`), NOT the work package title/subject.\n"
+                    "2. When multiple people or entities are mentioned, map each to their respective role and column.\n"
+                )
+
+            if col_value_entities:
+                user_content += "\n\nResolved Column Filter Values (VERIFIED DISTINCT VALUES FROM DATABASE):\n"
+                for ent in col_value_entities:
+                    tbl = ent.get("table", "")
+                    col = ent.get("column", "")
+                    val = ent.get("value") if ent.get("value") is not None else ent.get("matched_value")
+                    orig = ent.get("original_term") or ent.get("user_term") or ent.get("entity") or ""
+                    tbl_prefix = f"{tbl}." if tbl else ""
+                    orig_note = f" (from user term '{orig}')" if orig else ""
+                    user_content += f"- Column `{tbl_prefix}{col}` -> EXACT DB value: '{val}'{orig_note}\n"
+                user_content += (
+                    "\nCRITICAL RESOLVED COLUMN VALUE INSTRUCTIONS:\n"
+                    "- Use the EXACT verified DB value(s) listed above in your WHERE clause (e.g., `WHERE month ILIKE 'Nov'` or `WHERE month = 'Nov'`).\n"
+                    "- Do NOT use the misspelled or abbreviated user term (e.g. do NOT filter by 'novmebr' when resolved to 'Nov').\n"
+                )
 
         if intent_analysis:
             intent_val = getattr(intent_analysis, "intent", None)
             intent_str = intent_val.value if hasattr(intent_val, "value") else str(intent_val or "SELECT_FILTER")
             aggs = getattr(intent_analysis, "aggregations", [])
             agg_str = ", ".join(f"{a.function.value}({a.target_concept or '*'})" for a in aggs) if aggs else "None (Select individual records)"
+            grouping_req = getattr(intent_analysis, "grouping_required", False)
+            grouping_concept = getattr(intent_analysis, "grouping_concept", None)
+            ranking_obj = getattr(intent_analysis, "ranking", None)
             user_content += (
                 f"\n\nAnalyzed User Intent:\n"
                 f"- Primary Intent: {intent_str}\n"
                 f"- Required Aggregations: {agg_str}\n"
             )
+            if grouping_req:
+                user_content += f"- Grouping Required: YES (Group by entity/dimension matching '{grouping_concept or 'entity'}' and aggregate metric with SUM/COUNT)\n"
+            if ranking_obj:
+                dir_str = getattr(getattr(ranking_obj, "direction", None), "value", "DESC")
+                lim_str = getattr(ranking_obj, "limit", None) or 1
+                user_content += f"- Ranking: {dir_str} LIMIT {lim_str} (MUST use NULLS LAST and exclude NULL metrics)\n"
 
         # Consume column alias mappings and execution strategy
         execution_strategy = kwargs.get("execution_strategy")
@@ -387,6 +440,47 @@ Rules:
         if alias_words:
             sql = GroundedSQLValidator.strip_table_alias_predicates(sql, alias_words, dialect=clean_d)
 
+        # Deterministically enforce pre-resolved column filter values (prevents LLM from shortening 'Nov-27' -> 'Nov')
+        _col_val_map: Dict[str, List[str]] = {}
+        for ent in (resolved_entities or []):
+            if not isinstance(ent, dict):
+                continue
+            is_col_val = (
+                ent.get("type") == "column_value"
+                or (
+                    ent.get("column")
+                    and (ent.get("value") is not None or ent.get("matched_value") is not None)
+                    and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                )
+            )
+            if not is_col_val:
+                continue
+            col_name = str(ent.get("column") or "").strip()
+            exact_val = ent.get("value") if ent.get("value") is not None else ent.get("matched_value")
+            if col_name and exact_val is not None:
+                _col_val_map.setdefault(col_name, []).append(str(exact_val))
+
+        for col_name, vals in _col_val_map.items():
+            if len(set(vals)) != 1:
+                continue
+            exact_str = vals[0].replace("'", "''")
+            col_pat = rf"((?:[a-zA-Z0-9_]+\.)?[\"'\`\[]?(?<![a-zA-Z0-9_]){re.escape(col_name)}[\"'\`\]]?\s*(?:=|I?LIKE)\s*)'([^']*)'"
+            def _replace_col_lit(m: re.Match, target_val: str = exact_str) -> str:
+                current_lit = m.group(2)
+                if current_lit.lower() == target_val.lower():
+                    return m.group(0)
+                return f"{m.group(1)}'{target_val}'"
+            sql = re.sub(col_pat, _replace_col_lit, sql, flags=re.IGNORECASE)
+
+        # In PostgreSQL, ORDER BY ... DESC defaults to NULLS FIRST; enforce NULLS LAST so NULL rows never win top/highest queries
+        if clean_d not in ("tsql", "mssql", "sqlserver", "mysql", "mariadb"):
+            sql = re.sub(
+                r"\bORDER\s+BY\s+([^\n;]+?)\bDESC\b(?!\s+NULLS\b)",
+                r"ORDER BY \1DESC NULLS LAST",
+                sql,
+                flags=re.IGNORECASE,
+            )
+
         logger.info(f"[GroundedSQLGenerator] Generated SQL: {sql}")
         return sql
 
@@ -443,6 +537,8 @@ Rules:
 {limit_rule}
 8. STRING MATCHING:
    - Always wrap text/status/stage and year filters with wildcards (`%...%`) (e.g. `stage {like_op} '%complete%'`, `finance_year {like_op} '%2026%'`) to handle variations.
+   - For month names/abbreviations on text month columns (e.g. 'apr' or 'April'), use the 3-letter prefix wildcard (e.g. `month {like_op} '%apr%'`) so it matches both `'Apr'` and `'April'`.
+   - For mixed alphanumeric codes (e.g. `'045AIR'`), preserve exact casing and use `=` without wildcards.
 9. Return ONLY one single corrected {db_name} SELECT query without Markdown code fences, commentary, or multiple statements.
 """
 

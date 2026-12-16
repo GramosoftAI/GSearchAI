@@ -235,6 +235,26 @@ class ColumnAliasResponse(BaseModel):
     message: Optional[str] = None
 
 
+class ValueAliasConfirmRequest(BaseModel):
+    """Payload to confirm/save a learned column filter value alias for a KB."""
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    table_name: str = Field(..., min_length=1, max_length=255, alias="tableName")
+    column_name: str = Field(..., min_length=1, max_length=255, alias="columnName")
+    user_term: str = Field(..., min_length=1, max_length=255, alias="userTerm")
+    resolved_value: str = Field(..., min_length=1, max_length=1000, alias="resolvedValue")
+    source: str = Field(default="user_disambiguation", max_length=50)
+
+
+class ValueAliasListResponse(BaseModel):
+    """Response listing learned column value aliases for a KB."""
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    success: bool = True
+    value_aliases: List[Dict[str, Any]] = Field(default_factory=list)
+    total: int = 0
+
+
 class StatusMappingUpdateRequest(BaseModel):
     """Update status-code mapping for a configured entity profile and recompute local mirror states."""
     model_config = ConfigDict(extra="forbid")

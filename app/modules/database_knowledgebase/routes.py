@@ -40,6 +40,8 @@ from .schemas.api import (
     ColumnAliasItem,
     ColumnAliasSaveRequest,
     ColumnAliasResponse,
+    ValueAliasConfirmRequest,
+    ValueAliasListResponse,
     StatusMappingUpdateRequest,
     StructuredProfileResponse,
     RecordSyncTriggerRequest,
@@ -402,11 +404,16 @@ async def query_database(
             kb_id=id,
             user_query=payload.query,
             resolved_entities=payload.resolved_entities,
+            selected_tables=payload.selected_tables,
         )
         disambig_opts = getattr(query_res, "disambiguation_options", None) or getattr(query_res, "disambig_options", None)
         if disambig_opts:
             first_opt = disambig_opts[0] if isinstance(disambig_opts, list) and disambig_opts else {}
-            ent_type = first_opt.get("type", "user") if isinstance(first_opt, dict) else "user"
+            ent_type = (
+                getattr(query_res, "disambiguation_entity_type", None)
+                or (first_opt.get("type") if isinstance(first_opt, dict) else None)
+                or "user"
+            )
             return JSONResponse(
                 status_code=300,
                 content={
@@ -415,6 +422,7 @@ async def query_database(
                     "options": disambig_opts,
                     "entity_type": ent_type,
                     "matched_term": first_opt.get("matched_term") if isinstance(first_opt, dict) else None,
+                    "disambiguation_context": getattr(query_res, "disambiguation_context", None) or {},
                 }
             )
 
@@ -445,8 +453,8 @@ async def query_database(
             rows=query_res.rows,
             columns=query_res.columns,
             generation_metadata={
-                "generated_sql": query_res.generated_sql,
-                "retrieved_tables": query_res.retrieved_tables,
+                "generated_sql": getattr(query_res, "generated_sql", None) or getattr(query_res, "sql", ""),
+                "retrieved_tables": getattr(query_res, "retrieved_tables", None) or getattr(query_res, "candidate_tables", []),
                 "disambiguation_notice": query_res.disambiguation_notice,
                 "source": "NEW_DB",
             },
@@ -486,6 +494,7 @@ async def query_database(
                 "candidate_tables": getattr(e, "candidate_tables", []),
                 "all_tables": getattr(e, "all_tables", []),
                 "matched_term": getattr(e, "matched_term", None),
+                "disambiguation_context": getattr(e, "disambiguation_context", {}),
             }
         )
 
@@ -936,6 +945,66 @@ async def save_column_aliases(
 
 
 @router.delete(
+    "/{id}/column-mappings/draft",
+    summary="Remove AI Drafted Column Synonyms",
+    description="Removes AI-drafted column aliases (or all column aliases if no specific list is provided) for a table or the entire knowledgebase.",
+)
+async def remove_ai_drafted_column_mappings(
+    id: uuid.UUID,
+    payload: Optional[Dict[str, Any]] = None,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    payload = payload or {}
+    target_table = payload.get("table_name")
+    ai_aliases = payload.get("ai_aliases")
+
+    existing_aliases = await service.get_column_aliases(kb_id=id)
+    removed_count = 0
+
+    if isinstance(ai_aliases, dict) and ai_aliases:
+        batch_to_save: Dict[str, Dict[str, List[str]]] = {}
+        for tbl_name, cols_map in ai_aliases.items():
+            if target_table and tbl_name != target_table:
+                continue
+            if not isinstance(cols_map, dict):
+                continue
+            existing_tbl = existing_aliases.get(tbl_name, {})
+            for col_name, to_remove in cols_map.items():
+                if not isinstance(to_remove, list):
+                    continue
+                remove_set = {str(w).strip().lower() for w in to_remove if str(w).strip()}
+                if not remove_set:
+                    continue
+                current_list = existing_tbl.get(col_name, [])
+                remaining_list = [w for w in current_list if str(w).strip().lower() not in remove_set]
+                removed_count += max(0, len(current_list) - len(remaining_list))
+                if remaining_list:
+                    batch_to_save.setdefault(tbl_name, {})[col_name] = remaining_list
+                elif col_name in existing_tbl:
+                    await service.delete_column_alias(kb_id=id, table_name=tbl_name, column_name=col_name)
+
+        if batch_to_save:
+            await service.save_column_aliases(
+                kb_id=id,
+                column_aliases_data={"column_aliases": batch_to_save},
+            )
+    else:
+        for tbl_name, cols_map in existing_aliases.items():
+            if target_table and tbl_name != target_table:
+                continue
+            for col_name, syns in cols_map.items():
+                removed_count += len(syns or [])
+                await service.delete_column_alias(kb_id=id, table_name=tbl_name, column_name=col_name)
+
+    remaining_aliases = await service.get_column_aliases(kb_id=id)
+    return {
+        "success": True,
+        "removed_count": removed_count,
+        "column_aliases": remaining_aliases,
+    }
+
+
+@router.delete(
     "/{id}/column-aliases/{table_name}/{column_name}",
     response_model=ColumnAliasResponse,
     summary="Delete Column Aliases",
@@ -953,6 +1022,95 @@ async def delete_column_aliases(
         column_aliases=result.get("column_aliases", {}),
         message=f"Removed aliases for {table_name}.{column_name}",
     )
+
+
+# ============= LEARNED COLUMN VALUE ALIASES (KB CACHE) =============
+
+@router.get(
+    "/{id}/value-aliases",
+    response_model=ValueAliasListResponse,
+    summary="List Learned Column Value Aliases",
+    description="Returns learned user-term -> exact DB value mappings cached in knowledge for this database KB.",
+)
+async def list_value_aliases(
+    id: uuid.UUID,
+    table_name: Optional[str] = Query(None),
+    column_name: Optional[str] = Query(None),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .semantic.value_alias_store import ValueAliasStore
+    items = await ValueAliasStore.list_learned_values(
+        session=db,
+        kb_id=id,
+        tenant_id=service.tenant_id,
+        table_name=table_name,
+        column_name=column_name,
+    )
+    return ValueAliasListResponse(success=True, value_aliases=items, total=len(items))
+
+
+@router.post(
+    "/{id}/value-aliases/confirm",
+    summary="Confirm and Cache Learned Column Value Alias",
+    description="Persists a user's disambiguation selection (e.g. 'novmebr' -> 'Nov' on sales.month) into KB knowledge and cache.",
+)
+async def confirm_value_alias(
+    id: uuid.UUID,
+    payload: ValueAliasConfirmRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .semantic.value_alias_store import ValueAliasStore
+    saved = await ValueAliasStore.record_learned_value(
+        session=db,
+        kb_id=id,
+        tenant_id=service.tenant_id,
+        table_name=payload.table_name,
+        column_name=payload.column_name,
+        user_term=payload.user_term,
+        resolved_value=payload.resolved_value,
+        source=payload.source or "user_disambiguation",
+    )
+    await db.commit()
+    return {
+        "success": True,
+        "alias": {
+            "id": str(saved.id),
+            "table_name": saved.table_name,
+            "column_name": saved.column_name,
+            "user_term": saved.user_term,
+            "resolved_value": saved.resolved_value,
+            "hit_count": saved.hit_count,
+        } if saved else None,
+    }
+
+
+@router.delete(
+    "/{id}/value-aliases/{alias_id}",
+    summary="Delete Learned Column Value Alias",
+    description="Removes a learned value alias from KB knowledge and invalidates the KB cache.",
+)
+async def delete_value_alias(
+    id: uuid.UUID,
+    alias_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .semantic.value_alias_store import ValueAliasStore
+    deleted = await ValueAliasStore.delete_learned_value(
+        session=db,
+        kb_id=id,
+        alias_id=alias_id,
+        tenant_id=service.tenant_id,
+    )
+    await db.commit()
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Value alias not found.")
+    return {"success": True, "deleted": True, "id": str(alias_id)}
 
 
 # ============= PHASE 1: STRUCTURED ENTITY PROFILES & STATUS MAPPING =============

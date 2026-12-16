@@ -117,10 +117,21 @@ class SchemaDocRetriever:
 
             if canonical_schema and hasattr(canonical_schema, "all_tables"):
                 q_tokens = set(re.findall(r'\b[a-z0-9]+\b', q_lower))
+                _generic_query_verbs = {
+                    "list", "show", "give", "find", "fetch", "get", "tell", "display",
+                    "select", "query", "all", "with", "from", "where", "what", "which",
+                    "when", "have", "has", "been", "this", "that", "these", "those",
+                    "into", "about", "there", "their", "them", "they", "table", "tables",
+                    "column", "columns", "record", "records", "data", "info", "count",
+                }
+                q_concept_tokens = {tok for tok in q_tokens if tok not in _generic_query_verbs}
 
                 # 1. Direct Table Concept Matching from DDL
                 for t in canonical_schema.all_tables:
-                    t_name = t.table_name.split(".")[-1].lower()
+                    raw_t_name = t.table_name.split(".")[-1]
+                    t_name = raw_t_name.lower()
+                    if t_name.endswith("_seq"):
+                        continue
                     if t_name.startswith("github_") and not has_github:
                         continue
                     if t_name.startswith("gitlab_") and not has_gitlab:
@@ -134,25 +145,42 @@ class SchemaDocRetriever:
                     if t_name in ("ar_internal_metadata", "schema_migrations"):
                         continue
 
-                    t_parts = [p for p in t_name.split("_") if len(p) >= 3]
+                    # Strip common framework prefixes (e.g. Frappe 'tab', 'tbl_') and split CamelCase/spaces/_
+                    stripped_raw = re.sub(r'^(?:tab(?=[A-Z\s_])|tbl_|t_)', '', raw_t_name)
+                    camel_split = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', stripped_raw)
+                    t_parts = [p.lower() for p in re.split(r'[\s_]+', camel_split) if len(p) >= 3]
+                    stripped_lower = stripped_raw.lower()
 
-                    # Exact or singular/plural table match (e.g. "user" -> "users", "project" -> "projects")
+                    # Exact or singular/plural table match (e.g. "user" -> "users", "contact" -> "tabContact")
                     is_exact = (
-                        t_name in q_tokens
-                        or (t_name.endswith('s') and t_name[:-1] in q_tokens)
-                        or (f"{t_name}s" in q_tokens)
+                        t_name in q_concept_tokens
+                        or stripped_lower in q_concept_tokens
+                        or (t_name.endswith('s') and t_name[:-1] in q_concept_tokens)
+                        or (f"{t_name}s" in q_concept_tokens)
+                        or (stripped_lower.endswith('s') and stripped_lower[:-1] in q_concept_tokens)
+                        or (f"{stripped_lower}s" in q_concept_tokens)
+                        or any(
+                            p in q_concept_tokens
+                            or (p.endswith('s') and p[:-1] in q_concept_tokens)
+                            or (f"{p}s" in q_concept_tokens)
+                            for p in t_parts if len(p) >= 4
+                        )
                     )
 
                     # Distinctive action / verb stem match for compound tables (e.g. "working" -> "work_packages")
                     is_stem_match = False
-                    if not is_exact and len(t_parts) > 1 and not any(t_name.endswith(sfx) or t_name.startswith(sfx) for sfx in ("_journals", "_hierarchies", "_days", "_cache", "_audits", "non_")):
-                        for tok in q_tokens:
-                            if len(tok) >= 4 and any(tok.startswith(p) for p in t_parts if p not in ("project", "user", "table", "data")):
+                    if not is_exact and len(t_parts) >= 1 and not any(t_name.endswith(sfx) or t_name.startswith(sfx) for sfx in ("_journals", "_hierarchies", "_days", "_cache", "_audits", "non_")):
+                        for tok in q_concept_tokens:
+                            if len(tok) >= 4 and any(
+                                (tok.startswith(p) or p.startswith(tok))
+                                for p in t_parts
+                                if len(p) >= 4 and p not in ("project", "user", "table", "data", "form", "item", "step", "flow", "type")
+                            ):
                                 is_stem_match = True
                                 break
 
                     if is_exact or is_stem_match:
-                        match_score = 0.95 if is_exact else 0.92
+                        match_score = 0.95 if is_exact else 0.90
                         if t_name in retrieved_names:
                             for h in hits:
                                 if h.get("table_name", "").lower() == t_name:
@@ -249,7 +277,7 @@ class SchemaDocRetriever:
                     elif canonical_schema:
                         t_obj = canonical_schema.get_table(tbl) or canonical_schema.get_table(tbl.split(".")[-1])
                         if t_obj:
-                            doc_text = SchemaMarkdownGenerator.generate_table_document(t_obj)
+                            doc_text = SchemaMarkdownGenerator.generate_table_markdown(t_obj)
                             hits.append({
                                 "source": f"{tbl}.md",
                                 "title": f"Table: {tbl}",
