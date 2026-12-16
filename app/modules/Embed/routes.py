@@ -24,7 +24,7 @@ import asyncio
 
 from typing import Optional
 
-from fastapi import APIRouter, Request, HTTPException, status, BackgroundTasks, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Body, Request, HTTPException, status, BackgroundTasks, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
 from pydantic import BaseModel, Field
@@ -44,6 +44,17 @@ from ...core.database import AsyncSessionLocal, get_db_public, get_db_with_tenan
 from ...utils.formatters import format_success, format_error
 
 from sqlalchemy import select, text
+
+from .plugin_service_manager import (
+    AgentNotFoundInTenantError,
+    DEFAULT_UNAVAILABLE_MESSAGE,
+    PLUGIN_STATUS_ACTIVE,
+    PLUGIN_STATUS_STOPPED,
+    WebsitePluginServiceManager,
+    build_unavailable_response,
+    build_ws_unavailable_event,
+)
+from ..agents.models import Agent
 
 
 
@@ -71,9 +82,22 @@ class EmbedMessageRequest(BaseModel):
 
     session_id: Optional[str] = Field(None, description="Existing session UUID")
 
+    visitor_id: Optional[str] = Field(None, max_length=128, description="Optional website visitor identifier")
+
+    session_key: Optional[str] = Field(None, max_length=128, description="Optional client session key")
+
+    vtoken: Optional[str] = Field(None, description="Signed visitor token issued by embed server")
+
     top_k: Optional[int] = Field(10, ge=5, le=50, description="RAG retrieve top K chunks")
 
     max_depth: Optional[int] = Field(2, ge=1, le=3, description="Graph expansion depth")
+
+
+class EmbedPluginRegisterRequest(BaseModel):
+
+    website_url: Optional[str] = Field(None, max_length=500, description="Target website URL or label")
+
+    plugin_name: Optional[str] = Field(None, max_length=200, description="Optional plugin display name")
 
 
 
@@ -99,15 +123,17 @@ async def verify_agent_belongs_to_tenant(db, tenant_id: str, agent_id: str) -> b
 
     try:
 
-        # Step 1: Set PostgreSQL session variable for RLS
-
-        await db.execute(
-
-            text("SELECT set_config('app.current_tenant', :tenant_id, false)"),
-
-            {"tenant_id": str(tenant_id)}
-
-        )
+        # Step 1: Set PostgreSQL session variable for RLS (skip on SQLite unit tests)
+        try:
+            bind = db.get_bind()
+            is_sqlite = bind is not None and getattr(bind.dialect, "name", "") == "sqlite"
+        except Exception:
+            is_sqlite = False
+        if not is_sqlite:
+            await db.execute(
+                text("SELECT set_config('app.current_tenant', :tenant_id, false)"),
+                {"tenant_id": str(tenant_id)}
+            )
 
 
 
@@ -204,391 +230,57 @@ async def get_or_create_widget_user(db, tenant_id: str, visitor_id: str = None) 
     return widget_user
 
 
-
-
-# ============================================================================
-
-
-
-@router.get("/chats/script")
-
-async def serve_widget_script(request: Request):
-
-    """
-
-    Dynamically serve the float chat widget script (chat.js).
-
-    Auto-injects the current server's base URL to ensure zero-config installation.
-
-    """
-
-    try:
-
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-
-        script_path = os.path.join(current_dir, "chat.js")
-
-        
-
-        if not os.path.exists(script_path):
-
-            raise HTTPException(status_code=404, detail="Widget script not found")
-
-            
-
-        with open(script_path, "r", encoding="utf-8") as f:
-
-            js_code = f.read()
-
-            
-
-        # Dynamically determine the backend host (protocol + host name)
-
-        backend_url = f"{request.url.scheme}://{request.url.netloc}"
-
-        
-
-        # Inject host into script placeholder
-
-        js_code = js_code.replace("{{BACKEND_URL}}", backend_url)
-
-        
-
-        return Response(
-
-            content=js_code,
-
-            media_type="application/javascript",
-
-            headers={"Access-Control-Allow-Origin": "*"}
-
-        )
-
-    except HTTPException:
-
-        raise
-
-    except Exception as e:
-
-        logger.error(f"Failed to serve widget script: {e}", exc_info=True)
-
-        raise HTTPException(status_code=500, detail="Internal script loader error")
-
-
-
-
-
-@router.get("/chats/{agent_id}/details")
-
-async def get_agent_public_details(
-
-    agent_id: str,
-
-    tenant_id: str = Query(..., description="Tenant UUID")
-
-):
-
-    """
-
-    Retrieve agent name and greeting context for the widget header.
-
-    """
-
-    async with AsyncSessionLocal() as db:
-
-        valid = await verify_agent_belongs_to_tenant(db, tenant_id, agent_id)
-
-        if not valid:
-
-            raise HTTPException(
-
-                status_code=status.HTTP_404_NOT_FOUND,
-
-                detail="Agent not found or unauthorized access"
-
-            )
-
-            
-
-        # Get details
-
-        agent_repo = AgentRepository(db, tenant_id=tenant_id)
-
-        agent = await agent_repo.get_by_id(agent_id)
-
-        
-
-        return format_success({
-
-            "name": agent.name,
-
-            "personality": agent.personality or "Friendly",
-
-            "system_prompt": agent.system_prompt
-
-        })
-
-
-
-
-
-@router.get("/chats/{agent_id}/sessions/{session_id}")
-
-async def get_widget_session_history(
-
-    agent_id: str,
-
-    session_id: str,
-
-    tenant_id: str = Query(..., description="Tenant UUID")
-
-):
-
-    """
-
-    Load previous conversation turn histories for the visitor.
-
-    """
-
-    async with AsyncSessionLocal() as db:
-
-        valid = await verify_agent_belongs_to_tenant(db, tenant_id, agent_id)
-
-        if not valid:
-
-            raise HTTPException(
-
-                status_code=status.HTTP_404_NOT_FOUND,
-
-                detail="Agent not found or unauthorized access"
-
-            )
-
-            
-
-        chat_service = ChatService(db=db, tenant_id=tenant_id)
-
-        result = await chat_service.get_session_with_messages(session_id)
-
-        
-
-        if not result:
-
-            raise HTTPException(status_code=404, detail="Session not found")
-
-            
-
-        session = result["session"]
-
-        
-
-        # Verify ownership
-
-        if str(session.agent_id) != str(agent_id):
-
-            raise HTTPException(status_code=403, detail="Unauthorized session access")
-
-            
-
-        # Formatted details
-
-        formatted_messages = []
-
-        for msg in result["messages"]:
-
-            formatted_messages.append({
-
-                "role": msg.role,
-
-                "content": msg.content,
-
-                "timestamp": msg.created_at.isoformat() if msg.created_at else None,
-
-                "metadata": msg.message_metadata
-
-            })
-
-            
-
-        return format_success({
-
-            "session_id": str(session.id),
-
-            "title": session.title,
-
-            "messages": formatted_messages
-
-        })
-
-
-
-
-
-@router.post("/chats/{agent_id}/message")
-
-async def send_widget_message(
-
-    agent_id: str,
-
-    body: EmbedMessageRequest,
-
-    background_tasks: BackgroundTasks
-
-):
-
-    """
-
-    Process message turn sent from the embedded widget.
-
-    Runs completely inside RAG pipeline with proper tenant RLS active.
-
-    """
-
-    tenant_id = body.tenant_id
-
-    message_text = body.message.strip()
-
-    
-
-    async with AsyncSessionLocal() as db:
-
+def _resolve_http_visitor_identity(
+    tenant_id: str,
+    vtoken: Optional[str] = None,
+    visitor_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    session_key: Optional[str] = None,
+) -> tuple[str, str]:
+    """Resolve visitor_id and session_key safely for public HTTP widget tracking."""
+    resolved_visitor: Optional[str] = None
+    if vtoken:
         try:
+            from ...core.security import verify_visitor_token_signature
+            resolved_visitor = verify_visitor_token_signature(vtoken, tenant_id)
+        except Exception:
+            resolved_visitor = None
+
+    if not resolved_visitor and visitor_id:
+        resolved_visitor = str(visitor_id).strip()[:128]
+    if not resolved_visitor and session_id:
+        resolved_visitor = f"session_{str(session_id).strip()[:96]}"
+    if not resolved_visitor:
+        resolved_visitor = f"http_{uuid.uuid4().hex[:16]}"
+
+    resolved_session_key = (
+        str(session_key).strip()[:128]
+        if session_key
+        else (f"http_{session_id}" if session_id else f"http_{resolved_visitor}")
+    )
+    return resolved_visitor, resolved_session_key
+
+
+async def _assert_plugin_active_or_503(
+    db,
+    tenant_id: str,
+    agent_id: str,
+    origin: Optional[str] = None,
+) -> Optional[JSONResponse]:
+    """Check persistent plugin service status and return HTTP 503 if STOPPED."""
+    status_info = await WebsitePluginServiceManager.get_plugin_status(db, tenant_id, agent_id)
+    if not status_info["is_active"]:
+        resp = build_unavailable_response(
+            status_info.get("unavailable_message") or DEFAULT_UNAVAILABLE_MESSAGE
+        )
+        if origin:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Access-Control-Allow-Credentials"] = "true"
+        else:
+            resp.headers["Access-Control-Allow-Origin"] = "*"
+        return resp
+    return None
 
-            # 1. Enforce security (Verifies tenant/agent mapping & sets RLS)
-
-            valid = await verify_agent_belongs_to_tenant(db, tenant_id, agent_id)
-
-            if not valid:
-
-                raise HTTPException(
-
-                    status_code=status.HTTP_404_NOT_FOUND,
-
-                    detail="Agent not found or unauthorized access"
-
-                )
-
-                
-
-            # 2. Get the tenant-designated anonymous visitor user
-
-            widget_user = await get_or_create_widget_user(db, tenant_id)
-
-            
-
-            # 3. Create or load the session under this widget user
-
-            chat_service = ChatService(db=db, tenant_id=tenant_id)
-
-            session_id = body.session_id
-
-            
-
-            if session_id:
-
-                session = await chat_service.chat_repo.get_session_by_id(session_id)
-
-                if not session or str(session.agent_id) != str(agent_id):
-
-                    session = await chat_service.create_session(
-
-                        agent_id=agent_id,
-
-                        user_id=str(widget_user.id),
-
-                        title="Website Chat"
-
-                    )
-
-                    session_id = str(session.id)
-
-            else:
-
-                session = await chat_service.create_session(
-
-                    agent_id=agent_id,
-
-                    user_id=str(widget_user.id),
-
-                    title="Website Chat"
-
-                )
-
-                session_id = str(session.id)
-
-                
-
-            # 4. Generate RAG-grounded response
-
-            result = await chat_service.send_message(
-
-                agent_id=agent_id,
-
-                user_id=str(widget_user.id),
-
-                message=message_text,
-
-                session_id=session_id,
-
-                top_k=body.top_k or 10,
-
-                max_depth=body.max_depth or 2,
-
-            )
-
-            
-
-            # 5. Extract knowledge flywheel (sync turn back to graph)
-
-            if result.get("answer") and result.get("sources"):
-
-                top_chunk_id = result["sources"][0]["chunk_id"]
-
-                kb_id = result.get("context", {}).get("kb_id")
-
-                
-
-                if top_chunk_id and kb_id:
-
-                    background_tasks.add_task(
-
-                        ChatKnowledgeService.run_sync_background,
-
-                        tenant_id=tenant_id,
-
-                        session_id=result["session_id"],
-
-                        kb_id=kb_id,
-
-                        chunk_id=top_chunk_id,
-
-                        user_message=message_text,
-
-                        assistant_message=result["answer"]
-
-                    )
-
-                    
-
-            return format_success(result)
-
-            
-
-        except HTTPException:
-
-            raise
-
-        except Exception as e:
-
-            logger.error(f"Embed message failed: {e}", exc_info=True)
-
-            raise HTTPException(
-
-                status_code=500,
-
-                detail=f"Failed to process chatbot interaction: {str(e)}"
-
-            )
 
 
 
@@ -596,6 +288,65 @@ async def send_widget_message(
 # PUBLIC ENDPOINTS
 # ============================================================================
 
+@router.get("/status/{agent_id}")
+async def get_website_plugin_public_status(
+    agent_id: str,
+    request: Request,
+    tenant_id: str = Query(..., description="Tenant UUID"),
+    visitor_id: Optional[str] = Query(None, description="Optional website visitor identifier"),
+    session_key: Optional[str] = Query(None, description="Optional widget session key"),
+    vtoken: Optional[str] = Query(None, description="Optional signed visitor token"),
+):
+    """Public uncacheable availability probe for hosted /widget & embed clients."""
+    try:
+        uuid.UUID(agent_id)
+        uuid.UUID(tenant_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid agent_id or tenant_id UUID format")
+
+    origin = request.headers.get("origin") or "*"
+    async with AsyncSessionLocal() as db:
+        valid = await verify_agent_belongs_to_tenant(db, tenant_id, agent_id)
+        if not valid:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Agent not found or unauthorized access",
+            )
+        status_info = await WebsitePluginServiceManager.get_plugin_status(db, tenant_id, agent_id)
+        await WebsitePluginServiceManager.auto_register_from_embed_traffic(
+            db,
+            tenant_id,
+            agent_id,
+            origin=request.headers.get("origin") or request.headers.get("referer"),
+        )
+        if status_info["is_active"] and (visitor_id or session_key or vtoken):
+            v_id, s_key = _resolve_http_visitor_identity(
+                tenant_id=tenant_id,
+                vtoken=vtoken,
+                visitor_id=visitor_id,
+                session_key=session_key,
+            )
+            await WebsitePluginServiceManager.track_session_activity(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                visitor_id=v_id,
+                session_key=s_key,
+                transport="http",
+                user_agent=request.headers.get("user-agent"),
+                client_ip=request.client.host if request.client else None,
+                origin=request.headers.get("origin"),
+            )
+
+    return JSONResponse(
+        content=format_success(status_info),
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+        },
+    )
+
 @router.get("/chats/script")
 async def serve_widget_script(request: Request):
     """
@@ -645,7 +396,11 @@ async def get_agent_public_details(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Agent not found or unauthorized access"
             )
-            
+
+        blocked = await _assert_plugin_active_or_503(db, tenant_id, agent_id)
+        if blocked is not None:
+            return blocked
+
         # Get details
         agent_repo = AgentRepository(db, tenant_id=tenant_id)
         agent = await agent_repo.get_by_id(agent_id)
@@ -673,7 +428,11 @@ async def get_widget_session_history(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Agent not found or unauthorized access"
             )
-            
+
+        blocked = await _assert_plugin_active_or_503(db, tenant_id, agent_id)
+        if blocked is not None:
+            return blocked
+
         chat_service = ChatService(db=db, tenant_id=tenant_id)
         result = await chat_service.get_session_with_messages(session_id)
         
@@ -725,7 +484,12 @@ async def send_widget_message(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Agent not found or unauthorized access"
                 )
-                
+
+            # 1.5 Enforce persistent website plugin availability before serving requests
+            blocked = await _assert_plugin_active_or_503(db, tenant_id, agent_id)
+            if blocked is not None:
+                return blocked
+
             # 2. Get the tenant-designated anonymous visitor user
             widget_user = await get_or_create_widget_user(db, tenant_id)
             
@@ -749,16 +513,44 @@ async def send_widget_message(
                     title="Website Chat"
                 )
                 session_id = str(session.id)
-                
-            # 4. Generate RAG-grounded response
-            result = await chat_service.send_message(
-                agent_id=agent_id,
-                user_id=str(widget_user.id),
-                message=message_text,
+
+            visitor_key, plugin_session_key = _resolve_http_visitor_identity(
+                tenant_id=tenant_id,
+                vtoken=body.vtoken,
+                visitor_id=body.visitor_id,
                 session_id=session_id,
-                top_k=body.top_k or 10,
-                max_depth=body.max_depth or 2,
+                session_key=body.session_key,
             )
+
+            # Track active in-flight HTTP turn so pre-shutdown usage & safe completion are accurate
+            await WebsitePluginServiceManager.auto_register_from_embed_traffic(
+                db, tenant_id, agent_id
+            )
+            await WebsitePluginServiceManager.begin_request(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                visitor_id=visitor_key,
+                session_key=plugin_session_key,
+                transport="http",
+                chat_session_id=session_id,
+            )
+            try:
+                # 4. Generate RAG-grounded response
+                result = await chat_service.send_message(
+                    agent_id=agent_id,
+                    user_id=str(widget_user.id),
+                    message=message_text,
+                    session_id=session_id,
+                    top_k=body.top_k or 10,
+                    max_depth=body.max_depth or 2,
+                )
+            finally:
+                await WebsitePluginServiceManager.end_request(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    session_key=plugin_session_key,
+                    chat_session_id=session_id,
+                )
             
             # 5. Extract knowledge flywheel (sync turn back to graph)
             if result.get("answer") and result.get("sources"):
@@ -814,17 +606,50 @@ async def websocket_chat_endpoint(
         
     await websocket.accept()
     logger.info(f" WebSocket connection accepted: agent={agent_id}, tenant={tenant_id}")
-    
+
+    ws_session_key: Optional[str] = None
     try:
         async with get_db_with_tenant(tenant_id) as db:
             valid = await verify_agent_belongs_to_tenant(db, tenant_id, agent_id)
             if not valid:
                 await websocket.send_json({"type": "error", "detail": "Agent unauthorized or not found"})
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Agent unauthorized or not found")
+                return
+
+            status_info = await WebsitePluginServiceManager.check_plugin_active_fresh(
+                tenant_id, agent_id
+            )
+            if not status_info["is_active"]:
+                await websocket.send_json(
+                    build_ws_unavailable_event(
+                        status_info.get("unavailable_message") or DEFAULT_UNAVAILABLE_MESSAGE
+                    )
+                )
+                await websocket.close(code=4003, reason="Website plugin service stopped")
                 return
 
             visitor_id = await resolve_or_issue_visitor_id(websocket, tenant_id)
+            raw_sk = websocket.query_params.get("session_key")
+            ws_session_key = f"ws_{raw_sk}" if raw_sk else f"ws_{uuid.uuid4().hex[:16]}"
+            await WebsitePluginServiceManager.auto_register_from_embed_traffic(
+                db,
+                tenant_id,
+                agent_id,
+                origin=websocket.headers.get("origin"),
+            )
+            await WebsitePluginServiceManager.track_session_activity(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                visitor_id=visitor_id,
+                session_key=ws_session_key,
+                transport="websocket",
+                user_agent=websocket.headers.get("user-agent"),
+                client_ip=websocket.client.host if websocket.client else None,
+                origin=websocket.headers.get("origin"),
+            )
+
             widget_user = await get_or_create_widget_user(db, tenant_id, visitor_id)
-            
+
             chat_service = ChatService(db=db, tenant_id=tenant_id)
             kbs, _ = await chat_service.kb_repo.list_by_agent(agent_id, limit=10)
             kb_ids = [str(kb.id) for kb in kbs] if kbs else []
@@ -834,6 +659,44 @@ async def websocket_chat_endpoint(
             from ..rag.service import RAGService
 
             rag_service = RAGService(db=db, tenant_id=tenant_id)
+
+            async def _pre_turn_check() -> bool:
+                latest_status = await WebsitePluginServiceManager.check_plugin_active_fresh(
+                    tenant_id, agent_id
+                )
+                if not latest_status["is_active"]:
+                    await websocket.send_json(
+                        build_ws_unavailable_event(
+                            latest_status.get("unavailable_message") or DEFAULT_UNAVAILABLE_MESSAGE
+                        )
+                    )
+                    return False
+                await WebsitePluginServiceManager.track_session_activity(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    visitor_id=visitor_id,
+                    session_key=ws_session_key,
+                    transport="websocket",
+                )
+                return True
+
+            async def _on_turn_start(active_chat_session_id: Optional[str]) -> None:
+                await WebsitePluginServiceManager.begin_request(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    visitor_id=visitor_id,
+                    session_key=ws_session_key,
+                    transport="websocket",
+                    chat_session_id=active_chat_session_id,
+                )
+
+            async def _on_turn_end(active_chat_session_id: Optional[str]) -> None:
+                await WebsitePluginServiceManager.end_request(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    session_key=ws_session_key,
+                    chat_session_id=active_chat_session_id,
+                )
 
             await run_unified_rag_websocket_loop(
                 websocket=websocket,
@@ -846,10 +709,20 @@ async def websocket_chat_endpoint(
                 chat_service=chat_service,
                 rag_service=rag_service,
                 enable_memory=False,
+                pre_turn_check=_pre_turn_check,
+                on_turn_start=_on_turn_start,
+                on_turn_end=_on_turn_end,
             )
-            
+
     except Exception as e:
         logger.error(f"WebSocket uncaught exception: {e}", exc_info=True)
+    finally:
+        if ws_session_key:
+            await WebsitePluginServiceManager.close_session(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                session_key=ws_session_key,
+            )
 
 
 # ============================================================================
@@ -894,10 +767,24 @@ async def get_agent_embed_sources(
         raise HTTPException(status_code=400, detail="Invalid agent_id UUID format")
 
     async with AsyncSessionLocal() as db:
-        if tenant_id:
-            valid = await verify_agent_belongs_to_tenant(db, tenant_id, agent_id)
+        resolved_source_tenant = tenant_id
+        if resolved_source_tenant:
+            valid = await verify_agent_belongs_to_tenant(db, resolved_source_tenant, agent_id)
             if not valid:
                 raise HTTPException(status_code=404, detail="Agent not found or unauthorized access")
+        else:
+            agent_row = (
+                await db.execute(
+                    select(Agent).where(Agent.id == agent_uuid, Agent.deleted_at.is_(None))
+                )
+            ).scalar_one_or_none()
+            if agent_row:
+                resolved_source_tenant = str(agent_row.tenant_id)
+
+        if resolved_source_tenant:
+            blocked = await _assert_plugin_active_or_503(db, resolved_source_tenant, agent_id)
+            if blocked is not None:
+                return blocked
 
         query = select(KnowledgeBase).where(
             KnowledgeBase.agent_id == agent_uuid,
@@ -947,6 +834,11 @@ async def preview_embed_file(kb_id: str):
 
         if not kb:
             raise HTTPException(status_code=404, detail="Knowledge base file not found")
+
+        if kb.agent_id:
+            blocked = await _assert_plugin_active_or_503(db, str(kb.tenant_id), str(kb.agent_id))
+            if blocked is not None:
+                return blocked
 
         filename = kb.name
         file_ext = os.path.splitext(filename.lower())[1]
@@ -1058,15 +950,19 @@ async def get_embed_config(
     request: Request,
     tenant_id: Optional[str] = Query(None, description="Tenant UUID - required for public widget access (no JWT)"),
     device: Optional[str] = Query(None, description="Device type (lap or mobile)"),
+    visitor_id: Optional[str] = Query(None, description="Optional website visitor identifier"),
+    session_key: Optional[str] = Query(None, description="Optional widget session key"),
+    vtoken: Optional[str] = Query(None, description="Optional signed visitor token"),
 ):
     """
     Get widget embed configuration for a specific agent.
 
     Dual access mode:
-    - Authenticated (JWT): returns full config including metadata (id, version, user_id).
-    - Public (tenant_id query param, no JWT): returns sanitized config for chat.js widget init.
-
-    If no configuration is saved, returns safe defaults.
+    - Authenticated (JWT): returns full config including metadata (id, version, user_id)
+      plus live website plugin service_status.
+    - Public (tenant_id query param, no JWT): enforces website plugin availability
+      (returns HTTP 503 with default unavailable message when STOPPED) and returns
+      sanitized config when ACTIVE.
     """
     # Try JWT first; fall back to query-param tenant_id for public widget use
     resolved_tenant_id = tenant_id
@@ -1086,12 +982,60 @@ async def get_embed_config(
     # Validate agent_id format
     try:
         uuid.UUID(agent_id)
+        uuid.UUID(str(resolved_tenant_id))
     except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid agent_id UUID format")
+        raise HTTPException(status_code=400, detail="Invalid agent_id or tenant_id UUID format")
 
+    origin = request.headers.get("origin") or "*"
     async with AsyncSessionLocal() as db:
+        is_embedded_registered = False
+        if is_public_access:
+            valid = await verify_agent_belongs_to_tenant(db, str(resolved_tenant_id), agent_id)
+            if valid:
+                await WebsitePluginServiceManager.auto_register_from_embed_traffic(
+                    db,
+                    str(resolved_tenant_id),
+                    agent_id,
+                    origin=request.headers.get("origin") or request.headers.get("referer"),
+                )
+            blocked = await _assert_plugin_active_or_503(
+                db, str(resolved_tenant_id), agent_id, origin=origin
+            )
+            if blocked is not None:
+                return blocked
+            if visitor_id or session_key or vtoken:
+                v_id, s_key = _resolve_http_visitor_identity(
+                    tenant_id=str(resolved_tenant_id),
+                    vtoken=vtoken,
+                    visitor_id=visitor_id,
+                    session_key=session_key,
+                )
+                await WebsitePluginServiceManager.track_session_activity(
+                    tenant_id=str(resolved_tenant_id),
+                    agent_id=agent_id,
+                    visitor_id=v_id,
+                    session_key=s_key,
+                    transport="script",
+                    user_agent=request.headers.get("user-agent"),
+                    client_ip=request.client.host if request.client else None,
+                    origin=request.headers.get("origin"),
+                )
+        else:
+            is_embedded_registered = await WebsitePluginServiceManager.is_agent_registered_for_embed(
+                db, str(resolved_tenant_id), agent_id
+            )
+
         service = WidgetEmbedConfigService(db, str(resolved_tenant_id))
         config = await service.get_config(agent_id)
+        status_info = await WebsitePluginServiceManager.get_plugin_status(
+            db, str(resolved_tenant_id), agent_id
+        )
+
+    config["service_status"] = status_info["service_status"]
+    config["is_service_active"] = status_info["is_active"]
+    config["unavailable_message"] = status_info["unavailable_message"]
+    if not is_public_access:
+        config["is_embedded_registered"] = is_embedded_registered
 
     if config.get("search_mobile_icon"):
         if device == "mobile":
@@ -1108,19 +1052,18 @@ async def get_embed_config(
             "button_icon", "button_align", "show_button_text", "button_text",
             "search_mobile_icon", "initial_message", "display_sources", "allow_downloads", "display_copy",
             "display_feedback", "link_safety", "lead_collection", "lead_fields",
-            "lead_timing", "escalation_enabled", "escalation_link",
+            "lead_timing", "escalation_enabled", "escalation_link", "service_status",
         }
         sanitized = {k: v for k, v in config.items() if k in PUBLIC_FIELDS}
-        origin = request.headers.get("origin") or "*"
         return JSONResponse(
             content=format_success(sanitized),
             headers={
                 "Access-Control-Allow-Origin": origin,
                 "Access-Control-Allow-Credentials": "true",
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
             },
         )
 
-    origin = request.headers.get("origin") or "*"
     return JSONResponse(
         content=format_success(config),
         headers={
@@ -1128,6 +1071,44 @@ async def get_embed_config(
             "Access-Control-Allow-Credentials": "true",
         },
     )
+
+
+@router.post("/configs/{agent_id}/register", status_code=status.HTTP_200_OK)
+async def register_embedded_website_plugin(
+    agent_id: str,
+    request: Request,
+    body: Optional[EmbedPluginRegisterRequest] = Body(None),
+):
+    """Confirm and register a specific agent as an embedded Website Plugin."""
+    try:
+        tenant_id, user_id = await get_tenant_and_user_embed(request)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    try:
+        uuid.UUID(agent_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid agent_id UUID format")
+
+    async with AsyncSessionLocal() as db:
+        try:
+            result = await WebsitePluginServiceManager.register_embedded_plugin(
+                db=db,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                embed_source="integrations_copy",
+                website_url=body.website_url if body else None,
+                plugin_name=body.plugin_name if body else None,
+                actor_user_id=user_id,
+            )
+        except AgentNotFoundInTenantError:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Agent not found in your authorized tenant",
+            )
+    return format_success(result)
 
 
 @router.post("/configs", status_code=status.HTTP_200_OK)

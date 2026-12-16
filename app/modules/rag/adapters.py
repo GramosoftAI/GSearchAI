@@ -10,6 +10,8 @@ class ChannelAdapter(Protocol):
 
 
 class DashboardAdapter:
+    channel = "dashboard"
+
     async def receive(self, websocket: WebSocket) -> dict:
         text = await websocket.receive_text()
         try:
@@ -45,6 +47,8 @@ class DashboardAdapter:
 
 
 class EmbedAdapter:
+    channel = "embed"
+
     async def receive(self, websocket: WebSocket) -> dict:
         return await websocket.receive_json()
 

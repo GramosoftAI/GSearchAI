@@ -3,6 +3,7 @@ import logging
 import httpx
 import os
 import time
+from typing import Awaitable, Callable, Optional
 from uuid import UUID
 from fastapi import WebSocket, WebSocketDisconnect
 from .schemas import UnifiedChatRequest
@@ -75,7 +76,10 @@ async def run_unified_rag_websocket_loop(
     chat_service,
     rag_service,
     session_id: str = None,
-    enable_memory: bool = True
+    enable_memory: bool = True,
+    pre_turn_check: Optional[Callable[[], Awaitable[bool]]] = None,
+    on_turn_start: Optional[Callable[[Optional[str]], Awaitable[None]]] = None,
+    on_turn_end: Optional[Callable[[Optional[str]], Awaitable[None]]] = None,
 ) -> None:
     """
     Channel-agnostic execution core for WebSockets.
@@ -98,6 +102,16 @@ async def run_unified_rag_websocket_loop(
             await adapter.send_error(websocket, str(e))
             continue
 
+        if pre_turn_check is not None:
+            allowed = await pre_turn_check()
+            if not allowed:
+                continue
+
+        if pre_turn_check is not None:
+            allowed = await pre_turn_check()
+            if not allowed:
+                continue
+
         turn_start_time = time.perf_counter()
 
         if not active_session_id and request.session_id:
@@ -105,10 +119,11 @@ async def run_unified_rag_websocket_loop(
 
         if not active_session_id:
             try:
+                default_title = "Website Chat" if channel == "embed" else "New Conversation"
                 new_session = await chat_service.chat_repo.create_session(
                     agent_id=agent_id,
                     user_id=user_id,
-                    title="New Conversation"
+                    title=default_title,
                 )
                 active_session_id = str(new_session.id)
                 await db.commit()
@@ -132,7 +147,12 @@ async def run_unified_rag_websocket_loop(
         async def _forward_event(event: LoopEvent):
             await adapter.send(websocket, event)
 
+        turn_started = False
         try:
+            if on_turn_start is not None:
+                await on_turn_start(active_session_id)
+                turn_started = True
+
             async def _fetch_chat_history():
                 if active_session_id:
                     return await chat_service.chat_repo.get_recent_messages(
@@ -478,4 +498,7 @@ async def run_unified_rag_websocket_loop(
                 await adapter.send(websocket, LoopEvent(type="done", escalation_detected=False))
             except Exception:
                 pass
+        finally:
+            if turn_started and on_turn_end is not None:
+                await on_turn_end(active_session_id)
 

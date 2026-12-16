@@ -22,8 +22,10 @@ from sqlalchemy import (
     Text,
     ForeignKey,
     UniqueConstraint,
+    CheckConstraint,
     Index,
     DateTime,
+    JSON,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.sql import func
@@ -139,8 +141,13 @@ class WidgetEmbedConfig(BaseModel):
 
     # -- Lead Capture ------------------------------------------------------
     lead_collection = Column(Boolean, nullable=False, default=False)
-    # JSONB: ["name", "email"] — validated against allowed field names in service
-    lead_fields = Column(JSONB, nullable=False, default=list, server_default='["name","email"]')
+    # JSONB in PostgreSQL, JSON in portable unit-test engines
+    lead_fields = Column(
+        JSON().with_variant(JSONB, "postgresql"),
+        nullable=False,
+        default=list,
+        server_default='["name","email"]',
+    )
     lead_timing = Column(String(20), nullable=False, default="pre-chat")  # 'pre-chat'|'post-chat'
 
     # -- Support Escalation ------------------------------------------------
@@ -219,4 +226,147 @@ class WidgetEmbedConfigHistory(Base):
         Index("ix_embed_history_config_id", "config_id"),
         Index("ix_embed_history_tenant_agent", "tenant_id", "agent_id"),
         Index("ix_embed_history_changed_at", "changed_at"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# ADMIN-CONTROLLED WEBSITE PLUGIN SERVICE STATE
+# ---------------------------------------------------------------------------
+
+
+class WebsitePluginService(BaseModel):
+    """Persistent service state (ACTIVE / STOPPED) for each agent's website plugin.
+
+    Keyed uniquely by (tenant_id, agent_id) so availability persists across
+    restarts, works consistently across multiple workers/instances, and is
+    independent of whether a WidgetEmbedConfig row has been saved yet.
+    """
+
+    __tablename__ = "website_plugin_services"
+
+    agent_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    plugin_name = Column(String(200), nullable=True)
+
+    # 'ACTIVE' | 'STOPPED'
+    status = Column(String(20), nullable=False, default="ACTIVE", index=True)
+
+    # Monotonic version incremented on every start/stop transition for concurrency safety
+    version = Column(Integer, nullable=False, default=1)
+
+    status_reason = Column(String(500), nullable=True)
+    status_changed_by = Column(UUID(as_uuid=True), nullable=True, index=True)
+    status_changed_at = Column(DateTime(timezone=True), nullable=True)
+    stopped_at = Column(DateTime(timezone=True), nullable=True)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+
+    # How/where this agent was confirmed/detected as a website plugin
+    embed_source = Column(String(64), nullable=True)
+    registered_website_url = Column(String(500), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "agent_id", name="uq_website_plugin_service_tenant_agent"),
+        CheckConstraint("status IN ('ACTIVE', 'STOPPED')", name="ck_website_plugin_service_status"),
+        Index("ix_website_plugin_service_tenant_status", "tenant_id", "status"),
+    )
+
+
+class WebsitePluginSession(BaseModel):
+    """Tracks distinct website plugin visitors, live sessions, and ongoing requests.
+
+    Keeps website plugin visitor telemetry strictly separate from registered users
+    assigned to an agent in the main application.
+    """
+
+    __tablename__ = "website_plugin_sessions"
+
+    agent_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+
+    visitor_id = Column(String(128), nullable=False, index=True)
+    session_key = Column(String(128), nullable=False, index=True)
+
+    chat_session_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("chat_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
+    transport = Column(String(20), nullable=False, default="websocket")
+    status = Column(String(20), nullable=False, default="active", index=True)
+
+    # Active in-flight turns/requests for graceful shutdown awareness
+    active_requests = Column(Integer, nullable=False, default=0)
+    total_requests = Column(Integer, nullable=False, default=0)
+
+    user_agent = Column(String(500), nullable=True)
+    client_ip = Column(String(64), nullable=True)
+    origin = Column(String(500), nullable=True)
+
+    last_seen_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=func.now(),
+        server_default=func.now(),
+        index=True,
+    )
+    disconnected_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "agent_id", "session_key", name="uq_website_plugin_session_key"),
+        CheckConstraint("status IN ('active', 'closed')", name="ck_website_plugin_session_status"),
+        Index("ix_website_plugin_session_tenant_agent_visitor", "tenant_id", "agent_id", "visitor_id"),
+        Index("ix_website_plugin_session_tenant_agent_status", "tenant_id", "agent_id", "status", "last_seen_at"),
+    )
+
+
+class WebsitePluginAuditLog(BaseModel):
+    """Immutable audit log of administrator Start/Stop actions on website plugins."""
+
+    __tablename__ = "website_plugin_audit_logs"
+
+    service_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("website_plugin_services.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    agent_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+
+    # 'STOP_SERVICE' | 'START_SERVICE'
+    action = Column(String(32), nullable=False, index=True)
+    previous_status = Column(String(20), nullable=False)
+    new_status = Column(String(20), nullable=False)
+
+    actor_user_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    actor_email = Column(String(255), nullable=True)
+    reason = Column(String(500), nullable=True)
+
+    usage_snapshot = Column(
+        JSON().with_variant(JSONB, "postgresql"),
+        nullable=False,
+        default=dict,
+    )
+    version_after = Column(Integer, nullable=False, default=1)
+
+    occurred_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=func.now(),
+        server_default=func.now(),
+        index=True,
+    )
+
+    __table_args__ = (
+        Index("ix_website_plugin_audit_tenant_agent_time", "tenant_id", "agent_id", "occurred_at"),
     )

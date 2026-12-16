@@ -95,3 +95,80 @@ class DisposableEmailCleanupResponse(BaseModel):
     disposable_emails: List[str] = []
     duplicate_emails: List[str] = []
 
+
+class WebsitePluginServiceActionRequest(BaseModel):
+    reason: Optional[str] = Field(None, max_length=500, description="Optional administrator reason")
+    expected_version: Optional[int] = Field(None, ge=1, description="Optional optimistic lock version")
+
+
+class WebsitePluginUsageStats(BaseModel):
+    agent_id: str
+    agent_name: str
+    plugin_name: str
+    service_status: str
+    version: int
+    has_custom_config: bool
+    is_registered: bool = True
+    embed_source: Optional[str] = None
+    registered_website_url: Optional[str] = None
+    total_plugin_users: int
+    active_plugin_users: int
+    active_sessions: int
+    ongoing_requests: int
+    has_ongoing_requests: bool
+    total_requests: int
+    total_sessions: int
+    agent_assigned_users_count: int
+    last_activity_at: Optional[str] = None
+    status_changed_at: Optional[str] = None
+    status_reason: Optional[str] = None
+
+
+class WebsitePluginSummaryItem(WebsitePluginUsageStats):
+    agent_is_active: bool = True
+    website_url: Optional[str] = None
+    stopped_at: Optional[str] = None
+    started_at: Optional[str] = None
+
+
+class WebsitePluginListResponse(BaseModel):
+    success: bool = True
+    plugins: List[WebsitePluginSummaryItem]
+    total: int
+    active_count: int
+    stopped_count: int
+
+
+class WebsitePluginUsageResponse(BaseModel):
+    success: bool = True
+    usage: WebsitePluginUsageStats
+    default_unavailable_message: str
+
+
+class WebsitePluginActionResponse(BaseModel):
+    success: bool = True
+    changed: bool
+    previous_status: str
+    plugin: WebsitePluginUsageStats
+    message: str
+
+
+class WebsitePluginAuditLogItem(BaseModel):
+    id: str
+    agent_id: str
+    action: str
+    previous_status: str
+    new_status: str
+    actor_user_id: str
+    actor_email: Optional[str] = None
+    reason: Optional[str] = None
+    usage_snapshot: Dict[str, Any] = {}
+    version_after: int
+    occurred_at: Optional[str] = None
+
+
+class WebsitePluginAuditListResponse(BaseModel):
+    success: bool = True
+    logs: List[WebsitePluginAuditLogItem]
+    total: int
+
