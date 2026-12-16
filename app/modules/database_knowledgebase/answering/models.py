@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..execution.models import CanonicalQueryResult
 from ..observability.models import PipelineTrace
+from ..visualization.models import VisualizationResponse
 
 
 class AnswerType(str, Enum):
@@ -131,4 +132,8 @@ class GroundedDatabaseAnswer(BaseModel):
     rephrased_query: Optional[str] = Field(
         default=None,
         description="Schema-enriched rephrased user query aligned with tables, columns, and relationships",
+    )
+    visualization: Optional[VisualizationResponse] = Field(
+        default=None,
+        description="Optional automated chart/KPI visualization metadata and ECharts option",
     )

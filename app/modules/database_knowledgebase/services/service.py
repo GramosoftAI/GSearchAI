@@ -8,7 +8,7 @@ import asyncio
 import logging
 import re
 import time
-from typing import Optional, List, Dict, Any, Set
+from typing import Optional, List, Dict, Any, Set, Tuple
 from datetime import datetime
 import uuid
 import sqlglot
@@ -614,6 +614,161 @@ class DatabaseKnowledgebaseService:
             kb_id=kb_id,
             schema=canonical_schema,
             database_description=entity.description or "",
+        )
+
+    @staticmethod
+    def _match_tables_and_aliases(
+        *,
+        user_query: str,
+        all_known_tables: List[str],
+        schema_doc_tables: Optional[List[str]] = None,
+        db_table_aliases: Optional[Dict[str, List[str]]] = None,
+        db_column_aliases: Optional[Dict[str, Dict[str, List[str]]]] = None,
+    ) -> Tuple[bool, set, List[Dict[str, str]], List[Dict[str, str]]]:
+        """Resolve explicit table names, spaced table phrases, table aliases, and column aliases.
+
+        Prevents generic column aliases (e.g. 'growth' mapped on Month_Wise_Growth) from
+        overriding explicit/spaced table matches (e.g. 'branch wise growth' -> Branch_Wise_Growth)
+        or hijacking schema context when another candidate table matches a distinguishing query cue.
+        """
+        import difflib
+
+        q_lower = (user_query or "").lower()
+        q_words = set(re.findall(r"\b[a-zA-Z0-9_]+\b", q_lower))
+        stripped_q_words = set(q_words)
+        for w in list(q_words):
+            for sfx in ("_guid", "_id", "_name", "_code", "_key", "_status", "_type", "_date"):
+                if w.endswith(sfx) and len(w) > len(sfx) + 2:
+                    stripped_q_words.add(w[: -len(sfx)])
+
+        explicit_table_found = False
+        direct_table_matched = False
+        matched_alias_tables: set = set()
+        resolved_table_alias_mappings: List[Dict[str, str]] = []
+        resolved_column_alias_mappings: List[Dict[str, str]] = []
+
+        # 1. Exact & spaced table name matches (longest table name first so more specific tables win)
+        for tbl in sorted(all_known_tables, key=len, reverse=True):
+            tbl_clean = tbl.lower()
+            tbl_spaced = re.sub(r"[_\-]+", " ", tbl_clean).strip()
+            matched_direct = (
+                tbl_clean in stripped_q_words
+                or (len(tbl_clean) >= 4 and tbl_clean in q_lower)
+                or (
+                    " " in tbl_spaced
+                    and len(tbl_spaced) >= 4
+                    and bool(re.search(rf"\b{re.escape(tbl_spaced)}\b", q_lower))
+                )
+            )
+            if matched_direct:
+                explicit_table_found = True
+                direct_table_matched = True
+                matched_alias_tables.add(tbl)
+                break
+
+        # 2. Bounded fuzzy match on single-token table names (e.g. 'affliate' -> 'affiliate')
+        if not explicit_table_found:
+            known_clean_map = {t.lower(): t for t in all_known_tables}
+            for w in stripped_q_words:
+                if len(w) >= 4:
+                    close_matches = difflib.get_close_matches(w, list(known_clean_map.keys()), n=1, cutoff=0.82)
+                    if close_matches:
+                        matched_tbl = known_clean_map[close_matches[0]]
+                        explicit_table_found = True
+                        direct_table_matched = True
+                        matched_alias_tables.add(matched_tbl)
+                        logger.info(f"[FUZZY_TABLE_MATCH] Query token '{w}' fuzzy-matched table '{matched_tbl}'")
+                        break
+
+        # 3. Configured table aliases
+        if db_table_aliases:
+            for tbl, aliases in db_table_aliases.items():
+                for alias in aliases:
+                    alias_clean = alias.strip().lower()
+                    if not alias_clean:
+                        continue
+                    alias_matched = (
+                        alias_clean in q_lower
+                        if " " in alias_clean
+                        else (alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower))
+                    )
+                    if alias_matched:
+                        explicit_table_found = True
+                        direct_table_matched = True
+                        matched_alias_tables.add(tbl)
+                        if not any(
+                            m.get("alias", "").lower() == alias_clean and m.get("table") == tbl
+                            for m in resolved_table_alias_mappings
+                        ):
+                            resolved_table_alias_mappings.append(
+                                {"alias": alias.strip(), "table": tbl}
+                            )
+
+        # 4. Configured column aliases
+        if db_column_aliases:
+            candidate_pool = list(
+                dict.fromkeys([t for t in (schema_doc_tables or []) if t] + list(all_known_tables))
+            )
+            matched_lowers = {t.lower() for t in matched_alias_tables}
+
+            for tbl, cols in db_column_aliases.items():
+                for col_name, aliases in cols.items():
+                    for alias in aliases:
+                        alias_clean = alias.strip().lower()
+                        if not alias_clean:
+                            continue
+                        alias_matched = (
+                            alias_clean in q_lower
+                            if " " in alias_clean
+                            else (alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower))
+                        )
+                        if not alias_matched:
+                            continue
+
+                        if direct_table_matched and tbl.lower() not in matched_lowers:
+                            # Direct/spaced table already matched (e.g. Branch_Wise_Growth);
+                            # don't let another table's column alias hijack schema selection.
+                            continue
+
+                        resolved_column_alias_mappings.append(
+                            {
+                                "alias": alias.strip(),
+                                "table": tbl,
+                                "column": col_name,
+                            }
+                        )
+
+                        if not direct_table_matched:
+                            # Guard: if query contains a strong table token matching a different
+                            # candidate table (e.g. 'branch' for Branch_Wise_Growth) while absent
+                            # from `tbl` (Month_Wise_Growth), do not silently force `tbl` alone.
+                            tbl_tokens = {
+                                p for p in re.split(r"[_\-\s]+", tbl.split(".")[-1].lower()) if len(p) >= 3
+                            }
+                            other_table_cues = False
+                            for other_t in candidate_pool:
+                                if other_t.split(".")[-1].lower() == tbl.split(".")[-1].lower():
+                                    continue
+                                other_tokens = {
+                                    p
+                                    for p in re.split(r"[_\-\s]+", other_t.split(".")[-1].lower())
+                                    if len(p) >= 3
+                                }
+                                exclusive_hits = (other_tokens - tbl_tokens) & q_words
+                                # Require non-alias distinguishing word overlap (e.g. 'branch')
+                                if exclusive_hits - {alias_clean}:
+                                    other_table_cues = True
+                                    break
+                            if not other_table_cues:
+                                explicit_table_found = True
+                                matched_alias_tables.add(tbl)
+                                matched_lowers.add(tbl.lower())
+
+        return (
+            explicit_table_found,
+            matched_alias_tables,
+            resolved_table_alias_mappings,
+            resolved_column_alias_mappings,
         )
 
     async def retrieve_schema_phase3(
@@ -1513,93 +1668,22 @@ class DatabaseKnowledgebaseService:
                     logger.debug(f"Failed to fetch table aliases: {ex_alias}")
 
                 # Track resolved column alias mappings: alias_token -> {table, column, alias}
-                resolved_column_alias_mappings: List[Dict[str, str]] = []
-
-                # Check for explicit mention in query:
-                # 1. Direct table name (e.g. "adt_work_flows", "cm_cate_log")
-                # 2. Table alias / alternative name (e.g. "category log", "attendance")
-                # 3. Column alias / alternative name (e.g. "workflow stage" directly resolves to table "adt_work_flows")
-                q_words = set(re.findall(r"\b[a-zA-Z0-9_]+\b", user_query.lower()))
-                q_lower = user_query.lower()
-                explicit_table_found = False
-                matched_alias_tables = set()
-
-                import difflib
-                stripped_q_words = set(q_words)
-                for w in list(q_words):
-                    for sfx in ("_guid", "_id", "_name", "_code", "_key", "_status", "_type", "_date"):
-                        if w.endswith(sfx) and len(w) > len(sfx) + 2:
-                            stripped_q_words.add(w[:-len(sfx)])
-
-                for tbl in all_known_tables:
-                    tbl_clean = tbl.lower()
-                    if tbl_clean in stripped_q_words or (len(tbl_clean) >= 4 and tbl_clean in q_lower):
-                        explicit_table_found = True
-                        matched_alias_tables.add(tbl)
-                        break
-
-                # Dynamic Fuzzy match for typos in table names (e.g. 'affliate' -> 'affiliate')
-                if not explicit_table_found:
-                    known_clean_map = {t.lower(): t for t in all_known_tables}
-                    for w in stripped_q_words:
-                        if len(w) >= 4:
-                            close_matches = difflib.get_close_matches(w, list(known_clean_map.keys()), n=1, cutoff=0.82)
-                            if close_matches:
-                                matched_tbl = known_clean_map[close_matches[0]]
-                                explicit_table_found = True
-                                matched_alias_tables.add(matched_tbl)
-                                logger.info(f"[FUZZY_TABLE_MATCH] Query token '{w}' fuzzy-matched table '{matched_tbl}'")
-                                break
-
-                if db_table_aliases:
-                    for tbl, aliases in db_table_aliases.items():
-                        for alias in aliases:
-                            alias_clean = alias.strip().lower()
-                            if not alias_clean:
-                                continue
-                            alias_matched = False
-                            if " " in alias_clean:
-                                if alias_clean in q_lower:
-                                    alias_matched = True
-                            else:
-                                if alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower):
-                                    alias_matched = True
-                            if alias_matched:
-                                explicit_table_found = True
-                                matched_alias_tables.add(tbl)
-                                if not any(m.get("alias", "").lower() == alias_clean and m.get("table") == tbl for m in resolved_table_alias_mappings):
-                                    resolved_table_alias_mappings.append({
-                                        "alias": alias.strip(),
-                                        "table": tbl,
-                                    })
-                                    logger.info(f"[TABLE_ALIAS_MATCH] Query matched table alias '{alias}' -> table '{tbl}'")
-
-                # Also check column aliases: if user mentions a column alias, it uniquely identifies the intended table
-                # AND we must track the mapping so the SQL generator knows it's a column reference, NOT a filter value
-                if db_column_aliases:
-                    for tbl, cols in db_column_aliases.items():
-                        for col_name, aliases in cols.items():
-                            for alias in aliases:
-                                alias_clean = alias.strip().lower()
-                                if not alias_clean:
-                                    continue
-                                alias_matched = False
-                                if " " in alias_clean:
-                                    if alias_clean in q_lower:
-                                        alias_matched = True
-                                else:
-                                    if alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower):
-                                        alias_matched = True
-                                if alias_matched:
-                                    if not explicit_table_found:
-                                        explicit_table_found = True
-                                    matched_alias_tables.add(tbl)
-                                    resolved_column_alias_mappings.append({
-                                        "alias": alias.strip(),
-                                        "table": tbl,
-                                        "column": col_name,
-                                    })
-                                    logger.info(f"[COLUMN_ALIAS_MATCH] Query matched column alias '{alias}' -> table '{tbl}', col '{col_name}'")
+                (
+                    explicit_table_found,
+                    matched_alias_tables,
+                    resolved_table_alias_mappings,
+                    resolved_column_alias_mappings,
+                ) = self._match_tables_and_aliases(
+                    user_query=user_query,
+                    all_known_tables=all_known_tables,
+                    schema_doc_tables=[d.get("table_name", "") for d in schema_docs if d.get("table_name")],
+                    db_table_aliases=db_table_aliases,
+                    db_column_aliases=db_column_aliases,
+                )
+                for _m in resolved_table_alias_mappings:
+                    logger.info(f"[TABLE_ALIAS_MATCH] Query matched table alias '{_m['alias']}' -> table '{_m['table']}'")
+                for _m in resolved_column_alias_mappings:
+                    logger.info(f"[COLUMN_ALIAS_MATCH] Query matched column alias '{_m['alias']}' -> table '{_m['table']}', col '{_m['column']}'")
 
                 # If query matched specific table(s) via alias (table or column alias), ensure schema_docs contains them
                 if explicit_table_found and matched_alias_tables:
@@ -2119,7 +2203,20 @@ class DatabaseKnowledgebaseService:
                     if c_clean and c_clean not in target_column_names:
                         target_column_names.append(c_clean)
 
-            # Pre-SQL Column-Scoped Value Resolution (Hybrid ILIKE 3-to-max + pg_trgm + KB Knowledge Cache)
+            # Dynamic Schema-Aware Slot Extraction + Query Enrichment (single LLM pass)
+            from ..sql_generator.query_enricher import DynamicQueryEnricher, QuerySlotExtractionResult
+            slot_extraction: Optional[QuerySlotExtractionResult] = None
+            if use_llm:
+                slot_extraction = await DynamicQueryEnricher.extract_slots_and_enrich(
+                    user_query=user_query,
+                    schema_docs=docs_for_sql,
+                    selected_tables=effective_selected_tables,
+                    resolved_entities=resolved_dimension_entities,
+                    table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                    column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                )
+
+            # Pre-SQL Column-Scoped Value Resolution (Hybrid LLM Slots + ILIKE/pg_trgm DB Verifier + KB Cache)
             try:
                 from ..semantic.value_resolver import resolve_column_values_with_disambiguation
                 from ..execution.connection_helper import connect_to_database
@@ -2127,7 +2224,8 @@ class DatabaseKnowledgebaseService:
 
                 _probe_table_cols: Dict[str, List[str]] = {}
                 _probe_col_types: Dict[str, Dict[str, str]] = {}
-                for doc in docs_for_sql[:4]:
+                _docs_for_probe = docs_for_sql if (slot_extraction and slot_extraction.llm_succeeded) else docs_for_sql[:4]
+                for doc in _docs_for_probe:
                     doc_tbl = doc.get("table_name")
                     if not doc_tbl:
                         continue
@@ -2187,7 +2285,24 @@ class DatabaseKnowledgebaseService:
                             tenant_id=self.tenant_id,
                             column_aliases=db_column_aliases if db_column_aliases else None,
                             column_types=_probe_col_types if _probe_col_types else None,
-                            pre_resolved_entities=resolved_entities,
+                            pre_resolved_entities=(
+                                list(resolved_entities or []) + list(resolved_dimension_entities or [])
+                            ),
+                            llm_filter_slots=(
+                                [f.model_dump() for f in slot_extraction.filters]
+                                if slot_extraction and slot_extraction.llm_succeeded
+                                else None
+                            ),
+                            projected_columns=(
+                                slot_extraction.projected_columns
+                                if slot_extraction and slot_extraction.llm_succeeded
+                                else None
+                            ),
+                            target_tables=(
+                                slot_extraction.target_tables
+                                if slot_extraction and slot_extraction.llm_succeeded
+                                else None
+                            ),
                         )
                     finally:
                         if _probe_conn_holder["conn"] is not None:
@@ -2222,16 +2337,23 @@ class DatabaseKnowledgebaseService:
             except Exception as _vr_err:
                 logger.debug(f"[VALUE_RESOLVER] Skipped pre-SQL value resolution: {_vr_err}")
 
-            # Dynamic Schema-Aware Query Enrichment (Rewrites ambiguous/informal questions using actual schema)
-            from ..sql_generator.query_enricher import DynamicQueryEnricher
-            enriched_user_query = await DynamicQueryEnricher.enrich_query(
-                user_query=user_query,
-                schema_docs=docs_for_sql,
-                selected_tables=effective_selected_tables,
-                resolved_entities=resolved_dimension_entities,
-                table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
-                column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
-            )
+            # Reuse enriched query from single-pass slot extraction when available; otherwise fall back cleanly.
+            if slot_extraction and slot_extraction.llm_succeeded and slot_extraction.enriched_query:
+                enriched_user_query = DynamicQueryEnricher.apply_resolved_entities(
+                    slot_extraction.enriched_query,
+                    resolved_dimension_entities,
+                )
+            elif use_llm:
+                enriched_user_query = await DynamicQueryEnricher.enrich_query(
+                    user_query=user_query,
+                    schema_docs=docs_for_sql,
+                    selected_tables=effective_selected_tables,
+                    resolved_entities=resolved_dimension_entities,
+                    table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                    column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                )
+            else:
+                enriched_user_query = user_query
 
             candidate_sql_raw = await GroundedSQLGenerator.generate_sql(
                 question=enriched_user_query,

@@ -10,6 +10,8 @@ from enum import Enum
 import uuid
 from datetime import datetime
 
+from app.modules.database_knowledgebase.visualization.models import VisualizationResponse
+
 
 class DatabaseType(str, Enum):
     POSTGRESQL = "postgresql"
@@ -124,10 +126,17 @@ class SyncResult(BaseModel):
 
 class QueryRequest(BaseModel):
     """Request payload to query the database using natural language."""
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
     query: str = Field(..., description="Natural language question, e.g. 'What tasks did Arun complete this week?'")
     top_k_tables: int = Field(default=6, ge=1, le=20, description="Number of relevant table docs to retrieve via pgvector")
     model: Optional[str] = Field(default=None, description="Override LLM model (defaults to DeepSeek)")
     resolved_entities: Optional[List[Dict[str, Any]]] = Field(default=None, description="Explicit entity resolution (e.g. user ID 113)")
+    include_visualization: Optional[bool] = Field(
+        default=None,
+        alias="includeVisualization",
+        description="Optional per-request override to enable/disable chart visualization generation",
+    )
 
 
 class QueryResponse(BaseModel):
@@ -146,3 +155,4 @@ class QueryResponse(BaseModel):
     disambiguation_options: Optional[List[Dict[str, Any]]] = None
     disambiguation_entity_type: Optional[str] = None
     disambiguation_context: Optional[Dict[str, Any]] = None
+    visualization: Optional[VisualizationResponse] = None

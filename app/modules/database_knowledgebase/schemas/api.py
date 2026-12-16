@@ -132,6 +132,11 @@ class DatabaseQueryApiRequest(BaseModel):
     resolved_entities: Optional[List[Dict[str, Any]]] = Field(default=None, description="Pre-resolved entities to bypass extraction/collision checks")
     selected_tables: Optional[List[str]] = Field(default=None, alias="selectedTables", description="Explicit user-selected tables to target directly")
     execution_strategy: Optional[str] = Field(default=None, alias="executionStrategy", description="Strategy when querying multiple tables: 'separate' | 'union'")
+    include_visualization: Optional[bool] = Field(
+        default=None,
+        alias="includeVisualization",
+        description="Optional per-request override to enable/disable chart visualization generation",
+    )
 
 
 

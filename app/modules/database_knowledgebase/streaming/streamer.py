@@ -40,13 +40,67 @@ async def stream_database_query(
     resolved_entities: Optional[list] = None,
     selected_tables: Optional[list] = None,
     execution_strategy: Optional[str] = None,
+    include_visualization: Optional[bool] = None,
+    visualization_service: Optional[Any] = None,
+    visualization_timeout_seconds: float = 20.0,
 ) -> AsyncGenerator[str, None]:
     """
     Asynchronously executes a database query and streams lifecycle events as SSE frames.
     """
+    from app.core.config import get_settings
+    from app.modules.database_knowledgebase.visualization.service import VisualizationService
+
     correlation_id = getattr(request.state, "request_id", None) or str(uuid.uuid4())
     query_id = str(uuid.uuid4())
-    sink = DatabasePipelineEventSink(correlation_id=correlation_id, query_id=query_id)
+    settings = get_settings()
+    viz_enabled = VisualizationService.is_enabled(settings, include_visualization)
+
+    async def _emit_visualization_before_complete(active_sink: DatabasePipelineEventSink) -> None:
+        if not viz_enabled or not active_sink.last_answer_payload:
+            return
+        try:
+            from app.modules.NEW_DB.schemas import QueryResponse
+
+            ans = active_sink.last_answer_payload
+            pseudo_resp = QueryResponse(
+                success=True,
+                query=user_query,
+                answer=str(ans.get("answer_text") or ""),
+                sql="",
+                rows=list(ans.get("rows") or []),
+                columns=list(ans.get("columns") or []),
+                row_count=int(ans.get("row_count") or 0),
+                truncated=bool(ans.get("truncated", False)),
+            )
+            viz_svc = visualization_service or VisualizationService()
+            viz_resp = await asyncio.wait_for(
+                viz_svc.generate_visualization(
+                    user_question=user_query,
+                    query_result=pseudo_resp,
+                    use_llm=use_llm,
+                    tenant_id=str(getattr(service, "tenant_id", "")) or None,
+                    user_id=str(getattr(service, "user_id", "")) or None,
+                    kb_id=str(kb_id),
+                ),
+                timeout=visualization_timeout_seconds,
+            )
+            await active_sink.emit(
+                DatabaseStreamEventType.VISUALIZATION_READY,
+                stage="VISUALIZATION",
+                status="completed",
+                data=viz_resp.model_dump(mode="json"),
+            )
+        except Exception as viz_err:
+            logger.warning(
+                f"SSE visualization emission failed safely for query {query_id}: "
+                f"{type(viz_err).__name__}: {viz_err}"
+            )
+
+    sink = DatabasePipelineEventSink(
+        correlation_id=correlation_id,
+        query_id=query_id,
+        before_stream_completed=_emit_visualization_before_complete if viz_enabled else None,
+    )
 
     done_event = asyncio.Event()
 

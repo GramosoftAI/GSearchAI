@@ -72,6 +72,9 @@ Rules:
      * Tables often have multiple rows per entity (e.g. one row per month/transaction for each product or branch). NEVER rank unaggregated single rows with `ORDER BY raw_metric_col DESC LIMIT 1` when the user asks which `<entity>` (product, branch, customer, etc.) has the highest/lowest/most `<metric>`!
      * You MUST `GROUP BY` the entity column, aggregate with `SUM(<metric_col>)` (filtering `WHERE <metric_col> IS NOT NULL` or `HAVING SUM(<metric_col>) IS NOT NULL`), and **ALWAYS project BOTH the entity column AND the aggregated total** (e.g., `SELECT product_name, SUM(fy_2026_27_sales_inr) AS total_sales ... GROUP BY product_name ORDER BY total_sales DESC NULLS LAST LIMIT 1`).
      * **POSTGRESQL NULLS ORDERING (CRITICAL):** In PostgreSQL, `ORDER BY col DESC` puts `NULL` values FIRST! Always include `NULLS LAST` on `ORDER BY ... DESC` (and `WHERE metric_col IS NOT NULL` when ranking) so `NULL` rows never win `LIMIT 1`!
+   - COMPARISON / DIFFERENCE / VARIANCE QUERIES ("DIFFERENCE BETWEEN A AND B", "COMPARE A VS B") (CRITICAL):
+     * When the user asks for the sales/amount/count difference, variance, gap, or comparison between 2 or more specific items (e.g. `"sales difference between 045AIR and 016NFR"`), NEVER return only a single subtracted scalar column (`sales_difference`)!
+     * Instead, project each compared item and its aggregated metric using `GROUP BY` (e.g., `SELECT product_code, SUM(sales_col) AS total_sales FROM ... WHERE product_code IN ('045AIR', '016NFR') GROUP BY product_code ORDER BY total_sales DESC NULLS LAST LIMIT 50`) so BOTH underlying totals and their exact difference can be presented cleanly in tables, text, and charts!
 4. BOOLEAN OPERATOR PRECEDENCE (MANDATORY): When combining OR conditions with AND in a WHERE clause, you MUST wrap all OR conditions in parentheses!
    Example: WHERE (col1 {like_op} '%term%' OR col2 {like_op} '%term%') AND date_col = '2026-10-16'
    Never omit parentheses around the OR group, as AND binds tighter than OR.
@@ -106,8 +109,12 @@ Rules:
    - CRITICAL POSTGRESQL SYNTAX RULE: When using `SELECT DISTINCT`, every expression in `ORDER BY` MUST appear in the `SELECT` list.
      For example, `SELECT DISTINCT col::date ... ORDER BY col::date DESC` is valid; `SELECT DISTINCT col::date ... ORDER BY col DESC` will throw a syntax error.
      If you only need the latest or earliest single record with `LIMIT 1`, write: `SELECT col::date ... ORDER BY col DESC LIMIT 1` without `DISTINCT`.
-11. SPLIT NAME COLUMNS:
-   - Check the columns of the `users` table: if it contains `firstname` and `lastname` instead of `name`, match using `(u.firstname ILIKE '%...%' OR u.lastname ILIKE '%...%')` and select using `CONCAT(u.firstname, ' ', u.lastname)`. NEVER reference `u.name` unless `name` actually exists in its schema!
+11. SPLIT NAME COLUMNS (CRITICAL):
+   - Check the columns of the `users` table: if it contains `firstname` and `lastname` instead of `name`:
+     * When the user specifies a multi-word name or name + initial (e.g., `'arun n'`, `'John Doe'`), NEVER combine `firstname` and `lastname` with `OR` (e.g., NEVER write `u.firstname ILIKE '%arun%' OR u.lastname ILIKE '%n%'` — that falsely matches unrelated users!).
+     * You MUST require ALL name parts together using `AND` / `CONCAT`: e.g., `(u.firstname {like_op} '%arun%' AND u.lastname {like_op} 'n%')` or `CONCAT(u.firstname, ' ', u.lastname) {like_op} '%arun n%'` (wrapped in parentheses). For short 1-2 character last initials (`'n'`), prefer prefix match `u.lastname {like_op} 'n%'` rather than `'%n%'`.
+     * ONLY use `(u.firstname {like_op} '%single%' OR u.lastname {like_op} '%single%')` when the user gave a SINGLE name word with no second name/initial.
+   - Select display names using `CONCAT(u.firstname, ' ', u.lastname)`. NEVER reference `u.name` unless `name` actually exists in its schema!
 12. POLYMORPHIC AND DUAL ASSOCIATIONS (`entity_type` / `entity_id`):
    - Tables tracking activities, timesheets, or logs (e.g. `time_entries`, `journals`, `activities`) often support polymorphic links where direct foreign keys (like `work_package_id`) may be NULL in favor of `(entity_type = 'WorkPackage' AND entity_id = wp.id)` or `(journable_type = 'WorkPackage' AND journable_id = wp.id)`.
    - When joining between work items and time/activity logs, accommodate both columns:

@@ -11,6 +11,10 @@ import uuid
 import logging
 
 from app.core.database import get_db
+from app.modules.database_knowledgebase.visualization.models import (
+    ChartSwitchRequest,
+    VisualizationResponse,
+)
 from .service import NewDBService
 from .schemas import (
     DBConnectionConfig,
@@ -88,6 +92,12 @@ async def sync_database(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Sync failed: {e}")
 
 
+def get_new_db_visualization_service():
+    """Factory helper providing VisualizationService for direct NEW_DB route."""
+    from app.modules.database_knowledgebase.visualization.service import VisualizationService
+    return VisualizationService()
+
+
 @router.post(
     "/{id}/query",
     response_model=QueryResponse,
@@ -97,21 +107,95 @@ async def sync_database(
 async def query_database(
     id: uuid.UUID,
     payload: QueryRequest,
+    request: Request,
     service: NewDBService = Depends(get_new_db_service),
 ):
     try:
-        return await service.query_database(
+        resp = await service.query_database(
             kb_id=id,
             user_query=payload.query,
             top_k=payload.top_k_tables,
             model=payload.model,
             resolved_entities=payload.resolved_entities,
         )
+        from app.core.config import get_settings
+        from app.modules.database_knowledgebase.visualization.service import VisualizationService
+
+        settings = get_settings()
+        raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
+        effective_user_id = str(raw_user_id) if raw_user_id else None
+        if (
+            VisualizationService.is_enabled(settings, payload.include_visualization)
+            and resp.success
+            and not getattr(resp, "disambiguation_options", None)
+        ):
+            try:
+                viz_svc = get_new_db_visualization_service()
+                resp.visualization = await viz_svc.generate_visualization(
+                    user_question=payload.query,
+                    query_result=resp,
+                    tenant_id=service.tenant_id,
+                    user_id=effective_user_id,
+                    kb_id=str(id),
+                )
+            except Exception as viz_err:
+                logger.warning(
+                    f"[NEW_DB] Visualization isolated failure for KB {id}: "
+                    f"{type(viz_err).__name__}: {viz_err}"
+                )
+        return resp
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
     except Exception as e:
         logger.error(f"[NEW_DB] Query failed for KB {id}: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Query failed: {e}")
+
+
+@router.post(
+    "/{id}/visualization/switch",
+    response_model=VisualizationResponse,
+    summary="Switch Chart Type for Retained NEW_DB Query Result",
+    description="Rebuilds an Apache ECharts option for a supported alternative chart type using the retained result without re-executing SQL or calling the LLM.",
+)
+async def switch_new_db_visualization(
+    id: uuid.UUID,
+    payload: ChartSwitchRequest,
+    request: Request,
+    service: NewDBService = Depends(get_new_db_service),
+):
+    from app.core.config import get_settings
+    from app.modules.database_knowledgebase.visualization.service import VisualizationService
+
+    settings = get_settings()
+    if not VisualizationService.is_enabled(settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Visualization feature is disabled.",
+        )
+
+    try:
+        await service.get_connection_config(id)
+    except ValueError as val_err:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(val_err),
+        )
+
+    raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
+    effective_user_id = str(raw_user_id) if raw_user_id else None
+
+    try:
+        viz_svc = get_new_db_visualization_service()
+        return await viz_svc.switch_chart_type(
+            result_id=payload.result_id,
+            requested_chart_type=payload.chart_type,
+            tenant_id=service.tenant_id,
+            user_id=effective_user_id,
+            kb_id=str(id),
+        )
+    except Exception as exc:
+        code, detail = VisualizationService.resolve_switch_http_error(exc)
+        raise HTTPException(status_code=code, detail=detail)
 
 
 @router.get(

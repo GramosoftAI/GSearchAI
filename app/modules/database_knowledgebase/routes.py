@@ -52,6 +52,7 @@ from .planning.models import QueryPlanIR
 from .sql_generator.repair import ValidatedCandidateSQL
 from .execution import CanonicalQueryResult, ExecutionConfig
 from .answering import GroundedDatabaseAnswer
+from .visualization.models import ChartSwitchRequest, VisualizationResponse
 from .schemas.connection import DatabaseConnectionConfig, ConnectionTestResult
 from .observability import DatabaseKnowledgebaseMetrics
 from .schemas.audit_api import AuditLogFilterParams, AuditLogListResponse
@@ -87,6 +88,47 @@ async def get_service(
             scoped_user_id = None
 
     return DatabaseKnowledgebaseService(db=db, tenant_id=tenant_id, user_id=scoped_user_id)
+
+
+def get_visualization_service():
+    """Dependency/factory helper providing VisualizationService."""
+    from .visualization.service import VisualizationService
+    return VisualizationService()
+
+
+async def _attach_visualization(
+    *,
+    answer: GroundedDatabaseAnswer,
+    user_query: str,
+    use_llm: bool,
+    include_visualization: Optional[bool],
+    tenant_id: Optional[str],
+    user_id: Optional[str],
+    settings: Any,
+    visualization_service: Optional[Any] = None,
+) -> GroundedDatabaseAnswer:
+    """Safely attach optional visualization to GroundedDatabaseAnswer for both paths."""
+    from .visualization.service import VisualizationService
+
+    if not VisualizationService.is_enabled(settings, include_visualization):
+        return answer
+
+    try:
+        viz_svc = visualization_service or get_visualization_service()
+        answer.visualization = await viz_svc.generate_visualization(
+            user_question=user_query,
+            query_result=answer,
+            use_llm=use_llm,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            kb_id=str(answer.database_knowledgebase_id),
+        )
+    except Exception as exc:
+        logger.warning(
+            f"[Visualization] Attachment error isolated from SQL response "
+            f"(tenant={tenant_id}, query_id={answer.query_id}): {type(exc).__name__}: {exc}"
+        )
+    return answer
 
 
 @router.post(
@@ -421,7 +463,7 @@ async def query_database(
             truncated=query_res.truncated,
             execution_time_ms=query_res.execution_time_ms,
         )
-        return GroundedDatabaseAnswer(
+        answer = GroundedDatabaseAnswer(
             query_id=trace_id,
             database_knowledgebase_id=id,
             schema_version="new_db",
@@ -442,6 +484,15 @@ async def query_database(
                 "source": "NEW_DB",
             },
         )
+        return await _attach_visualization(
+            answer=answer,
+            user_query=payload.query,
+            use_llm=payload.use_llm,
+            include_visualization=payload.include_visualization,
+            tenant_id=str(service.tenant_id),
+            user_id=str(service.user_id) if service.user_id else None,
+            settings=settings,
+        )
     from fastapi.responses import JSONResponse
     from .disambiguation.exceptions import DisambiguationRequiredError
     
@@ -454,7 +505,7 @@ async def query_database(
     request_id = getattr(request.state, "request_id", None) if hasattr(request, "state") else None
     
     try:
-        return await service.query_database(
+        answer = await service.query_database(
             kb_id=id,
             user_query=payload.query,
             top_k_tables=payload.top_k_tables,
@@ -465,6 +516,15 @@ async def query_database(
             resolved_entities=payload.resolved_entities,
             selected_tables=payload.selected_tables,
             execution_strategy=payload.execution_strategy,
+        )
+        return await _attach_visualization(
+            answer=answer,
+            user_query=payload.query,
+            use_llm=payload.use_llm,
+            include_visualization=payload.include_visualization,
+            tenant_id=str(service.tenant_id),
+            user_id=str(service.user_id) if service.user_id else None,
+            settings=settings,
         )
     except DisambiguationRequiredError as e:
         return JSONResponse(
@@ -520,6 +580,7 @@ async def stream_query_database(
             resolved_entities=payload.resolved_entities,
             selected_tables=payload.selected_tables,
             execution_strategy=payload.execution_strategy,
+            include_visualization=payload.include_visualization,
         ),
 
         media_type="text/event-stream",
@@ -529,6 +590,52 @@ async def stream_query_database(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post(
+    "/{id}/visualization/switch",
+    response_model=VisualizationResponse,
+    summary="Switch Chart Type for Retained Query Result",
+    description="Rebuilds an Apache ECharts option for a supported alternative chart type using the retained result without re-executing SQL or calling the LLM.",
+)
+async def switch_visualization_chart(
+    id: uuid.UUID,
+    payload: ChartSwitchRequest,
+    request: Request,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    from app.core.config import get_settings
+    from .visualization.service import VisualizationService
+
+    entity = await service.repo.get_by_id(id)
+    if not entity:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Database knowledgebase '{id}' not found.",
+        )
+
+    settings = get_settings()
+    if not VisualizationService.is_enabled(settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Visualization feature is disabled.",
+        )
+
+    raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
+    effective_user_id = str(service.user_id or raw_user_id) if (service.user_id or raw_user_id) else None
+
+    try:
+        viz_svc = get_visualization_service()
+        return await viz_svc.switch_chart_type(
+            result_id=payload.result_id,
+            requested_chart_type=payload.chart_type,
+            tenant_id=str(service.tenant_id),
+            user_id=effective_user_id,
+            kb_id=str(id),
+        )
+    except Exception as exc:
+        code, detail = VisualizationService.resolve_switch_http_error(exc)
+        raise HTTPException(status_code=code, detail=detail)
 
 
 @router.post(

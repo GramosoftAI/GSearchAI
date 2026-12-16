@@ -490,6 +490,9 @@ class Settings(BaseSettings):
     db_kb_deterministic_sql_enabled: bool = True
     db_kb_deterministic_answer_enabled: bool = True
     db_kb_pipeline_mode: str = "grounded_docs"  # "grounded_docs" (D:\DB\main architecture) or "legacy_planner"
+    db_kb_visualization_enabled: bool = True
+    db_kb_visualization_ttl_seconds: int = 900
+    db_kb_visualization_max_payload_bytes: int = 2_097_152
 
     # ============= CORS =============
 
