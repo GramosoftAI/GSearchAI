@@ -29,6 +29,8 @@ from .schemas import (
     AnnouncementResponse,
     DisposableEmailCleanupResponse,
     WebsitePluginActionResponse,
+    WebsitePluginAttachmentSettingRequest,
+    WebsitePluginAttachmentSettingResponse,
     WebsitePluginAuditListResponse,
     WebsitePluginListResponse,
     WebsitePluginServiceActionRequest,
@@ -551,5 +553,45 @@ async def list_website_plugin_audit_logs(
         success=True,
         logs=logs,
         total=len(logs),
+    )
+
+
+@router.patch(
+    "/website-plugins/{agent_id}/attachments",
+    response_model=WebsitePluginAttachmentSettingResponse,
+    summary="Enable or disable file attachments for an embedded agent (Admin only)",
+)
+async def update_website_plugin_file_attachments(
+    agent_id: UUID,
+    request: Request,
+    body: WebsitePluginAttachmentSettingRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist per-agent embedded file attachment setting for authorized tenant admins."""
+    user, tenant_id = await _verify_tenant_admin_access(request, db)
+    try:
+        result = await WebsitePluginServiceManager.update_file_attachments_setting(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            enabled=body.enable_file_attachments,
+            actor_user=user,
+        )
+    except AgentNotFoundInTenantError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Website plugin agent not found in your authorized tenant",
+        )
+
+    enabled_state = bool(result["enable_file_attachments"])
+    return WebsitePluginAttachmentSettingResponse(
+        success=True,
+        agent_id=result["agent_id"],
+        enable_file_attachments=enabled_state,
+        message=(
+            "File attachments enabled for embedded agent."
+            if enabled_state
+            else "File attachments disabled for embedded agent."
+        ),
     )
 

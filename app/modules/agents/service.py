@@ -64,6 +64,7 @@ class AgentService:
         self,
         user_id: str,
         request: schemas.AgentCreate,
+        is_admin: bool = False,
     ) -> dict:
         """
         Create a new agent in BOTH PostgreSQL and Neo4j (WITH COMPENSATION).
@@ -91,6 +92,13 @@ class AgentService:
         """
         agent_id = None
         try:
+            # Admin-only guard: non-admins cannot enable/configure embedded file attachments
+            if request.enable_file_attachments is not None and not is_admin:
+                return format_error(
+                    "Only administrators can configure file attachments for embedded agents.",
+                    meta={"status_code": 403},
+                )
+
             # ============= STEP 0.1: VALIDATION: Personality exists with retry =============
             if request.personality_id:
                 from app.modules.personalities.models import Personality
@@ -152,6 +160,11 @@ class AgentService:
                     website_url=request.website_url,
                     fallback_message_enabled=request.fallback_message_enabled,
                     brand_persona=request.brand_persona,
+                    enable_file_attachments=(
+                        bool(request.enable_file_attachments)
+                        if (is_admin and request.enable_file_attachments is not None)
+                        else False
+                    ),
                 )
             except IntegrityError as e:
                 # Catch TOCTOU issues where personality is deleted right after our check
@@ -564,6 +577,13 @@ class AgentService:
             Dict with success, updated agent, or error
         """
         try:
+            # Admin-only guard: non-admins cannot modify embedded file attachment setting
+            if request.enable_file_attachments is not None and not is_admin:
+                return format_error(
+                    "Only administrators can configure file attachments for embedded agents.",
+                    meta={"status_code": 403},
+                )
+
             # Extract non-None fields
             update_data = {
                 k: v for k, v in request.model_dump().items() if v is not None

@@ -240,6 +240,26 @@ class WebsitePluginServiceManager:
         async with get_db_with_tenant(str(tenant_id)) as fresh_db:
             return await cls.get_plugin_status(fresh_db, tenant_id, agent_id)
 
+    @classmethod
+    async def check_file_attachments_enabled_fresh(
+        cls,
+        tenant_id: Union[str, uuid.UUID],
+        agent_id: Union[str, uuid.UUID],
+    ) -> bool:
+        """Read latest Agent.enable_file_attachments directly from DB without stale session caching."""
+        t_uuid = normalize_uuid(tenant_id)
+        a_uuid = normalize_uuid(agent_id)
+        async with get_db_with_tenant(str(t_uuid)) as fresh_db:
+            res = await fresh_db.execute(
+                select(Agent.enable_file_attachments).where(
+                    Agent.id == a_uuid,
+                    Agent.tenant_id == t_uuid,
+                    Agent.deleted_at.is_(None),
+                )
+            )
+            val = res.scalar_one_or_none()
+            return bool(val) if val is not None else False
+
     @staticmethod
     async def ensure_service_record(
         db: AsyncSession,
@@ -442,6 +462,7 @@ class WebsitePluginServiceManager:
             "service_status": current_status,
             "version": svc.version if svc else 1,
             "has_custom_config": embed_config is not None,
+            "enable_file_attachments": bool(getattr(agent, "enable_file_attachments", False)),
             "is_registered": svc is not None,
             "embed_source": svc.embed_source if svc else None,
             "registered_website_url": svc.registered_website_url if svc else None,
@@ -553,6 +574,36 @@ class WebsitePluginServiceManager:
             "embed_source": service.embed_source,
             "registered_website_url": service.registered_website_url,
             "version": service.version,
+        }
+
+    @classmethod
+    async def update_file_attachments_setting(
+        cls,
+        db: AsyncSession,
+        tenant_id: Union[str, uuid.UUID],
+        agent_id: Union[str, uuid.UUID],
+        enabled: bool,
+        actor_user: User,
+    ) -> Dict[str, Any]:
+        """Atomically persist Admin-controlled enable_file_attachments setting for an agent."""
+        t_uuid = normalize_uuid(tenant_id)
+        a_uuid = normalize_uuid(agent_id)
+        agent = await cls._get_agent_in_tenant(db, t_uuid, a_uuid)
+
+        agent.enable_file_attachments = bool(enabled)
+        await db.commit()
+        await db.refresh(agent)
+
+        logger.info(
+            "Admin %s set enable_file_attachments=%s on agent=%s tenant=%s",
+            getattr(actor_user, "id", "unknown"),
+            agent.enable_file_attachments,
+            a_uuid,
+            t_uuid,
+        )
+        return {
+            "agent_id": str(agent.id),
+            "enable_file_attachments": bool(agent.enable_file_attachments),
         }
 
     @classmethod
@@ -720,6 +771,7 @@ class WebsitePluginServiceManager:
                     "website_url": effective_website_url,
                     "plugin_name": plugin_name,
                     "has_custom_config": cfg is not None,
+                    "enable_file_attachments": bool(getattr(agent, "enable_file_attachments", False)),
                     "is_registered": svc is not None,
                     "embed_source": svc.embed_source if svc else "live_embed",
                     "registered_website_url": svc.registered_website_url if svc else None,

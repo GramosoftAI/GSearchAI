@@ -108,6 +108,7 @@ class WebsitePluginUsageStats(BaseModel):
     service_status: str
     version: int
     has_custom_config: bool
+    enable_file_attachments: bool = False
     is_registered: bool = True
     embed_source: Optional[str] = None
     registered_website_url: Optional[str] = None
@@ -171,4 +172,18 @@ class WebsitePluginAuditListResponse(BaseModel):
     success: bool = True
     logs: List[WebsitePluginAuditLogItem]
     total: int
+
+
+class WebsitePluginAttachmentSettingRequest(BaseModel):
+    enable_file_attachments: bool = Field(
+        ...,
+        description="Whether file attachments are enabled for this embedded agent",
+    )
+
+
+class WebsitePluginAttachmentSettingResponse(BaseModel):
+    success: bool = True
+    agent_id: str
+    enable_file_attachments: bool
+    message: str
 

@@ -80,6 +80,8 @@ async def run_unified_rag_websocket_loop(
     pre_turn_check: Optional[Callable[[], Awaitable[bool]]] = None,
     on_turn_start: Optional[Callable[[Optional[str]], Awaitable[None]]] = None,
     on_turn_end: Optional[Callable[[Optional[str]], Awaitable[None]]] = None,
+    attachment_user_id: Optional[str] = None,
+    attachment_enabled_check: Optional[Callable[[], Awaitable[bool]]] = None,
 ) -> None:
     """
     Channel-agnostic execution core for WebSockets.
@@ -187,15 +189,12 @@ async def run_unified_rag_websocket_loop(
                 req_target_kb = None
                 req_just_attached = True
 
-            has_ephemeral_pdfs = await ConversationPDFAdapter.should_handle(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                session_id=active_session_id,
-                ephemeral_doc_ids=req_ephem_ids or None,
-                target_kb_id=req_target_kb,
-                agent_id=agent_id,
-            )
+            effective_ephem_user_id = attachment_user_id or user_id
+            attachments_allowed = True
+            if attachment_enabled_check is not None:
+                attachments_allowed = bool(await attachment_enabled_check())
 
+            has_ephemeral_pdfs = False
             ephemeral_context_text = ""
             ephemeral_sources = []
             ephemeral_doc_names = []
@@ -207,12 +206,35 @@ async def run_unified_rag_websocket_loop(
             msg_metadata = {"status": "complete"}
             response_buffer = []
             collected_sources = []
+            full_response = ""
+
+            requested_ephemeral_access = bool(
+                req_ephem_ids
+                or req_just_attached
+                or (getattr(request, "target_kb_id", None) and str(getattr(request, "target_kb_id", "")).startswith("ephem_"))
+            )
+            if not attachments_allowed:
+                if requested_ephemeral_access:
+                    has_error = True
+                    await adapter.send_error(
+                        websocket,
+                        "File attachments are disabled for this embedded agent.",
+                    )
+            else:
+                has_ephemeral_pdfs = await ConversationPDFAdapter.should_handle(
+                    tenant_id=tenant_id,
+                    user_id=effective_ephem_user_id,
+                    session_id=active_session_id,
+                    ephemeral_doc_ids=req_ephem_ids or None,
+                    target_kb_id=req_target_kb,
+                    agent_id=agent_id,
+                )
 
             if has_ephemeral_pdfs:
                 ephem_res = await ConversationPDFAdapter.retrieve_evidence(
                     query=original_query,
                     tenant_id=tenant_id,
-                    user_id=user_id,
+                    user_id=effective_ephem_user_id,
                     session_id=active_session_id,
                     ephemeral_doc_ids=req_ephem_ids or None,
                     agent_id=agent_id,

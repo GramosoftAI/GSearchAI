@@ -82,6 +82,7 @@ class Agent(Base):
     website_url = Column(String(255), nullable=True)
     fallback_message_enabled = Column(Boolean, default=True, nullable=False)
     brand_persona = Column(String(255), nullable=True)
+    enable_file_attachments = Column(Boolean, default=False, server_default="false", nullable=False)
 
     # ============= STATUS =============
     is_active = Column(Boolean, default=True, nullable=False)

@@ -1130,6 +1130,7 @@ async def init_db():
 
             await conn.execute(text("ALTER TABLE website_plugin_services ADD COLUMN IF NOT EXISTS embed_source VARCHAR(64)"))
             await conn.execute(text("ALTER TABLE website_plugin_services ADD COLUMN IF NOT EXISTS registered_website_url VARCHAR(500)"))
+            await conn.execute(text("ALTER TABLE agents ADD COLUMN IF NOT EXISTS enable_file_attachments BOOLEAN DEFAULT FALSE NOT NULL"))
 
         logger.info(
 

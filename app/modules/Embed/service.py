@@ -121,7 +121,7 @@ class WidgetEmbedConfigService:
         """
         # Build the data dict from validated Pydantic model (exclude meta fields)
         config_data = data.model_dump(
-            exclude={"agent_id", "expected_version", "change_reason"}
+            exclude={"agent_id", "expected_version", "change_reason", "enable_file_attachments"}
         )
 
         try:

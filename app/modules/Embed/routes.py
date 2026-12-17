@@ -13,19 +13,14 @@ by validating agent ownership against tenant_id and setting PostgreSQL RLS.
 
 
 import os
-
+import io
 import uuid
-
 import logging
-
 import json
-
 import asyncio
-
 from typing import Optional
-
-from fastapi import APIRouter, Body, Request, HTTPException, status, BackgroundTasks, Query, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Body, File, Form, Request, HTTPException, status, BackgroundTasks, Query, Response, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from pydantic import BaseModel, Field
 
@@ -87,6 +82,10 @@ class EmbedMessageRequest(BaseModel):
     session_key: Optional[str] = Field(None, max_length=128, description="Optional client session key")
 
     vtoken: Optional[str] = Field(None, description="Signed visitor token issued by embed server")
+
+    ephemeral_doc_ids: Optional[list[str]] = Field(None, description="Optional attached temporary PDF doc IDs")
+
+    just_attached_ephemeral: Optional[bool] = Field(False, description="Whether temporary PDFs were just attached in this turn")
 
     top_k: Optional[int] = Field(10, ge=5, le=50, description="RAG retrieve top K chunks")
 
@@ -282,6 +281,70 @@ async def _assert_plugin_active_or_503(
     return None
 
 
+def _build_embed_ephemeral_user_id(visitor_id: str) -> str:
+    """Scope ephemeral attachments to a specific signed embed visitor, separate from tenant admin analytics user."""
+    return f"embed_visitor:{visitor_id}"
+
+
+async def _validate_embed_attachment_access(
+    db,
+    tenant_id: str,
+    agent_id: str,
+    vtoken: Optional[str],
+    allow_issue_vtoken: bool = False,
+) -> tuple[Optional[JSONResponse], Optional[str], Optional[str]]:
+    """
+    Validate tenant/agent ownership, active plugin status, Admin enable_file_attachments
+    setting, and cryptographically signed visitor token for public embed attachment APIs.
+    Returns (blocked_503_response_or_None, ephem_user_id, issued_or_verified_vtoken).
+    """
+    from ...core.security import issue_signed_visitor_token, verify_visitor_token_signature
+
+    try:
+        uuid.UUID(str(agent_id))
+        uuid.UUID(str(tenant_id))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid agent_id or tenant_id UUID format")
+
+    valid = await verify_agent_belongs_to_tenant(db, tenant_id, agent_id)
+    if not valid:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Agent not found or unauthorized access",
+        )
+
+    blocked = await _assert_plugin_active_or_503(db, tenant_id, agent_id)
+    if blocked is not None:
+        return blocked, None, None
+
+    agent_repo = AgentRepository(db, tenant_id=tenant_id)
+    agent = await agent_repo.get_by_id(agent_id)
+    if not agent or not bool(getattr(agent, "enable_file_attachments", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="File attachments are disabled for this embedded agent.",
+        )
+
+    resolved_vtoken = (vtoken or "").strip() or None
+    if resolved_vtoken:
+        visitor_id = verify_visitor_token_signature(resolved_vtoken, tenant_id)
+        if not visitor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid or expired visitor token.",
+            )
+    elif allow_issue_vtoken:
+        resolved_vtoken = issue_signed_visitor_token(tenant_id)
+        visitor_id = verify_visitor_token_signature(resolved_vtoken, tenant_id)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing visitor token.",
+        )
+
+    return None, _build_embed_ephemeral_user_id(visitor_id), resolved_vtoken
+
+
 
 
 # ============================================================================
@@ -313,6 +376,19 @@ async def get_website_plugin_public_status(
                 detail="Agent not found or unauthorized access",
             )
         status_info = await WebsitePluginServiceManager.get_plugin_status(db, tenant_id, agent_id)
+        agent_repo = AgentRepository(db, tenant_id=tenant_id)
+        agent = await agent_repo.get_by_id(agent_id)
+        status_info["enable_file_attachments"] = (
+            bool(getattr(agent, "enable_file_attachments", False)) if agent else False
+        )
+        from ...core.security import issue_signed_visitor_token, verify_visitor_token_signature
+
+        resolved_vtoken = (vtoken or "").strip() or None
+        if resolved_vtoken and verify_visitor_token_signature(resolved_vtoken, tenant_id):
+            status_info["vtoken"] = resolved_vtoken
+        else:
+            status_info["vtoken"] = issue_signed_visitor_token(tenant_id)
+
         await WebsitePluginServiceManager.auto_register_from_embed_traffic(
             db,
             tenant_id,
@@ -408,7 +484,8 @@ async def get_agent_public_details(
         return format_success({
             "name": agent.name,
             "personality": agent.personality or "Friendly",
-            "system_prompt": agent.system_prompt
+            "system_prompt": agent.system_prompt,
+            "enable_file_attachments": bool(getattr(agent, "enable_file_attachments", False)),
         })
 
 
@@ -489,6 +566,15 @@ async def send_widget_message(
             blocked = await _assert_plugin_active_or_503(db, tenant_id, agent_id)
             if blocked is not None:
                 return blocked
+
+            # 1.6 Enforce Admin-controlled attachment setting if attachment IDs are passed
+            if body.ephemeral_doc_ids:
+                agent = await AgentRepository(db, tenant_id=tenant_id).get_by_id(agent_id)
+                if not agent or not bool(getattr(agent, "enable_file_attachments", False)):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="File attachments are disabled for this embedded agent.",
+                    )
 
             # 2. Get the tenant-designated anonymous visitor user
             widget_user = await get_or_create_widget_user(db, tenant_id)
@@ -584,6 +670,187 @@ async def send_widget_message(
                 status_code=500,
                 detail=f"Failed to process chatbot interaction: {str(e)}"
             )
+
+
+# ============================================================================
+# EMBEDDED AGENT EPHEMERAL FILE ATTACHMENTS (REUSES INSTANT PDF PIPELINE)
+# ============================================================================
+
+
+@router.post("/chats/{agent_id}/attachments/upload", status_code=status.HTTP_202_ACCEPTED)
+async def upload_embed_attachment(
+    agent_id: str,
+    file: UploadFile = File(...),
+    tenant_id: str = Form(...),
+    session_id: Optional[str] = Form(None),
+    vtoken: Optional[str] = Form(None),
+):
+    """Upload a PDF file attachment for an embedded agent using the existing Instant PDF pipeline."""
+    from ..instant_pdf.exceptions import InstantPDFError
+    from ..instant_pdf.orchestrator import get_instant_pdf_orchestrator
+
+    async with AsyncSessionLocal() as db:
+        blocked, ephem_user_id, issued_vtoken = await _validate_embed_attachment_access(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            vtoken=vtoken,
+            allow_issue_vtoken=True,
+        )
+        if blocked is not None:
+            return blocked
+
+    orchestrator = get_instant_pdf_orchestrator()
+    try:
+        upload_res = await orchestrator.upload_and_process(
+            upload_file=file,
+            tenant_id=str(tenant_id),
+            user_id=ephem_user_id,
+            session_id=session_id,
+            agent_id=str(agent_id),
+        )
+    except InstantPDFError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    payload = upload_res.model_dump()
+    payload["vtoken"] = issued_vtoken
+    return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload)
+
+
+@router.get("/chats/{agent_id}/attachments/{doc_id}/status")
+async def get_embed_attachment_status(
+    agent_id: str,
+    doc_id: str,
+    tenant_id: str = Query(..., description="Tenant UUID"),
+    vtoken: Optional[str] = Query(None, description="Signed visitor token"),
+):
+    """Poll processing status of a visitor's uploaded embed attachment."""
+    from ..instant_pdf.exceptions import InstantPDFError
+    from ..instant_pdf.orchestrator import get_instant_pdf_orchestrator
+
+    async with AsyncSessionLocal() as db:
+        blocked, ephem_user_id, _ = await _validate_embed_attachment_access(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            vtoken=vtoken,
+            allow_issue_vtoken=False,
+        )
+        if blocked is not None:
+            return blocked
+
+    orchestrator = get_instant_pdf_orchestrator()
+    try:
+        await orchestrator.context_manager.get_context(
+            doc_id=doc_id,
+            tenant_id=str(tenant_id),
+            user_id=ephem_user_id,
+            agent_id=str(agent_id),
+        )
+        return await orchestrator.get_status(
+            doc_id=doc_id,
+            tenant_id=str(tenant_id),
+            user_id=ephem_user_id,
+        )
+    except InstantPDFError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.delete("/chats/{agent_id}/attachments/{doc_id}")
+async def delete_embed_attachment(
+    agent_id: str,
+    doc_id: str,
+    tenant_id: str = Query(..., description="Tenant UUID"),
+    vtoken: Optional[str] = Query(None, description="Signed visitor token"),
+):
+    """Remove and purge a visitor's uploaded embed attachment."""
+    from ..instant_pdf.exceptions import InstantPDFError
+    from ..instant_pdf.orchestrator import get_instant_pdf_orchestrator
+
+    async with AsyncSessionLocal() as db:
+        blocked, ephem_user_id, _ = await _validate_embed_attachment_access(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            vtoken=vtoken,
+            allow_issue_vtoken=False,
+        )
+        if blocked is not None:
+            return blocked
+
+    orchestrator = get_instant_pdf_orchestrator()
+    try:
+        await orchestrator.context_manager.get_context(
+            doc_id=doc_id,
+            tenant_id=str(tenant_id),
+            user_id=ephem_user_id,
+            agent_id=str(agent_id),
+        )
+    except InstantPDFError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    return await orchestrator.delete_document(
+        doc_id=doc_id,
+        tenant_id=str(tenant_id),
+        user_id=ephem_user_id,
+    )
+
+
+@router.post("/chats/{agent_id}/attachments/{doc_id}/highlighted-preview")
+async def preview_highlighted_embed_attachment(
+    agent_id: str,
+    doc_id: str,
+    tenant_id: str = Query(..., description="Tenant UUID"),
+    vtoken: Optional[str] = Query(None, description="Signed visitor token"),
+    payload: dict = Body(...),
+):
+    """Stream an inline highlighted PDF preview for a visitor's attached document."""
+    from ..instant_pdf.exceptions import InstantPDFError
+    from ..instant_pdf.highlighter import highlight_pdf_lines
+    from ..instant_pdf.orchestrator import get_instant_pdf_orchestrator
+
+    async with AsyncSessionLocal() as db:
+        blocked, ephem_user_id, _ = await _validate_embed_attachment_access(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            vtoken=vtoken,
+            allow_issue_vtoken=False,
+        )
+        if blocked is not None:
+            return blocked
+
+    snippets = payload.get("snippets") or []
+    if not snippets and payload.get("snippet"):
+        snippets = [payload["snippet"]]
+    pages = payload.get("pages") or []
+    if not pages and payload.get("page"):
+        pages = [payload["page"]]
+
+    orchestrator = get_instant_pdf_orchestrator()
+    try:
+        raw_bytes = await orchestrator.context_manager.load_original_pdf_bytes(
+            doc_id=doc_id,
+            tenant_id=str(tenant_id),
+            user_id=ephem_user_id,
+            agent_id=str(agent_id),
+        )
+    except InstantPDFError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    if not raw_bytes:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Temporary PDF bytes not available.")
+
+    highlighted = highlight_pdf_lines(
+        raw_bytes,
+        snippets=[str(s) for s in snippets if s],
+        target_pages=[int(p) for p in pages if int(p) > 0] or None,
+    )
+    return StreamingResponse(
+        io.BytesIO(highlighted),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="highlighted.pdf"'},
+    )
 
 
 # ============================================================================
@@ -698,6 +965,11 @@ async def websocket_chat_endpoint(
                     chat_session_id=active_chat_session_id,
                 )
 
+            async def _attachment_enabled_check() -> bool:
+                return await WebsitePluginServiceManager.check_file_attachments_enabled_fresh(
+                    tenant_id, agent_id
+                )
+
             await run_unified_rag_websocket_loop(
                 websocket=websocket,
                 db=db,
@@ -712,6 +984,8 @@ async def websocket_chat_endpoint(
                 pre_turn_check=_pre_turn_check,
                 on_turn_start=_on_turn_start,
                 on_turn_end=_on_turn_end,
+                attachment_user_id=_build_embed_ephemeral_user_id(visitor_id),
+                attachment_enabled_check=_attachment_enabled_check,
             )
 
     except Exception as e:
@@ -1027,6 +1301,11 @@ async def get_embed_config(
 
         service = WidgetEmbedConfigService(db, str(resolved_tenant_id))
         config = await service.get_config(agent_id)
+        agent_repo = AgentRepository(db, tenant_id=str(resolved_tenant_id))
+        agent = await agent_repo.get_by_id(agent_id)
+        config["enable_file_attachments"] = (
+            bool(getattr(agent, "enable_file_attachments", False)) if agent else False
+        )
         status_info = await WebsitePluginServiceManager.get_plugin_status(
             db, str(resolved_tenant_id), agent_id
         )
@@ -1051,7 +1330,7 @@ async def get_embed_config(
             "agent_label", "bot_avatar", "chat_type", "position", "placeholder_text",
             "button_icon", "button_align", "show_button_text", "button_text",
             "search_mobile_icon", "initial_message", "display_sources", "allow_downloads", "display_copy",
-            "display_feedback", "link_safety", "lead_collection", "lead_fields",
+            "display_feedback", "link_safety", "enable_file_attachments", "lead_collection", "lead_fields",
             "lead_timing", "escalation_enabled", "escalation_link", "service_status",
         }
         sanitized = {k: v for k, v in config.items() if k in PUBLIC_FIELDS}
@@ -1135,9 +1414,43 @@ async def save_embed_config(
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     async with AsyncSessionLocal() as db:
+        if body.enable_file_attachments is not None:
+            caller_user = await db.get(User, uuid.UUID(user_id)) if user_id else None
+            is_admin = bool(
+                caller_user
+                and (caller_user.is_admin or getattr(caller_user, "role", "") == "admin")
+            )
+            if not is_admin:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only administrators can configure embedded file attachments.",
+                )
+
         service = WidgetEmbedConfigService(db, tenant_id)
         try:
             result = await service.save_config(user_id=user_id, data=body)
+            if body.enable_file_attachments is not None:
+                caller_user = await db.get(User, uuid.UUID(user_id))
+                try:
+                    await WebsitePluginServiceManager.update_file_attachments_setting(
+                        db=db,
+                        tenant_id=tenant_id,
+                        agent_id=body.agent_id,
+                        enabled=bool(body.enable_file_attachments),
+                        actor_user=caller_user,
+                    )
+                except AgentNotFoundInTenantError:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Agent not found in your authorized tenant.",
+                    )
+            agent_repo = AgentRepository(db, tenant_id=tenant_id)
+            agent = await agent_repo.get_by_id(body.agent_id)
+            result.setdefault("config", {})["enable_file_attachments"] = (
+                bool(getattr(agent, "enable_file_attachments", False)) if agent else False
+            )
+        except HTTPException:
+            raise
         except OptimisticLockError as e:
             logger.warning(
                 "Embed config OCC conflict",
