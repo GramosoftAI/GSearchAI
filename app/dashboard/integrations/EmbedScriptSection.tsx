@@ -161,6 +161,13 @@ export default function EmbedScriptSection() {
   const [displayCopyBtn, setDisplayCopyBtn] = useState<boolean>(true);
   const [displayFeedback, setDisplayFeedback] = useState<boolean>(true);
   const [linkSafety, setLinkSafety] = useState<boolean>(true);
+  const [enableFileAttachments, setEnableFileAttachments] = useState<boolean>(false);
+  const [isAdminUser] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("isAdmin") === "true";
+    }
+    return false;
+  });
 
   
   const [leadCollection, setLeadCollection] = useState<boolean>(false);
@@ -212,6 +219,7 @@ export default function EmbedScriptSection() {
   const [draftDisplayCopyBtn, setDraftDisplayCopyBtn] = useState<boolean>(displayCopyBtn);
   const [draftDisplayFeedback, setDraftDisplayFeedback] = useState<boolean>(displayFeedback);
   const [draftLinkSafety, setDraftLinkSafety] = useState<boolean>(linkSafety);
+  const [draftEnableFileAttachments, setDraftEnableFileAttachments] = useState<boolean>(enableFileAttachments);
 
   const [uploadingHeaderLogo, setUploadingHeaderLogo] = useState(false);
   const [uploadingBotAvatar, setUploadingBotAvatar] = useState(false);
@@ -259,6 +267,7 @@ export default function EmbedScriptSection() {
     setDisplayCopyBtn(true);
     setDisplayFeedback(true);
     setLinkSafety(true);
+    setEnableFileAttachments(false);
     setLeadCollection(false);
     setLeadFields("name,email");
     setLeadTiming("pre-chat");
@@ -293,6 +302,7 @@ export default function EmbedScriptSection() {
     setDraftDisplayCopyBtn(true);
     setDraftDisplayFeedback(true);
     setDraftLinkSafety(true);
+    setDraftEnableFileAttachments(false);
     setDraftLeadCollection(false);
     setDraftLeadFields("name,email");
     setDraftLeadTiming("pre-chat");
@@ -308,6 +318,10 @@ export default function EmbedScriptSection() {
       const configStatus = payload?.data?.service_status;
       setPluginServiceStatus(configStatus === "STOPPED" ? "STOPPED" : "ACTIVE");
       setIsEmbeddedRegistered(Boolean(payload?.data?.is_embedded_registered));
+      if (typeof payload?.data?.enable_file_attachments === "boolean") {
+        setEnableFileAttachments(payload.data.enable_file_attachments);
+        setDraftEnableFileAttachments(payload.data.enable_file_attachments);
+      }
       if (payload?.success && payload?.data && payload?.data.exists) {
         const data = payload.data;
         setExpectedVersion(data.version || 1);
@@ -470,6 +484,7 @@ export default function EmbedScriptSection() {
     setDraftDisplayCopyBtn(displayCopyBtn);
     setDraftDisplayFeedback(displayFeedback);
     setDraftLinkSafety(linkSafety);
+    setDraftEnableFileAttachments(enableFileAttachments);
 
     setDraftLeadCollection(leadCollection);
     setDraftLeadFields(leadFields);
@@ -522,6 +537,7 @@ export default function EmbedScriptSection() {
       display_copy: draftDisplayCopyBtn,
       display_feedback: draftDisplayFeedback,
       link_safety: draftLinkSafety,
+      ...(isAdminUser ? { enable_file_attachments: draftEnableFileAttachments } : {}),
       lead_collection: draftLeadCollection,
       lead_fields: leadFieldsArray,
       lead_timing: draftLeadTiming,
@@ -563,6 +579,9 @@ export default function EmbedScriptSection() {
         setDisplayCopyBtn(draftDisplayCopyBtn);
         setDisplayFeedback(draftDisplayFeedback);
         setLinkSafety(draftLinkSafety);
+        if (isAdminUser) {
+          setEnableFileAttachments(draftEnableFileAttachments);
+        }
 
         setLeadCollection(draftLeadCollection);
         setLeadFields(draftLeadFields);
@@ -613,6 +632,7 @@ export default function EmbedScriptSection() {
     setDraftDisplayCopyBtn(displayCopyBtn);
     setDraftDisplayFeedback(displayFeedback);
     setDraftLinkSafety(linkSafety);
+    setDraftEnableFileAttachments(enableFileAttachments);
 
     setDraftLeadCollection(leadCollection);
     setDraftLeadFields(leadFields);
@@ -1649,6 +1669,25 @@ export default function EmbedScriptSection() {
                             style={{ backgroundColor: draftLinkSafety ? draftThemeColor : undefined }}
                           />
                         </div>
+
+                        {isAdminUser && (
+                          <div className="p-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 shadow-xs">
+                            <div className="flex items-start gap-2.5">
+                              <div className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-900 flex items-center justify-center text-slate-600 dark:text-slate-300 shrink-0 mt-0.5">
+                                <CloudUploadOutlined className="text-xs" />
+                              </div>
+                              <div>
+                                <div className="text-xs font-bold text-slate-800 dark:text-slate-200">Enable File Attachments</div>
+                                <div className="text-[10px] text-slate-400 leading-tight">Allow website visitors to attach supported PDF files and ask questions in the embedded widget.</div>
+                              </div>
+                            </div>
+                            <Switch
+                              checked={draftEnableFileAttachments}
+                              onChange={(checked) => setDraftEnableFileAttachments(checked)}
+                              style={{ backgroundColor: draftEnableFileAttachments ? draftThemeColor : undefined }}
+                            />
+                          </div>
+                        )}
                       </div>
 
                       

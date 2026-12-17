@@ -2,7 +2,7 @@
 
 import {
   Flex, Typography, Button, Badge, Space, Card, Row, Col,
-  Tooltip, Modal, Form, Input, Select, Popconfirm,
+  Tooltip, Modal, Form, Input, Select, Popconfirm, Switch,
 } from "antd";
 import {
   PlusOutlined, RobotOutlined, MessageOutlined, ThunderboltOutlined,
@@ -154,6 +154,12 @@ export default function BotsPage() {
       return storedName ? storedName.split(' ')[0] : "";
     }
     return "";
+  });
+  const [isAdminUser] = useState<boolean>(() => {
+    if (typeof window !== "undefined") {
+      return localStorage.getItem("isAdmin") === "true";
+    }
+    return false;
   });
 
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -309,7 +315,8 @@ export default function BotsPage() {
     manageForm.setFieldsValue({
       name: fullAgent.name || "",
       personality: getAgentPersonality(fullAgent.name) || "Concise",
-      system_prompt: fullAgent.system_prompt || ""
+      system_prompt: fullAgent.system_prompt || "",
+      enable_file_attachments: Boolean(fullAgent.enable_file_attachments),
     });
     setIsManageModalOpen(true);
   };
@@ -400,6 +407,23 @@ export default function BotsPage() {
               className="!rounded-2xl !bg-[var(--app-surface-muted)] !border-none font-bold text-[var(--app-text)]"
             />
           </Form.Item>
+
+          {isAdminUser && (
+            <Form.Item
+              name="enable_file_attachments"
+              valuePropName="checked"
+              label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">Enable File Attachments (Embedded Agent)</Text>}
+            >
+              <div className="flex items-center justify-between px-4 py-3 rounded-2xl bg-[var(--app-surface-muted)]">
+                <Text className="text-xs text-[var(--app-text-muted)]">
+                  Allow embedded website visitors to attach PDFs and ask questions
+                </Text>
+                <Form.Item name="enable_file_attachments" valuePropName="checked" noStyle>
+                  <Switch />
+                </Form.Item>
+              </div>
+            </Form.Item>
+          )}
 
           <Button
             type="primary"
@@ -596,6 +620,23 @@ export default function BotsPage() {
               className="!rounded-2xl !bg-[var(--app-surface-muted)] !border-none font-bold text-[var(--app-text)]"
             />
           </Form.Item>
+
+          {isAdminUser && (
+            <Form.Item
+              name="enable_file_attachments"
+              valuePropName="checked"
+              label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">Enable File Attachments (Embedded Agent)</Text>}
+            >
+              <div className="flex items-center justify-between px-4 py-3 rounded-2xl bg-[var(--app-surface-muted)]">
+                <Text className="text-xs text-[var(--app-text-muted)]">
+                  Allow embedded website visitors to attach PDFs and ask questions
+                </Text>
+                <Form.Item name="enable_file_attachments" valuePropName="checked" noStyle>
+                  <Switch />
+                </Form.Item>
+              </div>
+            </Form.Item>
+          )}
 
           <Flex gap={16} wrap="wrap" className="mt-8">
             <Popconfirm

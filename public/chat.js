@@ -186,6 +186,7 @@
     const displayCopy = (config.display_copy !== undefined && config.display_copy !== null) ? config.display_copy : (script.getAttribute("data-display-copy") || "true");
     const displayFeedback = (config.display_feedback !== undefined && config.display_feedback !== null) ? config.display_feedback : (script.getAttribute("data-display-feedback") || "true");
     const linkSafety = (config.link_safety !== undefined && config.link_safety !== null) ? config.link_safety : (script.getAttribute("data-link-safety") || "false");
+    const enableFileAttachments = config.enable_file_attachments === true;
 
     let buttonBottom = config.button_bottom || script.getAttribute("data-button-bottom") || "20px";
     if (buttonBottom && !isNaN(Number(buttonBottom))) {
@@ -784,7 +785,7 @@
       iframe.setAttribute("allowtransparency", "true");
       iframe.setAttribute("allow", "clipboard-write");
       iframe.loading = "lazy";
-      iframe.src = `${baseUrl}/widget?agentId=${agentId}&tenantId=${tenantId}&device=${getDeviceType()}&chatType=${chatType}&themeColor=${encodeURIComponent(themeColor)}&headerLogo=${encodeURIComponent(resolvedHeaderLogo)}&headerAlign=${encodeURIComponent(headerAlign)}&headerName=${encodeURIComponent(headerName)}&headerSubtext=${encodeURIComponent(headerSubtext)}&agentLabel=${encodeURIComponent(agentLabel)}&themeTextColor=${encodeURIComponent(themeTextColor)}&botAvatar=${encodeURIComponent(resolvedBotAvatar)}&buttonIcon=${encodeURIComponent(resolvedButtonIcon)}&buttonAlign=${encodeURIComponent(buttonAlign)}&showButtonText=${showButtonText}&buttonText=${encodeURIComponent(buttonText)}&initialMessage=${encodeURIComponent(initialMessage)}&displaySources=${displaySources}&allowDownloads=${allowDownloads}&displayCopy=${displayCopy}&displayFeedback=${displayFeedback}&linkSafety=${linkSafety}&leadCollection=${leadCollection}&leadFields=${encodeURIComponent(leadFields)}&leadTiming=${leadTiming}&escalationEnabled=${escalationEnabled}&escalationLink=${encodeURIComponent(escalationLink)}&placeholder=${encodeURIComponent(placeholder)}`;
+      iframe.src = `${baseUrl}/widget?agentId=${agentId}&tenantId=${tenantId}&device=${getDeviceType()}&chatType=${chatType}&themeColor=${encodeURIComponent(themeColor)}&headerLogo=${encodeURIComponent(resolvedHeaderLogo)}&headerAlign=${encodeURIComponent(headerAlign)}&headerName=${encodeURIComponent(headerName)}&headerSubtext=${encodeURIComponent(headerSubtext)}&agentLabel=${encodeURIComponent(agentLabel)}&themeTextColor=${encodeURIComponent(themeTextColor)}&botAvatar=${encodeURIComponent(resolvedBotAvatar)}&buttonIcon=${encodeURIComponent(resolvedButtonIcon)}&buttonAlign=${encodeURIComponent(buttonAlign)}&showButtonText=${showButtonText}&buttonText=${encodeURIComponent(buttonText)}&initialMessage=${encodeURIComponent(initialMessage)}&displaySources=${displaySources}&allowDownloads=${allowDownloads}&displayCopy=${displayCopy}&displayFeedback=${displayFeedback}&linkSafety=${linkSafety}&enableFileAttachments=${enableFileAttachments}&leadCollection=${leadCollection}&leadFields=${encodeURIComponent(leadFields)}&leadTiming=${leadTiming}&escalationEnabled=${escalationEnabled}&escalationLink=${encodeURIComponent(escalationLink)}&placeholder=${encodeURIComponent(placeholder)}`;
 
       iframe.addEventListener("load", () => {
         iframe.setAttribute("data-loaded", "true");
@@ -1093,6 +1094,70 @@
       // Assemble and render elements
       inputBar.appendChild(leftIcon);
       inputBar.appendChild(searchInput);
+      if (enableFileAttachments) {
+        const searchFileInput = document.createElement("input");
+        searchFileInput.type = "file";
+        searchFileInput.accept = ".pdf,application/pdf";
+        searchFileInput.style.display = "none";
+
+        const searchAttachBtn = document.createElement("button");
+        searchAttachBtn.type = "button";
+        searchAttachBtn.title = "Attach PDF";
+        searchAttachBtn.setAttribute("aria-label", "Attach PDF");
+        searchAttachBtn.style.width = "30px";
+        searchAttachBtn.style.height = "30px";
+        searchAttachBtn.style.borderRadius = "50%";
+        searchAttachBtn.style.background = "transparent";
+        searchAttachBtn.style.border = "none";
+        searchAttachBtn.style.cursor = "pointer";
+        searchAttachBtn.style.display = "flex";
+        searchAttachBtn.style.alignItems = "center";
+        searchAttachBtn.style.justifyContent = "center";
+        searchAttachBtn.style.color = "#71717a";
+        searchAttachBtn.innerHTML = `
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+          </svg>
+        `;
+        searchAttachBtn.onclick = () => {
+          searchFileInput.click();
+        };
+        searchFileInput.onchange = async () => {
+          const picked = searchFileInput.files && searchFileInput.files[0];
+          searchFileInput.value = "";
+          if (!picked) return;
+          const activeIframe = openIframe("");
+          try {
+            const vtoken = localStorage.getItem(`grag_vtoken_${tenantId}`) || "";
+            const fd = new FormData();
+            fd.append("file", picked);
+            fd.append("tenant_id", tenantId);
+            if (vtoken) fd.append("vtoken", vtoken);
+            const uploadRes = await fetch(`${cleanApiHost}/embed/chats/${agentId}/attachments/upload`, {
+              method: "POST",
+              body: fd,
+            });
+            const uploadData = await uploadRes.json().catch(() => ({}));
+            if (uploadRes.ok && uploadData.doc_id) {
+              if (uploadData.vtoken) {
+                try { localStorage.setItem(`grag_vtoken_${tenantId}`, String(uploadData.vtoken)); } catch {}
+              }
+              const dispatchDoc = () => {
+                activeIframe?.contentWindow?.postMessage({ type: "attachment-uploaded", doc: uploadData }, "*");
+              };
+              if (activeIframe.getAttribute("data-loaded") === "true") {
+                dispatchDoc();
+              } else {
+                activeIframe.addEventListener("load", dispatchDoc, { once: true });
+              }
+            }
+          } catch (uploadErr) {
+            console.warn("Search bar attachment upload error:", uploadErr);
+          }
+        };
+        inputBar.appendChild(searchAttachBtn);
+        inputBar.appendChild(searchFileInput);
+      }
       inputBar.appendChild(searchSendBtn);
       searchGlowContainer.appendChild(inputBar);
       searchWrapper.appendChild(searchGlowContainer);

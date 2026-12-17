@@ -40,6 +40,17 @@ type SourceItem = {
   supporting_text?: string;
   supporting_snippets?: string[];
   section?: string;
+  doc_id?: string;
+  ephemeral?: boolean;
+};
+
+type EphemeralDocItem = {
+  doc_id: string;
+  filename: string;
+  status: string;
+  progress_pct: number;
+  page_count: number;
+  error?: string;
 };
 
 type ClarificationCandidate = {
@@ -61,6 +72,7 @@ type Message = {
   role: "user" | "assistant";
   type?: "clarification_needed" | "standard" | string;
   content: string;
+  file?: { name: string; type?: string };
   sources?: SourceItem[];
   feedback?: "thumbs_up" | "thumbs_down";
   escalation_detected?: boolean;
@@ -856,6 +868,9 @@ function WidgetContent() {
   const displayFeedback = searchParams.get("displayFeedback") !== "false";
   const allowDownloads = searchParams.get("allowDownloads") !== "false";
   const linkSafety = searchParams.get("linkSafety") !== "false";
+  const [enableFileAttachments, setEnableFileAttachments] = useState<boolean>(
+    () => searchParams.get("enableFileAttachments") === "true"
+  );
 
   // Lead Collection Config
   const leadCollection = searchParams.get("leadCollection") === "true";
@@ -1269,11 +1284,56 @@ function WidgetContent() {
     }
 
     const kbId = targetSrc.kb_id || targetSrc.id;
+    const isEphemeralSource = Boolean(targetSrc.ephemeral || (targetSrc.doc_id && String(targetSrc.doc_id).startsWith("ephem_")) || (kbId && String(kbId).startsWith("ephem_")));
     let previewBlobUrl: string | null = null;
     let blobContentType = "";
 
+    // 0. Ephemeral attachment highlighted preview endpoint (scoped to signed vtoken)
+    if (isEphemeralSource && tenantId) {
+      const ephemDocId = String(targetSrc.doc_id || kbId || "").replace(/^ephem_/, "").startsWith("ephem_")
+        ? String(targetSrc.doc_id || kbId)
+        : String(targetSrc.doc_id || kbId || "");
+      let storedVToken = "";
+      try {
+        storedVToken = window.localStorage.getItem(`grag_vtoken_${tenantId}`) || "";
+      } catch { }
+      if (ephemDocId && storedVToken) {
+        try {
+          const ephemSnippets: string[] = [];
+          if (Array.isArray(targetSrc.supporting_snippets) && targetSrc.supporting_snippets.length > 0) {
+            ephemSnippets.push(...targetSrc.supporting_snippets.filter(Boolean));
+          } else if (targetSrc.supporting_text || targetSrc.snippet || targetSrc.text) {
+            ephemSnippets.push(String(targetSrc.supporting_text || targetSrc.snippet || targetSrc.text));
+          }
+          const parsedPage = targetSrc.page ? parseInt(String(targetSrc.page), 10) : 0;
+          const res = await fetch(
+            `${baseUrl}/embed/chats/${agentId}/attachments/${encodeURIComponent(ephemDocId)}/highlighted-preview?tenant_id=${encodeURIComponent(tenantId)}&vtoken=${encodeURIComponent(storedVToken)}`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                snippets: ephemSnippets,
+                pages: parsedPage > 0 ? [parsedPage] : [],
+              }),
+            }
+          );
+          if (res.ok) {
+            const blob = await res.blob();
+            blobContentType = blob.type.toLowerCase() || "application/pdf";
+            previewBlobUrl = URL.createObjectURL(blob);
+          }
+        } catch (err) {
+          console.warn("ephemeral highlighted preview error:", err);
+        }
+      }
+      if (!previewBlobUrl && ephemDocId && ephemeralBlobUrlsRef.current[ephemDocId]) {
+        previewBlobUrl = ephemeralBlobUrlsRef.current[ephemDocId];
+        blobContentType = "application/pdf";
+      }
+    }
+
     // 1. Try targetSrc.url if present (e.g. /api/v1/embed/files/{id}/preview returned by backend)
-    if (targetSrc.url) {
+    if (!previewBlobUrl && targetSrc.url) {
       if (!targetSrc.page && targetSrc.url.includes("#page=")) {
         const pageMatch = targetSrc.url.match(/#page=(\d+)/);
         if (pageMatch) {
@@ -1577,6 +1637,27 @@ function WidgetContent() {
   const currentSourcesRef = useRef<any[]>([]);
   const currentEscalationRef = useRef(false);
 
+  const [ephemeralDocs, setEphemeralDocs] = useState<EphemeralDocItem[]>([]);
+  const ephemeralDocsRef = useRef<EphemeralDocItem[]>([]);
+  useEffect(() => {
+    ephemeralDocsRef.current = ephemeralDocs;
+  }, [ephemeralDocs]);
+  const enableFileAttachmentsRef = useRef(enableFileAttachments);
+  useEffect(() => {
+    enableFileAttachmentsRef.current = enableFileAttachments;
+  }, [enableFileAttachments]);
+  const ephemeralPollTimersRef = useRef<Record<string, ReturnType<typeof setInterval>>>({});
+  const [ephemeralBlobUrls, setEphemeralBlobUrls] = useState<Record<string, string>>({});
+  const ephemeralBlobUrlsRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    ephemeralBlobUrlsRef.current = ephemeralBlobUrls;
+  }, [ephemeralBlobUrls]);
+  const sessionEphemeralDocIdsRef = useRef<string[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const wsSessionIdRef = useRef<string | null>(null);
+  const pendingSendPayloadRef = useRef<Record<string, any> | null>(null);
+  const connectWsRef = useRef<(() => void) | null>(null);
+
   const resetStreaming = useCallback(() => {
     wsDoneRef.current = false;
     currentMsgIdRef.current = null;
@@ -1630,7 +1711,10 @@ function WidgetContent() {
         if (finalSources && finalSources.length > 0) {
           const citedFilenames = getCitedFilenames(rawStream);
           if (citedFilenames.length > 0) {
-            finalSources = finalSources.filter((src: any) => matchesCitation(src, citedFilenames));
+            const matchedSources = finalSources.filter((src: any) => src.ephemeral || matchesCitation(src, citedFilenames));
+            if (matchedSources.length > 0) {
+              finalSources = matchedSources;
+            }
           }
         }
 
@@ -1673,6 +1757,225 @@ function WidgetContent() {
     }
   };
 
+  const getStoredVToken = useCallback((): string => {
+    if (!tenantId) return "";
+    try {
+      return window.localStorage.getItem(`grag_vtoken_${tenantId}`) || "";
+    } catch {
+      return "";
+    }
+  }, [tenantId]);
+
+  const storeVToken = useCallback((tokenVal?: string | null) => {
+    if (!tenantId || !tokenVal) return;
+    try {
+      window.localStorage.setItem(`grag_vtoken_${tenantId}`, String(tokenVal));
+    } catch { }
+  }, [tenantId]);
+
+  const clearAllAttachments = useCallback(() => {
+    Object.values(ephemeralPollTimersRef.current).forEach((timer) => clearInterval(timer));
+    ephemeralPollTimersRef.current = {};
+    setEphemeralBlobUrls((prev) => {
+      Object.values(prev).forEach((blobUrl) => {
+        try { URL.revokeObjectURL(blobUrl); } catch { }
+      });
+      return {};
+    });
+    sessionEphemeralDocIdsRef.current = [];
+    setEphemeralDocs([]);
+  }, []);
+
+  const pollEmbedAttachmentStatus = useCallback((docId: string, vtokenOverride?: string) => {
+    if (!agentId || !tenantId) return;
+    if (ephemeralPollTimersRef.current[docId]) {
+      clearInterval(ephemeralPollTimersRef.current[docId]);
+    }
+    const timer = setInterval(async () => {
+      try {
+        const activeVToken = vtokenOverride || getStoredVToken();
+        if (!activeVToken) {
+          clearInterval(timer);
+          delete ephemeralPollTimersRef.current[docId];
+          return;
+        }
+        const qs = new URLSearchParams({ tenant_id: tenantId, vtoken: activeVToken });
+        const res = await fetch(
+          `${getApiBaseUrl()}/embed/chats/${agentId}/attachments/${encodeURIComponent(docId)}/status?${qs.toString()}`,
+          { cache: "no-store" }
+        );
+        if (res.status === 403) {
+          clearInterval(timer);
+          delete ephemeralPollTimersRef.current[docId];
+          setEnableFileAttachments(false);
+          clearAllAttachments();
+          setToastMsg("File attachments were disabled by the administrator.");
+          setTimeout(() => setToastMsg(null), 3500);
+          return;
+        }
+        if (!res.ok) {
+          clearInterval(timer);
+          delete ephemeralPollTimersRef.current[docId];
+          return;
+        }
+        const data = await res.json();
+        setEphemeralDocs((prev) =>
+          prev.map((d) =>
+            d.doc_id === docId
+              ? {
+                  ...d,
+                  status: data.status,
+                  progress_pct: data.progress_pct ?? d.progress_pct,
+                  page_count: data.page_count ?? d.page_count,
+                  error: data.error ?? undefined,
+                }
+              : d
+          )
+        );
+        if (data.status === "ready" || data.status === "failed" || data.status === "cancelled") {
+          clearInterval(timer);
+          delete ephemeralPollTimersRef.current[docId];
+          if (data.status === "ready") {
+            setToastMsg(`${data.filename} is ready for questions.`);
+            setTimeout(() => setToastMsg(null), 3000);
+          } else if (data.status === "failed") {
+            setToastMsg(data.error || `Failed to process ${data.filename}.`);
+            setTimeout(() => setToastMsg(null), 3500);
+          }
+        }
+      } catch {
+        clearInterval(timer);
+        delete ephemeralPollTimersRef.current[docId];
+      }
+    }, 800);
+    ephemeralPollTimersRef.current[docId] = timer;
+  }, [agentId, tenantId, getStoredVToken, clearAllAttachments]);
+
+  const handleRemoveEphemeralDoc = useCallback(async (docId: string) => {
+    if (ephemeralPollTimersRef.current[docId]) {
+      clearInterval(ephemeralPollTimersRef.current[docId]);
+      delete ephemeralPollTimersRef.current[docId];
+    }
+    setEphemeralBlobUrls((prev) => {
+      if (!prev[docId]) return prev;
+      try { URL.revokeObjectURL(prev[docId]); } catch { }
+      const next: Record<string, string> = { ...prev };
+      delete next[docId];
+      return next;
+    });
+    setEphemeralDocs((prev) => prev.filter((d) => d.doc_id !== docId));
+    sessionEphemeralDocIdsRef.current = sessionEphemeralDocIdsRef.current.filter((id) => id !== docId);
+    if (!agentId || !tenantId || docId.startsWith("temp_")) return;
+    const activeVToken = getStoredVToken();
+    if (!activeVToken) return;
+    try {
+      const qs = new URLSearchParams({ tenant_id: tenantId, vtoken: activeVToken });
+      await fetch(
+        `${getApiBaseUrl()}/embed/chats/${agentId}/attachments/${encodeURIComponent(docId)}?${qs.toString()}`,
+        { method: "DELETE" }
+      );
+    } catch { }
+  }, [agentId, tenantId, getStoredVToken]);
+
+  const handleAttachmentSelect = useCallback(async (file: File) => {
+    if (!enableFileAttachmentsRef.current || !agentId || !tenantId) return;
+
+    const isValidSize = file.size / 1024 / 1024 < 25;
+    if (!isValidSize) {
+      setToastMsg("File exceeds maximum allowed size (25MB max).");
+      setTimeout(() => setToastMsg(null), 3500);
+      return;
+    }
+
+    const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+    if (!isPdf) {
+      setToastMsg("Only PDF files are currently supported for attachments.");
+      setTimeout(() => setToastMsg(null), 3500);
+      return;
+    }
+
+    const activeVToken = getStoredVToken();
+    const tempId = `temp_${Date.now()}`;
+    try {
+      const createdUrl = URL.createObjectURL(file);
+      setEphemeralBlobUrls((prev) => ({ ...prev, [tempId]: createdUrl }));
+    } catch { }
+
+    setEphemeralDocs((prev) => [
+      ...prev,
+      {
+        doc_id: tempId,
+        filename: file.name,
+        status: "uploading",
+        progress_pct: 5,
+        page_count: 0,
+      },
+    ]);
+
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("tenant_id", tenantId);
+    if (wsSessionIdRef.current) {
+      formData.append("session_id", wsSessionIdRef.current);
+    }
+    if (activeVToken) {
+      formData.append("vtoken", activeVToken);
+    }
+
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/embed/chats/${agentId}/attachments/upload`, {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 403 && String(data?.detail || "").toLowerCase().includes("disabled")) {
+          setEnableFileAttachments(false);
+          clearAllAttachments();
+        }
+        throw new Error(data?.detail || "File upload failed");
+      }
+
+      if (data.vtoken) {
+        storeVToken(data.vtoken);
+      }
+      setEphemeralBlobUrls((prev) => {
+        if (!prev[tempId]) return prev;
+        const next: Record<string, string> = { ...prev, [data.doc_id]: prev[tempId] };
+        delete next[tempId];
+        return next;
+      });
+      setEphemeralDocs((prev) =>
+        prev.map((d) =>
+          d.doc_id === tempId
+            ? {
+                doc_id: data.doc_id,
+                filename: data.filename,
+                status: data.status,
+                progress_pct: data.status === "ready" ? 100 : 15,
+                page_count: data.page_count || 0,
+              }
+            : d
+        )
+      );
+      if (data.status === "ready") {
+        setToastMsg(data.deduplicated ? `${data.filename} is already attached and ready.` : `${data.filename} is ready for questions.`);
+        setTimeout(() => setToastMsg(null), 3000);
+      } else {
+        pollEmbedAttachmentStatus(data.doc_id, data.vtoken || activeVToken);
+      }
+    } catch (err: any) {
+      const msgText = err?.message || "Upload failed";
+      setEphemeralDocs((prev) =>
+        prev.map((d) =>
+          d.doc_id === tempId ? { ...d, status: "failed", progress_pct: 0, error: msgText } : d
+        )
+      );
+      setToastMsg(msgText);
+      setTimeout(() => setToastMsg(null), 3500);
+    }
+  }, [agentId, tenantId, getStoredVToken, storeVToken, clearAllAttachments, pollEmbedAttachmentStatus]);
+
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       if (event.data && event.data.type === "focus-input") {
@@ -1693,30 +1996,79 @@ function WidgetContent() {
         }
         return;
       }
+      if (event.data && event.data.type === "attachment-uploaded" && event.data.doc) {
+        const uploadedDoc = event.data.doc;
+        if (!enableFileAttachmentsRef.current) return;
+        if (uploadedDoc.vtoken) storeVToken(uploadedDoc.vtoken);
+        setEphemeralDocs((prev) => {
+          if (prev.some((d) => d.doc_id === uploadedDoc.doc_id)) return prev;
+          return [
+            ...prev,
+            {
+              doc_id: uploadedDoc.doc_id,
+              filename: uploadedDoc.filename || "Attached PDF",
+              status: uploadedDoc.status || "queued",
+              progress_pct: uploadedDoc.status === "ready" ? 100 : 15,
+              page_count: uploadedDoc.page_count || 0,
+            },
+          ];
+        });
+        if (uploadedDoc.status !== "ready") {
+          pollEmbedAttachmentStatus(uploadedDoc.doc_id, uploadedDoc.vtoken || getStoredVToken());
+        }
+        return;
+      }
       if (event.data && event.data.type === "send-query") {
-        const query = event.data.query;
-        if (query) {
+        const query = event.data.query ? String(event.data.query).trim() : "";
+        const readyDocs = enableFileAttachmentsRef.current
+          ? ephemeralDocsRef.current.filter((d) => d.status === "ready" && !d.doc_id.startsWith("temp_"))
+          : [];
+        if (query || readyDocs.length > 0) {
+          const effectiveQuery = query || "Summarize the attached PDF document.";
+          const mergedIds = enableFileAttachmentsRef.current
+            ? Array.from(new Set([...sessionEphemeralDocIdsRef.current, ...readyDocs.map((d) => d.doc_id)]))
+            : [];
+          if (enableFileAttachmentsRef.current) {
+            sessionEphemeralDocIdsRef.current = mergedIds;
+          }
+          const payloadFile = readyDocs.length > 0
+            ? { name: readyDocs.map((d) => d.filename).join(", "), type: "application/pdf" }
+            : undefined;
+          const wsPayload: Record<string, any> = {
+            message: effectiveQuery,
+            query: effectiveQuery,
+            embed: true,
+            is_embed: true,
+            ...(payloadFile ? { file: payloadFile } : {}),
+            ...(mergedIds.length > 0 ? { ephemeral_doc_ids: mergedIds } : {}),
+            ...(readyDocs.length > 0 ? { just_attached_ephemeral: true } : {}),
+            ...(wsSessionIdRef.current ? { session_id: wsSessionIdRef.current } : {}),
+          };
+          lastUserQueryRef.current = effectiveQuery;
           bufferRef.current = "";
           queryStartTimeRef.current = Date.now();
           currentResponseTimeRef.current = null;
           isAtBottomRef.current = true;
-          setMessages((prev) => [...prev, { role: "user", content: query, timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) }]);
+          setMessages((prev) => [...prev, { role: "user", content: effectiveQuery, file: payloadFile, timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) }]);
+          setEphemeralDocs([]);
           setIsTyping(true);
           startTypingTimeout();
           if (ws.current && ws.current.readyState === WebSocket.OPEN) {
-            ws.current.send(JSON.stringify({ message: query, query: query, embed: true, is_embed: true }));
+            ws.current.send(JSON.stringify(wsPayload));
           } else if (ws.current && ws.current.readyState === WebSocket.CONNECTING) {
-            pendingQueryRef.current = query;
+            pendingQueryRef.current = effectiveQuery;
+            pendingSendPayloadRef.current = wsPayload;
           } else {
-            pendingQueryRef.current = query;
-            connectWs();
+            pendingQueryRef.current = effectiveQuery;
+            pendingSendPayloadRef.current = wsPayload;
+            connectWsRef.current?.();
           }
         }
       }
     };
     window.addEventListener("message", handleMessage);
     return () => window.removeEventListener("message", handleMessage);
-  }, []);
+  }, [getStoredVToken, storeVToken, pollEmbedAttachmentStatus, chatType, startTypingTimeout]);
 
   // Synchronize typing state with parent window in search mode
   useEffect(() => {
@@ -1817,15 +2169,17 @@ function WidgetContent() {
 
     socket.onopen = () => {
       setWsStatus("open");
+      const pendingPayload = pendingSendPayloadRef.current;
       const pendingQuery = pendingQueryRef.current;
-      if (pendingQuery) {
+      if (pendingPayload || pendingQuery) {
+        pendingSendPayloadRef.current = null;
         pendingQueryRef.current = "";
         initialQuerySentRef.current = true;
         const pendingTargetKbId = pendingTargetKbIdRef.current;
         pendingTargetKbIdRef.current = null;
-        lastUserQueryRef.current = pendingQuery;
+        lastUserQueryRef.current = (pendingPayload?.query || pendingQuery);
         startTypingTimeout();
-        socket.send(JSON.stringify({
+        socket.send(JSON.stringify(pendingPayload || {
           message: pendingQuery,
           query: pendingQuery,
           embed: true,
@@ -1861,12 +2215,26 @@ function WidgetContent() {
         // Reset inactivity timer on every message chunk received
         startTypingTimeout();
 
+        if (data.session_id) {
+          wsSessionIdRef.current = String(data.session_id);
+        }
+
         if (data.type === "session" && data.vtoken) {
           try {
             if (tenantId) {
               window.localStorage.setItem(`grag_vtoken_${tenantId}`, String(data.vtoken));
             }
           } catch { }
+          return;
+        }
+
+        if (data.type === "error") {
+          resetStreaming();
+          setIsTyping(false);
+          resetTypingTimeout();
+          const errDetail = data.delta || data.detail || data.message || "Request could not be processed.";
+          setToastMsg(errDetail);
+          setTimeout(() => setToastMsg(null), 3500);
           return;
         }
 
@@ -2036,6 +2404,10 @@ function WidgetContent() {
     };
   }, [agentId, tenantId, searchParams]);
 
+  useEffect(() => {
+    connectWsRef.current = connectWs;
+  }, [connectWs]);
+
   const checkServiceAvailability = useCallback(async (connectOnActive = false) => {
     if (!agentId || !tenantId || tenantId === "null" || tenantId === "undefined") {
       return true;
@@ -2077,6 +2449,32 @@ function WidgetContent() {
       }
       const json = await res.json().catch(() => ({}));
       const statusData = json?.data;
+      if (statusData?.vtoken) {
+        try {
+          window.localStorage.setItem(`grag_vtoken_${tenantId}`, String(statusData.vtoken));
+        } catch { }
+      }
+      if (typeof statusData?.enable_file_attachments === "boolean") {
+        setEnableFileAttachments(statusData.enable_file_attachments);
+        if (!statusData.enable_file_attachments) {
+          clearAllAttachments();
+        }
+      } else {
+        try {
+          const cfgRes = await fetch(
+            `${getApiBaseUrl()}/embed/configs/${agentId}?tenant_id=${encodeURIComponent(tenantId)}`,
+            { cache: "no-store" }
+          );
+          if (cfgRes.ok) {
+            const cfgJson = await cfgRes.json().catch(() => ({}));
+            const cfgEnabled = cfgJson?.data?.enable_file_attachments;
+            if (typeof cfgEnabled === "boolean") {
+              setEnableFileAttachments(cfgEnabled);
+              if (!cfgEnabled) clearAllAttachments();
+            }
+          }
+        } catch { }
+      }
       if (statusData && statusData.service_status === "STOPPED") {
         setIsServiceStopped(true);
         isServiceStoppedRef.current = true;
@@ -2095,7 +2493,7 @@ function WidgetContent() {
     } finally {
       setCheckingStatus(false);
     }
-  }, [agentId, tenantId, connectWs]);
+  }, [agentId, tenantId, connectWs, clearAllAttachments]);
 
   useEffect(() => {
     checkServiceAvailability(true);
@@ -2120,6 +2518,9 @@ function WidgetContent() {
     setCopiedIndex(null);
     initialQuerySentRef.current = false;
     pendingQueryRef.current = "";
+    pendingSendPayloadRef.current = null;
+    wsSessionIdRef.current = null;
+    clearAllAttachments();
     queryStartTimeRef.current = null;
     currentResponseTimeRef.current = null;
     isAtBottomRef.current = true;
@@ -2129,29 +2530,74 @@ function WidgetContent() {
         : []
     );
     connectWs();
-  }, [initialMessageParam, resetStreaming, resetTypingTimeout, connectWs]);
+  }, [initialMessageParam, resetStreaming, resetTypingTimeout, connectWs, clearAllAttachments]);
 
   const handleSend = () => {
     const message = input.trim();
-    if (!message) return;
-    lastUserQueryRef.current = message;
+    const processingDocs = enableFileAttachments
+      ? ephemeralDocs.filter((d) => d.status !== "ready" && d.status !== "failed" && d.status !== "cancelled")
+      : [];
+    if (processingDocs.length > 0) {
+      setToastMsg("Please wait until your attached PDF finishes processing.");
+      setTimeout(() => setToastMsg(null), 3000);
+      return;
+    }
+    const readyDocs = enableFileAttachments
+      ? ephemeralDocs.filter((d) => d.status === "ready" && !d.doc_id.startsWith("temp_"))
+      : [];
+    if (!message && readyDocs.length === 0) return;
+
+    const effectiveMessage = message || "Summarize the attached PDF document.";
+    const mergedEphemeralIds = enableFileAttachments
+      ? Array.from(new Set([...sessionEphemeralDocIdsRef.current, ...readyDocs.map((d) => d.doc_id)]))
+      : [];
+    if (enableFileAttachments) {
+      sessionEphemeralDocIdsRef.current = mergedEphemeralIds;
+    }
+    const payloadFile = readyDocs.length > 0
+      ? { name: readyDocs.map((d) => d.filename).join(", "), type: "application/pdf" }
+      : undefined;
+    const wsPayload: Record<string, any> = {
+      message: effectiveMessage,
+      query: effectiveMessage,
+      embed: true,
+      is_embed: true,
+      ...(payloadFile ? { file: payloadFile } : {}),
+      ...(mergedEphemeralIds.length > 0 ? { ephemeral_doc_ids: mergedEphemeralIds } : {}),
+      ...(readyDocs.length > 0 ? { just_attached_ephemeral: true } : {}),
+      ...(wsSessionIdRef.current ? { session_id: wsSessionIdRef.current } : {}),
+    };
+
+    lastUserQueryRef.current = effectiveMessage;
     resetStreaming();
     bufferRef.current = ""; // reset old response
     queryStartTimeRef.current = Date.now();
     currentResponseTimeRef.current = null;
     isAtBottomRef.current = true;
-    setMessages((prev) => [...prev, { role: "user", content: message, timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) }]);
+    setMessages((prev) => [
+      ...prev,
+      {
+        role: "user",
+        content: effectiveMessage,
+        file: payloadFile,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
+      },
+    ]);
+    setEphemeralDocs([]);
     setIsTyping(true);
     startTypingTimeout();
     if (ws.current && ws.current.readyState === WebSocket.OPEN) {
-      ws.current.send(JSON.stringify({ message: message, query: message, embed: true, is_embed: true }));
+      ws.current.send(JSON.stringify(wsPayload));
     } else if (ws.current && ws.current.readyState === WebSocket.CONNECTING) {
-      pendingQueryRef.current = message;
+      pendingQueryRef.current = effectiveMessage;
+      pendingSendPayloadRef.current = wsPayload;
     } else {
-      pendingQueryRef.current = message;
+      pendingQueryRef.current = effectiveMessage;
+      pendingSendPayloadRef.current = wsPayload;
       connectWs();
     }
     setInput("");
+    if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
   const handleSelectCandidate = useCallback((msgIndex: number, candidate: ClarificationCandidate, originalQuery?: string) => {
@@ -2740,6 +3186,34 @@ function WidgetContent() {
                         </div>
                       ) : (
                         <>
+                          {isUser && msg.file?.name && (
+                            <div
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: "6px",
+                                padding: "4px 10px",
+                                marginBottom: "6px",
+                                borderRadius: "10px",
+                                background: "rgba(255, 255, 255, 0.18)",
+                                fontSize: "11px",
+                                fontWeight: 600,
+                                maxWidth: "100%",
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                              title={msg.file.name}
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                                <polyline points="14 2 14 8 20 8" />
+                              </svg>
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {msg.file.name}
+                              </span>
+                            </div>
+                          )}
                           {renderFormattedContent(msg.content, isUser, themeColor, linkSafety ? (url) => setSafetyModalUrl(url) : undefined)}
 
                           {!isUser && escalationEnabled && msg.escalation_detected && !answeredEscalations.includes(index) && (
@@ -3302,8 +3776,79 @@ function WidgetContent() {
         )}
       </div>
 
+      {/* Attached Ephemeral PDF Pills (only shown when Admin enabled attachments) */}
+      {enableFileAttachments && ephemeralDocs.length > 0 && (!leadCollection || leadTiming !== "pre-chat" || leadSubmitted) && (
+        <div
+          data-testid="widget-attachments-list"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            gap: "6px",
+            marginBottom: "6px",
+            padding: "4px 6px",
+          }}
+        >
+          {ephemeralDocs.map((doc) => {
+            const isReady = doc.status === "ready";
+            const isFailed = doc.status === "failed";
+            const statusText = isReady
+              ? doc.page_count
+                ? `${doc.page_count}p ready`
+                : "Ready"
+              : isFailed
+                ? doc.error || "Failed"
+                : `${doc.status === "uploading" ? "Uploading" : "Processing"} ${doc.progress_pct || 0}%`;
+            return (
+              <div
+                key={doc.doc_id}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  padding: "4px 10px",
+                  borderRadius: "999px",
+                  background: isFailed ? "#fef2f2" : isReady ? "#ecfdf5" : "#f4f4f5",
+                  border: `1px solid ${isFailed ? "#fecaca" : isReady ? "#a7f3d0" : "#e4e4e7"}`,
+                  color: isFailed ? "#dc2626" : isReady ? "#065f46" : "#3f3f46",
+                  fontSize: "11px",
+                  fontWeight: 600,
+                  maxWidth: "100%",
+                }}
+              >
+                <span style={{ maxWidth: "140px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={doc.filename}>
+                  {doc.filename}
+                </span>
+                <span style={{ fontSize: "10px", opacity: 0.85 }}>{statusText}</span>
+                <button
+                  type="button"
+                  onClick={() => handleRemoveEphemeralDoc(doc.doc_id)}
+                  aria-label={`Remove ${doc.filename}`}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    cursor: "pointer",
+                    color: "inherit",
+                    padding: "0 2px",
+                    fontSize: "13px",
+                    lineHeight: 1,
+                    fontWeight: 700,
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Input Bar */}
-      {chatType !== "search" && (!leadCollection || leadTiming !== "pre-chat" || leadSubmitted) && (
+      {chatType !== "search" && (!leadCollection || leadTiming !== "pre-chat" || leadSubmitted) && (() => {
+        const hasReadyAttachment =
+          enableFileAttachments &&
+          ephemeralDocs.some((d) => d.status === "ready" && !d.doc_id.startsWith("temp_"));
+        const canSend = !isTyping && (Boolean(input.trim()) || hasReadyAttachment);
+        return (
         <div
           style={{
             padding: "2px",
@@ -3345,7 +3890,7 @@ function WidgetContent() {
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  if (!isTyping && input.trim()) handleSend();
+                  if (canSend) handleSend();
                 }
               }}
               placeholder={placeholder}
@@ -3365,19 +3910,64 @@ function WidgetContent() {
               }}
             />
 
+            {enableFileAttachments && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".pdf,application/pdf"
+                  data-testid="widget-file-input"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const selectedFile = e.target.files?.[0];
+                    e.target.value = "";
+                    if (selectedFile) {
+                      handleAttachmentSelect(selectedFile);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  data-testid="widget-attach-btn"
+                  title="Attach PDF"
+                  aria-label="Attach PDF"
+                  disabled={isTyping}
+                  onClick={() => fileInputRef.current?.click()}
+                  style={{
+                    background: "transparent",
+                    border: "none",
+                    borderRadius: "50%",
+                    width: "30px",
+                    height: "30px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    color: isTyping ? "#a1a1aa" : "#71717a",
+                    cursor: isTyping ? "not-allowed" : "pointer",
+                    padding: 0,
+                    flexShrink: 0,
+                  }}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                  </svg>
+                </button>
+              </>
+            )}
+
             <button
               onClick={handleSend}
-              disabled={!input.trim() || isTyping}
+              disabled={!canSend}
               className="widget-send-btn"
               style={{
-                background: (input.trim() && !isTyping) ? themeColor : "#f4f4f5",
-                color: (input.trim() && !isTyping) ? "#ffffff" : "#a1a1aa",
+                background: canSend ? themeColor : "#f4f4f5",
+                color: canSend ? "#ffffff" : "#a1a1aa",
                 border: "none",
                 borderRadius: "50%",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                cursor: (input.trim() && !isTyping) ? "pointer" : "default",
+                cursor: canSend ? "pointer" : "default",
                 transition: "background 0.2s, transform 0.1s active",
                 padding: 0,
               }}
@@ -3401,7 +3991,8 @@ function WidgetContent() {
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Powered by GSearchAI & Gramosoft */}
       {chatType !== "search" && (

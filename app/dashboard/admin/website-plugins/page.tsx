@@ -16,6 +16,7 @@ import {
   Select,
   Space,
   Spin,
+  Switch,
   Table,
   Tag,
   Timeline,
@@ -57,6 +58,7 @@ interface WebsitePluginUsageStats {
   service_status: "ACTIVE" | "STOPPED";
   version: number;
   has_custom_config: boolean;
+  enable_file_attachments?: boolean;
   total_plugin_users: number;
   active_plugin_users: number;
   active_sessions: number;
@@ -141,6 +143,7 @@ export default function AdminWebsitePluginsPage() {
   // Audit drawer state
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const [auditPlugin, setAuditPlugin] = useState<WebsitePluginSummaryItem | null>(null);
+  const [togglingAttachmentId, setTogglingAttachmentId] = useState<string | null>(null);
 
   const [fetchPlugins, pluginsPayload, loadingPlugins] = useAxios<WebsitePluginListPayload>({
     endpoint: "ADMIN_WEBSITE_PLUGINS",
@@ -161,6 +164,15 @@ export default function AdminWebsitePluginsPage() {
 
   const [fetchAuditLogs, auditPayload, loadingAuditLogs] = useAxios<WebsitePluginAuditPayload>({
     endpoint: "ADMIN_WEBSITE_PLUGIN_AUDIT_LOGS",
+  });
+
+  const [updateAttachments] = useAxios<{
+    success: boolean;
+    agent_id: string;
+    enable_file_attachments: boolean;
+    message: string;
+  }>({
+    endpoint: "ADMIN_WEBSITE_PLUGIN_ATTACHMENTS",
   });
 
   const loadPlugins = useCallback(() => {
@@ -246,6 +258,30 @@ export default function AdminWebsitePluginsPage() {
     } else {
       // Refresh list on version conflict or error so UI catches up
       loadPlugins();
+    }
+  };
+
+  const handleToggleFileAttachments = async (
+    record: WebsitePluginSummaryItem,
+    checked: boolean
+  ) => {
+    setTogglingAttachmentId(record.agent_id);
+    try {
+      const res = await updateAttachments({
+        path: `/${record.agent_id}/attachments`,
+        data: { enable_file_attachments: checked },
+      });
+      if (res?.success) {
+        message.success(
+          res.message ||
+            (checked
+              ? "File attachments enabled for embedded agent."
+              : "File attachments disabled for embedded agent.")
+        );
+        loadPlugins();
+      }
+    } finally {
+      setTogglingAttachmentId(null);
     }
   };
 
@@ -448,6 +484,38 @@ export default function AdminWebsitePluginsPage() {
           </div>
         </div>
       ),
+    },
+    {
+      title: (
+        <span className="inline-flex items-center gap-1">
+          Enable File Attachments
+          <Tooltip title="Controls whether visitors can attach supported PDF files in this embedded website agent.">
+            <InfoCircleOutlined className="text-xs text-[var(--app-text-muted)]" />
+          </Tooltip>
+        </span>
+      ),
+      key: "enable_file_attachments",
+      width: 190,
+      render: (_, record) => {
+        const enabled = Boolean(record.enable_file_attachments);
+        return (
+          <div className="flex items-center gap-2.5">
+            <Switch
+              checked={enabled}
+              loading={togglingAttachmentId === record.agent_id}
+              onChange={(checked) => handleToggleFileAttachments(record, checked)}
+              aria-label={`Enable file attachments for ${record.plugin_name}`}
+            />
+            <span
+              className={`text-xs font-medium ${
+                enabled ? "text-emerald-600" : "text-[var(--app-text-muted)]"
+              }`}
+            >
+              {enabled ? "Enabled" : "Disabled"}
+            </span>
+          </div>
+        );
+      },
     },
     {
       title: "Service Control",

@@ -181,6 +181,10 @@ export const endpoints = {
     url: "/admin/website-plugins",
     method: methods.get,
   },
+  ADMIN_WEBSITE_PLUGIN_ATTACHMENTS: {
+    url: "/admin/website-plugins",
+    method: methods.patch,
+  },
   REGISTER_EMBED_PLUGIN: {
     url: "/embed/configs",
     method: methods.post,
