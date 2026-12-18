@@ -66,7 +66,9 @@
     const themeColor = script.getAttribute("data-theme-color") || "#0fb5a1";
     const position = script.getAttribute("data-position") || "right";
     const isRight = position !== "left";
-    const msg = messageText || DEFAULT_UNAVAILABLE_MESSAGE;
+    const trimmed = typeof messageText === "string" ? messageText.trim() : "";
+    const msg = trimmed || DEFAULT_UNAVAILABLE_MESSAGE;
+    const isCustomMessage = Boolean(trimmed && trimmed !== DEFAULT_UNAVAILABLE_MESSAGE);
 
     if (unavailableContainer && unavailableContainer.parentNode) {
       unavailableContainer.parentNode.removeChild(unavailableContainer);
@@ -77,36 +79,84 @@
     wrapper.style.cssText = `position: fixed; bottom: 24px; ${isRight ? "right: 24px" : "left: 24px"}; z-index: 2147483647; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; align-items: ${isRight ? "flex-end" : "flex-start"}; gap: 12px;`;
 
     const card = document.createElement("div");
-    card.style.cssText = "display: none; width: 340px; max-width: calc(100vw - 32px); background: #ffffff; border: 1px solid #e4e4e7; border-radius: 16px; box-shadow: 0 12px 32px rgba(0,0,0,0.12); overflow: hidden;";
+    card.style.cssText = "display: block; width: 356px; max-width: calc(100vw - 32px); background: #ffffff; border: 1px solid #e2e8f0; border-radius: 20px; box-shadow: 0 18px 45px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.06); overflow: hidden;";
 
     const header = document.createElement("div");
-    header.style.cssText = "padding: 14px 16px; border-bottom: 1px solid #f4f4f5; display: flex; align-items: center; justify-content: space-between; background: #fafafa;";
-    header.innerHTML = `<span style="font-weight: 600; font-size: 14px; color: #18181b;">Service Notice</span>`;
+    header.style.cssText = "padding: 14px 18px; border-bottom: 1px solid #e2e8f0; display: flex; align-items: center; justify-content: space-between; background: linear-gradient(180deg, #f8fafc 0%, #ffffff 100%);";
+
+    const headerLeft = document.createElement("div");
+    headerLeft.style.cssText = "display: flex; align-items: center; gap: 8px;";
+    headerLeft.innerHTML = `
+      <span style="width: 8px; height: 8px; border-radius: 50%; background: #e11d48; box-shadow: 0 0 0 3px rgba(225, 29, 72, 0.14); display: inline-block;"></span>
+      <span style="font-weight: 700; font-size: 13.5px; color: #0f172a; letter-spacing: -0.01em;">Service Notice</span>
+      <span style="font-size: 10.5px; font-weight: 600; color: #be123c; background: #fff1f2; border: 1px solid #fecdd3; padding: 2px 8px; border-radius: 999px;">Paused</span>
+    `;
 
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close notice");
     closeBtn.textContent = "×";
-    closeBtn.style.cssText = "background: transparent; border: none; font-size: 20px; line-height: 1; cursor: pointer; color: #71717a; padding: 0 4px;";
+    closeBtn.style.cssText = "background: transparent; border: none; font-size: 20px; line-height: 1; cursor: pointer; color: #64748b; width: 28px; height: 28px; border-radius: 8px; display: flex; align-items: center; justify-content: center; transition: background 0.15s, color 0.15s;";
+    closeBtn.onmouseenter = () => { closeBtn.style.background = "#f1f5f9"; closeBtn.style.color = "#0f172a"; };
+    closeBtn.onmouseleave = () => { closeBtn.style.background = "transparent"; closeBtn.style.color = "#64748b"; };
     closeBtn.onclick = () => { card.style.display = "none"; };
+    header.appendChild(headerLeft);
     header.appendChild(closeBtn);
 
     const body = document.createElement("div");
-    body.style.cssText = "padding: 20px 18px; text-align: center;";
-    body.innerHTML = `
-      <div style="width: 44px; height: 44px; margin: 0 auto 12px; border-radius: 12px; background: #fef2f2; color: #dc2626; display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 700;">!</div>
-      <div style="font-size: 15px; font-weight: 600; color: #18181b; margin-bottom: 8px;">Service Temporarily Unavailable</div>
-      <p style="margin: 0 0 16px; font-size: 13px; line-height: 1.5; color: #52525b;">${msg}</p>
+    body.style.cssText = "padding: 22px 20px 20px; text-align: center; display: flex; flex-direction: column; align-items: center;";
+
+    const iconBadge = document.createElement("div");
+    iconBadge.style.cssText = "width: 48px; height: 48px; margin-bottom: 14px; border-radius: 14px; background: linear-gradient(135deg, #fff1f2 0%, #ffe4e6 100%); border: 1px solid #fecdd3; color: #e11d48; display: flex; align-items: center; justify-content: center; box-shadow: 0 4px 12px rgba(225, 29, 72, 0.08);";
+    iconBadge.innerHTML = `
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="10"></circle>
+        <line x1="10" y1="15" x2="10" y2="9"></line>
+        <line x1="14" y1="15" x2="14" y2="9"></line>
+      </svg>
     `;
+
+    const titleEl = document.createElement("div");
+    titleEl.style.cssText = "font-size: 16px; font-weight: 700; color: #0f172a; letter-spacing: -0.015em; margin-bottom: 12px;";
+    titleEl.textContent = "Service Temporarily Unavailable";
+
+    const msgBox = document.createElement("div");
+    msgBox.style.cssText = `width: 100%; box-sizing: border-box; background: #f8fafc; border: 1px solid #e2e8f0; border-left: 3px solid ${themeColor}; border-radius: 12px; padding: 12px 14px; margin-bottom: 16px; text-align: left;`;
+
+    if (isCustomMessage) {
+      const msgLabel = document.createElement("div");
+      msgLabel.style.cssText = "font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; margin-bottom: 4px;";
+      msgLabel.textContent = "Administrator Notice";
+      msgBox.appendChild(msgLabel);
+    }
+
+    const msgText = document.createElement("p");
+    msgText.style.cssText = "margin: 0; font-size: 13.5px; line-height: 1.58; color: #1e293b; font-weight: 500; white-space: pre-line; word-break: break-word;";
+    msgText.textContent = msg;
+    msgBox.appendChild(msgText);
 
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
-    retryBtn.textContent = "Check Availability";
-    retryBtn.style.cssText = `background: ${themeColor}; color: #ffffff; border: none; border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer;`;
+    retryBtn.style.cssText = `width: 100%; background: ${themeColor}; color: #ffffff; border: none; border-radius: 10px; padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08); transition: opacity 0.15s, transform 0.1s;`;
+    retryBtn.innerHTML = `
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="23 4 23 10 17 10"></polyline>
+        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+      </svg>
+      <span>Check Availability</span>
+    `;
+    retryBtn.onmouseenter = () => { retryBtn.style.opacity = "0.92"; };
+    retryBtn.onmouseleave = () => { retryBtn.style.opacity = "1"; };
     retryBtn.onclick = () => {
       retryBtn.disabled = true;
+      retryBtn.style.opacity = "0.75";
       retryBtn.textContent = "Checking...";
       loadEmbedWidget();
     };
+
+    body.appendChild(iconBadge);
+    body.appendChild(titleEl);
+    body.appendChild(msgBox);
     body.appendChild(retryBtn);
 
     card.appendChild(header);
@@ -114,9 +164,11 @@
 
     const pillBtn = document.createElement("button");
     pillBtn.type = "button";
-    pillBtn.title = "Service Temporarily Unavailable";
-    pillBtn.style.cssText = `display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 999px; border: 1px solid #fecaca; background: #ffffff; color: #b91c1c; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.12);`;
-    pillBtn.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #ef4444; display: inline-block;"></span><span>Chat Unavailable</span>`;
+    pillBtn.title = msg;
+    pillBtn.style.cssText = "display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 999px; border: 1px solid #fecdd3; background: #ffffff; color: #be123c; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.12); transition: transform 0.15s ease, box-shadow 0.15s ease;";
+    pillBtn.innerHTML = `<span style="width: 8px; height: 8px; border-radius: 50%; background: #e11d48; box-shadow: 0 0 0 3px rgba(225, 29, 72, 0.15); display: inline-block;"></span><span>Chat Unavailable</span>`;
+    pillBtn.onmouseenter = () => { pillBtn.style.transform = "translateY(-1px)"; };
+    pillBtn.onmouseleave = () => { pillBtn.style.transform = "none"; };
     pillBtn.onclick = () => {
       card.style.display = card.style.display === "none" ? "block" : "none";
     };
@@ -135,7 +187,7 @@
           res.status === 503 ||
           (response && (response.service_status === "STOPPED" || response.error === "WEBSITE_PLUGIN_STOPPED"))
         ) {
-          const msg = (response && (response.message || response.detail)) || DEFAULT_UNAVAILABLE_MESSAGE;
+          const msg = (response && (response.unavailable_message || response.message || response.detail)) || DEFAULT_UNAVAILABLE_MESSAGE;
           renderUnavailableWidget(msg);
           return;
         }

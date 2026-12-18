@@ -365,7 +365,7 @@ export default function AdminWebsitePluginsPage() {
       title: "Service Status",
       dataIndex: "service_status",
       key: "status",
-      width: 170,
+      width: 220,
       render: (status: string, record) => {
         const isActive = status === "ACTIVE";
         return (
@@ -388,8 +388,8 @@ export default function AdminWebsitePluginsPage() {
             )}
             {!isActive && record.status_reason && (
               <Tooltip title={record.status_reason}>
-                <div className="text-[11px] text-rose-500 truncate max-w-[155px]">
-                  Reason: {record.status_reason}
+                <div className="text-[11px] text-rose-600 dark:text-rose-400 line-clamp-2 max-w-[200px] leading-snug">
+                  Notice: {record.status_reason}
                 </div>
               </Tooltip>
             )}
@@ -856,26 +856,34 @@ export default function AdminWebsitePluginsPage() {
                   </Tag>
                 </div>
 
-                <div className="rounded-xl border border-rose-200 dark:border-rose-900/40 bg-rose-50/60 dark:bg-rose-950/20 p-3 text-xs space-y-1">
-                  <div className="font-semibold text-rose-700 dark:text-rose-300">
-                    Message displayed to website visitors while stopped:
-                  </div>
-                  <div className="text-rose-900 dark:text-rose-200 italic">
-                    &ldquo;{unavailablePreviewMsg}&rdquo;
-                  </div>
-                </div>
-
                 <div>
                   <label className="block text-xs font-semibold text-[var(--app-text-muted)] mb-1.5">
-                    Shutdown Reason (optional, recorded in audit log)
+                    Visitor Notice Message / Shutdown Reason (optional)
                   </label>
                   <TextArea
                     rows={2}
                     maxLength={500}
-                    placeholder="e.g., Scheduled maintenance, content update, or temporary suspension..."
+                    placeholder="e.g., Contact Gramosoft for additional services, or scheduled maintenance notice..."
                     value={stopReason}
                     onChange={(e) => setStopReason(e.target.value)}
                   />
+                  <div className="text-[11px] text-[var(--app-text-muted)] mt-1">
+                    Leave blank to show the default unavailability notice, or enter a custom message to display directly in the website widget.
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-rose-200 dark:border-rose-900/40 bg-rose-50/60 dark:bg-rose-950/20 p-3 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-rose-700 dark:text-rose-300">
+                      Live Preview — Message shown to website visitors:
+                    </span>
+                    <Tag color={stopReason.trim() ? "orange" : "default"} className="!m-0 !text-[10px]">
+                      {stopReason.trim() ? "Custom Message" : "Default Message"}
+                    </Tag>
+                  </div>
+                  <div className="text-rose-950 dark:text-rose-100 bg-white/80 dark:bg-slate-900/60 rounded-lg border border-rose-200/70 dark:border-rose-800/40 px-3 py-2 leading-relaxed">
+                    {stopReason.trim() || unavailablePreviewMsg}
+                  </div>
                 </div>
               </>
             )}

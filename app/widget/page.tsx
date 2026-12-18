@@ -2243,7 +2243,9 @@ function WidgetContent() {
           setIsTyping(false);
           resetTypingTimeout();
           setIsServiceStopped(true);
-          setUnavailableMessage(data.message || data.detail || DEFAULT_UNAVAILABLE_MESSAGE);
+          setUnavailableMessage(
+            data.unavailable_message || data.message || data.detail || DEFAULT_UNAVAILABLE_MESSAGE
+          );
           setMessages((prev) => {
             const lastMsg = prev[prev.length - 1];
             if (lastMsg && lastMsg.role === "assistant" && !lastMsg.content) {
@@ -2444,7 +2446,9 @@ function WidgetContent() {
         const payload = await res.json().catch(() => ({}));
         setIsServiceStopped(true);
         isServiceStoppedRef.current = true;
-        setUnavailableMessage(payload?.message || DEFAULT_UNAVAILABLE_MESSAGE);
+        setUnavailableMessage(
+          payload?.unavailable_message || payload?.message || payload?.detail || DEFAULT_UNAVAILABLE_MESSAGE
+        );
         return false;
       }
       const json = await res.json().catch(() => ({}));
@@ -2478,7 +2482,9 @@ function WidgetContent() {
       if (statusData && statusData.service_status === "STOPPED") {
         setIsServiceStopped(true);
         isServiceStoppedRef.current = true;
-        setUnavailableMessage(statusData.unavailable_message || DEFAULT_UNAVAILABLE_MESSAGE);
+        setUnavailableMessage(
+          statusData.unavailable_message || statusData.status_reason || DEFAULT_UNAVAILABLE_MESSAGE
+        );
         return false;
       }
       setIsServiceStopped(false);
@@ -2899,8 +2905,8 @@ function WidgetContent() {
             data-testid="widget-service-unavailable"
             style={{
               flex: 1,
-              padding: "32px 24px",
-              background: "#f9fafb",
+              padding: "28px 24px",
+              background: "linear-gradient(180deg, #f8fafc 0%, #ffffff 100%)",
               display: "flex",
               flexDirection: "column",
               justifyContent: "center",
@@ -2911,53 +2917,90 @@ function WidgetContent() {
           >
             <div
               style={{
-                width: "52px",
-                height: "52px",
-                borderRadius: "14px",
-                background: "#fef2f2",
-                border: "1px solid #fecaca",
-                color: "#dc2626",
+                width: "54px",
+                height: "54px",
+                borderRadius: "16px",
+                background: "linear-gradient(135deg, #fff1f2 0%, #ffe4e6 100%)",
+                border: "1px solid #fecdd3",
+                color: "#e11d48",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                fontSize: "22px",
-                fontWeight: 700,
+                boxShadow: "0 4px 12px rgba(225, 29, 72, 0.08)",
               }}
             >
-              !
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="10" y1="15" x2="10" y2="9" />
+                <line x1="14" y1="15" x2="14" y2="9" />
+              </svg>
             </div>
-            <div style={{ fontSize: "17px", fontWeight: 700, color: "#18181b" }}>
+            <div style={{ fontSize: "17px", fontWeight: 700, color: "#0f172a", letterSpacing: "-0.015em" }}>
               Service Temporarily Unavailable
             </div>
-            <p
+            <div
               style={{
-                margin: 0,
-                maxWidth: "320px",
-                fontSize: "14px",
-                lineHeight: "1.6",
-                color: "#52525b",
+                width: "100%",
+                maxWidth: "330px",
+                boxSizing: "border-box",
+                background: "#f8fafc",
+                border: "1px solid #e2e8f0",
+                borderLeft: `3px solid ${themeColor}`,
+                borderRadius: "12px",
+                padding: "12px 14px",
+                textAlign: "left",
               }}
             >
-              {unavailableMessage}
-            </p>
+              {unavailableMessage && unavailableMessage.trim() !== DEFAULT_UNAVAILABLE_MESSAGE && (
+                <div
+                  style={{
+                    fontSize: "10px",
+                    fontWeight: 700,
+                    textTransform: "uppercase",
+                    letterSpacing: "0.06em",
+                    color: "#64748b",
+                    marginBottom: "4px",
+                  }}
+                >
+                  Administrator Notice
+                </div>
+              )}
+              <p
+                style={{
+                  margin: 0,
+                  fontSize: "13.5px",
+                  lineHeight: "1.6",
+                  color: "#1e293b",
+                  fontWeight: 500,
+                  whiteSpace: "pre-line",
+                  wordBreak: "break-word",
+                }}
+              >
+                {unavailableMessage}
+              </p>
+            </div>
             <button
               type="button"
               disabled={checkingStatus}
               onClick={() => checkServiceAvailability(true)}
               style={{
-                marginTop: "6px",
-                padding: "9px 18px",
-                borderRadius: "8px",
+                marginTop: "4px",
+                padding: "10px 20px",
+                borderRadius: "10px",
                 border: "none",
                 background: themeColor,
                 color: "#ffffff",
                 fontSize: "13px",
                 fontWeight: 600,
                 cursor: checkingStatus ? "not-allowed" : "pointer",
-                opacity: checkingStatus ? 0.7 : 1,
+                opacity: checkingStatus ? 0.75 : 1,
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "8px",
+                boxShadow: "0 4px 12px rgba(15, 23, 42, 0.08)",
               }}
             >
-              {checkingStatus ? "Checking..." : "Try Again"}
+              {checkingStatus ? "Checking..." : "Check Availability"}
             </button>
           </div>
         ) : leadCollection && leadTiming === "pre-chat" && !leadSubmitted ? (
