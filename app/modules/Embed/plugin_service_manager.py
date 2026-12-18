@@ -106,13 +106,15 @@ def _dialect_insert(db: Optional[AsyncSession], model: Any):
 
 def build_unavailable_payload(message: str = DEFAULT_UNAVAILABLE_MESSAGE) -> Dict[str, Any]:
     """Return a consistent JSON payload for stopped website plugin responses."""
+    resolved = (message or "").strip() or DEFAULT_UNAVAILABLE_MESSAGE
     return {
         "success": False,
         "data": None,
         "error": "WEBSITE_PLUGIN_STOPPED",
         "service_status": PLUGIN_STATUS_STOPPED,
-        "message": message,
-        "detail": message,
+        "message": resolved,
+        "detail": resolved,
+        "unavailable_message": resolved,
         "meta": {
             "code": "WEBSITE_PLUGIN_STOPPED",
             "service_status": PLUGIN_STATUS_STOPPED,
@@ -134,12 +136,14 @@ def build_unavailable_response(message: str = DEFAULT_UNAVAILABLE_MESSAGE) -> JS
 
 def build_ws_unavailable_event(message: str = DEFAULT_UNAVAILABLE_MESSAGE) -> Dict[str, Any]:
     """Build a structured WebSocket event when a website plugin is stopped."""
+    resolved = (message or "").strip() or DEFAULT_UNAVAILABLE_MESSAGE
     return {
         "type": "service_unavailable",
         "error": "WEBSITE_PLUGIN_STOPPED",
         "service_status": PLUGIN_STATUS_STOPPED,
-        "message": message,
-        "detail": message,
+        "message": resolved,
+        "detail": resolved,
+        "unavailable_message": resolved,
     }
 
 
@@ -210,6 +214,8 @@ class WebsitePluginServiceManager:
         svc = res.scalar_one_or_none()
         current_status = svc.status if svc else PLUGIN_STATUS_ACTIVE
         is_active = current_status == PLUGIN_STATUS_ACTIVE
+        custom_reason = (svc.status_reason or "").strip() if svc else ""
+        effective_unavailable_message = custom_reason or DEFAULT_UNAVAILABLE_MESSAGE
         return {
             "agent_id": str(a_uuid),
             "tenant_id": str(t_uuid),
@@ -220,7 +226,7 @@ class WebsitePluginServiceManager:
             "status_changed_at": (
                 svc.status_changed_at.isoformat() if (svc and svc.status_changed_at) else None
             ),
-            "unavailable_message": None if is_active else DEFAULT_UNAVAILABLE_MESSAGE,
+            "unavailable_message": None if is_active else effective_unavailable_message,
         }
 
     @classmethod
