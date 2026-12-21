@@ -67,6 +67,7 @@ import {
   LinkOutlined,
   SaveOutlined,
   FunctionOutlined,
+  BarChartOutlined,
 } from "@ant-design/icons";
 import { BsDatabaseFillGear } from "react-icons/bs";
 import { marked } from "marked";
@@ -75,6 +76,8 @@ import { getCookie } from "../../config/cookies";
 import { API_BASE_URL } from "../../config/config";
 import { DatabaseStreamClient, DatabaseStreamEvent } from "../../services/databaseStreamClient";
 import { DatabasePipelineProgress } from "../../components/DatabasePipelineProgress";
+import { DatabaseChartView } from "../../components/DatabaseChartView";
+import { ChartType, VisualizationResponse } from "../../types/visualization";
 import { SchemaERDiagramViewer } from "../../components/SchemaERDiagramViewer";
 import {
   SemanticMetricsPanel,
@@ -337,6 +340,7 @@ interface GroundedAnswer {
   rows: Record<string, any>[];
   columns: string[];
   pipeline_trace?: PipelineTrace;
+  visualization?: VisualizationResponse | null;
 }
 
 interface OperationalMetrics {
@@ -1439,8 +1443,26 @@ export default function DatabaseKnowledgePage() {
   const [userQuery, setUserQuery] = useState("");
   const [queryLoading, setQueryLoading] = useState(false);
   const [groundedAnswer, setGroundedAnswer] = useState<GroundedAnswer | null>(null);
+  const [isChartEnabled, setIsChartEnabled] = useState<boolean>(true);
+  const [visualization, setVisualization] = useState<VisualizationResponse | null>(null);
+  const [visualizationLoading, setVisualizationLoading] = useState<boolean>(false);
+
+  const handleToggleChart = (checked: boolean) => {
+    setIsChartEnabled(checked);
+    if (!checked) {
+      if (answerViewMode === "chart") {
+        setAnswerViewMode("formatted");
+      }
+      toast("Generate Charts turned OFF — queries will return table & text only.");
+    } else {
+      toast.success("Generate Charts turned ON — charts will be generated for queries.");
+    }
+  };
+  const [chartSwitching, setChartSwitching] = useState(false);
+  const [pendingChartType, setPendingChartType] = useState<ChartType | null>(null);
+  const [chartSwitchError, setChartSwitchError] = useState<string | null>(null);
   const [tableFilter, setTableFilter] = useState("");
-  const [answerViewMode, setAnswerViewMode] = useState<"formatted" | "raw">("formatted");
+  const [answerViewMode, setAnswerViewMode] = useState<"formatted" | "chart" | "raw">("formatted");
   const [copiedAnswer, setCopiedAnswer] = useState(false);
   const [provenanceModalOpen, setProvenanceModalOpen] = useState(false);
   const [detailModalData, setDetailModalData] = useState<{ title: string; content: string } | null>(null);
@@ -2674,6 +2696,12 @@ export default function DatabaseKnowledgePage() {
     setAbortController(controller);
     setQueryLoading(true);
     setGroundedAnswer(null);
+    setVisualization(null);
+    setVisualizationLoading(false);
+    setChartSwitching(false);
+    setPendingChartType(null);
+    setChartSwitchError(null);
+    setAnswerViewMode("formatted");
     setStreamEvents([]);
     setStreamError(null);
     setIsCancelled(false);
@@ -2693,6 +2721,7 @@ export default function DatabaseKnowledgePage() {
       }
     }
 
+    const chartEnabledForRun = isChartEnabled;
     try {
       const token = getCookie("AUTH_TOKEN");
       await DatabaseStreamClient.streamQuery({
@@ -2701,6 +2730,7 @@ export default function DatabaseKnowledgePage() {
         query: q,
         token: token || undefined,
         useLlm: true,
+        includeVisualization: chartEnabledForRun,
         resolvedEntities: explicitResolvedEntities,
         selectedTables: explicitSelectedTables,
         executionStrategy: explicitStrategy,
@@ -2743,22 +2773,40 @@ export default function DatabaseKnowledgePage() {
             rows: parsedRows,
             columns: parsedCols,
             pipeline_trace: answerData.pipeline_trace,
+            visualization: answerData.visualization || null,
           };
           setGroundedAnswer(ans);
+          if (chartEnabledForRun && answerData.visualization) {
+            setVisualization(answerData.visualization);
+            setVisualizationLoading(false);
+          } else if (chartEnabledForRun && parsedRows.length > 0) {
+            setVisualizationLoading(true);
+          }
           setQueryLoading(false);
           toast.success("Grounded database answer synthesized!");
+        },
+        onVisualization: (vizData: VisualizationResponse) => {
+          setVisualizationLoading(false);
+          if (!chartEnabledForRun) {
+            return;
+          }
+          setVisualization(vizData);
+          setChartSwitchError(null);
         },
         onError: (err: any) => {
           setStreamError(`${err.code}: ${err.message}`);
           setQueryLoading(false);
+          setVisualizationLoading(false);
           toast.error(err.message || "Query execution failed.");
         },
         onCancelled: (reason?: string) => {
           setIsCancelled(true);
           setQueryLoading(false);
+          setVisualizationLoading(false);
         },
         onComplete: () => {
           setQueryLoading(false);
+          setVisualizationLoading(false);
         },
       });
     } catch (err: any) {
@@ -2767,8 +2815,62 @@ export default function DatabaseKnowledgePage() {
         toast.error(err.message || "Query execution failed.");
       }
       setQueryLoading(false);
+      setVisualizationLoading(false);
     } finally {
+      setVisualizationLoading(false);
       setAbortController(null);
+    }
+  };
+
+  const handleSwitchChartType = async (chartType: ChartType) => {
+    if (chartSwitching || !selectedKb || !visualization?.visualization_result_id) {
+      return;
+    }
+
+    setChartSwitching(true);
+    setPendingChartType(chartType);
+    setChartSwitchError(null);
+
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/visualization/switch`,
+        {
+          method: "POST",
+          headers: getAuthHeaders(),
+          body: JSON.stringify({
+            resultId: visualization.visualization_result_id,
+            chartType,
+          }),
+        }
+      );
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const errMsg =
+          data?.detail ||
+          (res.status === 404
+            ? "Chart switching session expired. Re-run the query to switch chart types."
+            : res.status === 503
+            ? "Chart cache is temporarily unavailable. Please try again later."
+            : "Failed to switch chart type.");
+        setChartSwitchError(errMsg);
+        if (res.status === 404) {
+          setVisualization((prev) =>
+            prev ? { ...prev, visualization_result_id: null } : prev
+          );
+        }
+        toast.error(errMsg);
+        return;
+      }
+
+      setVisualization(data as VisualizationResponse);
+    } catch {
+      const msg = "Network error while switching chart type.";
+      setChartSwitchError(msg);
+      toast.error(msg);
+    } finally {
+      setChartSwitching(false);
+      setPendingChartType(null);
     }
   };
 
@@ -3054,6 +3156,13 @@ export default function DatabaseKnowledgePage() {
       (text.startsWith("|") && text.includes("---"))
     );
   }, [groundedAnswer, effectiveRows]);
+
+  const hasChartView = Boolean(
+    visualization &&
+      (visualization.status === "ready" || visualization.visualization_kind === "KPI")
+  );
+  const effectiveAnswerViewMode: "formatted" | "chart" | "raw" =
+    answerViewMode === "chart" && !hasChartView ? "formatted" : answerViewMode;
 
   const allSchemaTables = React.useMemo(() => {
     if (!schemaData?.schemas?.public?.tables) return [];
@@ -3893,17 +4002,16 @@ export default function DatabaseKnowledgePage() {
                             </Button>
                           </div>
 
-                          {/* Quick Suggested Queries & Rephrase Toggle Row */}
-                          <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                            {/* Left: Suggested queries */}
-                            <div className="flex items-center gap-2 flex-wrap flex-1">
-                              <span style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", textTransform: "uppercase", letterSpacing: "0.5px" }}>
+                          {/* Quick Suggested Queries & Feature Toggles Row */}
+                          <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                            {/* Left: Suggested queries (2 concise chips for clean single-row alignment) */}
+                            <div className="flex items-center gap-2 flex-wrap flex-1 min-w-0">
+                              <span style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", textTransform: "uppercase", letterSpacing: "0.5px" }} className="shrink-0">
                                 Suggested:
                               </span>
                               {[
                                 "Show top 5 departments by headcount",
                                 "List all active employees and their roles",
-                                "Total payroll expenses by department",
                               ].map((promptText, pIdx) => (
                                 <button
                                   key={pIdx}
@@ -3916,19 +4024,81 @@ export default function DatabaseKnowledgePage() {
                                     backgroundColor: "#f8fafc",
                                     border: "1px solid #e2e8f0",
                                     borderRadius: 6,
-                                    padding: "3px 9px",
+                                    padding: "3px 10px",
                                     cursor: "pointer",
                                     transition: "all 0.15s ease",
                                   }}
-                                  className="hover:bg-teal-50 hover:text-teal-700 hover:border-teal-200"
+                                  className="hover:bg-teal-50 hover:text-teal-700 hover:border-teal-200 whitespace-nowrap"
                                 >
                                   {promptText}
                                 </button>
                               ))}
                             </div>
 
-                            {/* Right: Rephrasing Toggle Button (Exact area outlined by user) */}
-                            <div className="shrink-0 flex items-center">
+                            {/* Right: Auto Charts & Rephrasing Toggle Buttons */}
+                            <div className="shrink-0 flex items-center gap-2 flex-wrap">
+                              <div
+                                onClick={() => handleToggleChart(!isChartEnabled)}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 8,
+                                  padding: "5px 12px",
+                                  borderRadius: 8,
+                                  cursor: "pointer",
+                                  backgroundColor: isChartEnabled ? "#f0fdfa" : "#f8fafc",
+                                  border: isChartEnabled ? "1.5px solid #0d9488" : "1.5px solid #cbd5e1",
+                                  boxShadow: isChartEnabled
+                                    ? "0 2px 8px rgba(13, 148, 136, 0.2)"
+                                    : "0 1px 2px rgba(0, 0, 0, 0.04)",
+                                  transition: "all 0.2s ease",
+                                }}
+                                className="hover:border-teal-500 select-none"
+                                title="Turn ON to generate automatic Apache ECharts visualizations, or turn OFF for table/text results only"
+                              >
+                                <Switch
+                                  size="small"
+                                  checked={isChartEnabled}
+                                  onChange={(checked, e) => {
+                                    e?.stopPropagation();
+                                    handleToggleChart(checked);
+                                  }}
+                                  style={{
+                                    backgroundColor: isChartEnabled ? "#0d9488" : undefined,
+                                  }}
+                                />
+                                <div className="flex items-center gap-1.5">
+                                  <BarChartOutlined
+                                    style={{
+                                      fontSize: 13,
+                                      color: isChartEnabled ? "#0f766e" : "#64748b",
+                                    }}
+                                  />
+                                  <span
+                                    style={{
+                                      fontSize: 12,
+                                      fontWeight: 700,
+                                      color: isChartEnabled ? "#0f766e" : "#475569",
+                                    }}
+                                  >
+                                    Generate Charts
+                                  </span>
+                                  <span
+                                    style={{
+                                      fontSize: 10,
+                                      fontWeight: 800,
+                                      padding: "1px 6px",
+                                      borderRadius: 4,
+                                      textTransform: "uppercase",
+                                      letterSpacing: "0.5px",
+                                      backgroundColor: isChartEnabled ? "#ccfbf1" : "#e2e8f0",
+                                      color: isChartEnabled ? "#0f766e" : "#64748b",
+                                    }}
+                                  >
+                                    {isChartEnabled ? "ON" : "OFF"}
+                                  </span>
+                                </div>
+                              </div>
                               <div
                                 onClick={() => handleToggleRephrase(!isRephraseEnabled)}
                                 style={{
@@ -4965,7 +5135,7 @@ export default function DatabaseKnowledgePage() {
                             )}
 
                             {/* Main Content Area */}
-                            {isTabularAnswer && effectiveRows.length > 0 ? (
+                            {(isTabularAnswer && effectiveRows.length > 0) || hasChartView ? (
                               <div className="mt-5">
                                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-3">
                                   <div className="flex items-center gap-2">
@@ -4977,28 +5147,43 @@ export default function DatabaseKnowledgePage() {
                                     )}
                                   </div>
 
-                                  <div className="flex items-center gap-3">
-                                    <Input
-                                      size="small"
-                                      prefix={<SearchOutlined style={{ color: "#8c8c8c" }} />}
-                                      placeholder="Filter records..."
-                                      value={tableFilter}
-                                      onChange={(e) => setTableFilter(e.target.value)}
-                                      allowClear
-                                      style={{ width: 220 }}
-                                    />
+                                  <div className="flex flex-wrap items-center gap-3">
+                                    {effectiveAnswerViewMode === "formatted" && effectiveRows.length > 0 && (
+                                      <Input
+                                        size="small"
+                                        prefix={<SearchOutlined style={{ color: "#8c8c8c" }} />}
+                                        placeholder="Filter records..."
+                                        value={tableFilter}
+                                        onChange={(e) => setTableFilter(e.target.value)}
+                                        allowClear
+                                        style={{ width: 220 }}
+                                      />
+                                    )}
                                     <Radio.Group
                                       size="small"
-                                      value={answerViewMode}
+                                      value={effectiveAnswerViewMode}
                                       onChange={(e) => setAnswerViewMode(e.target.value)}
                                     >
                                       <Radio.Button value="formatted">Table View</Radio.Button>
+                                      {hasChartView ? (
+                                        <Radio.Button value="chart">
+                                          <span className="inline-flex items-center gap-1">
+                                            <BarChartOutlined /> Chart View
+                                          </span>
+                                        </Radio.Button>
+                                      ) : visualizationLoading ? (
+                                        <Radio.Button value="chart" disabled title="Preparing chart visualization...">
+                                          <span className="inline-flex items-center gap-1.5 text-teal-600">
+                                            <LoadingOutlined spin /> Chart View
+                                          </span>
+                                        </Radio.Button>
+                                      ) : null}
                                       <Radio.Button value="raw">Raw Markdown</Radio.Button>
                                     </Radio.Group>
                                   </div>
                                 </div>
 
-                                {answerViewMode === "formatted" ? (
+                                {effectiveAnswerViewMode === "formatted" ? (
                                   <div className="space-y-4">
                                     {cleanIntroHtml && (
                                       <div className="relative mb-3">
@@ -5113,6 +5298,15 @@ export default function DatabaseKnowledgePage() {
                                       </div>
                                     )}
                                   </div>
+                                ) : effectiveAnswerViewMode === "chart" ? (
+                                  <DatabaseChartView
+                                    visualization={visualization}
+                                    switching={chartSwitching}
+                                    pendingChartType={pendingChartType}
+                                    switchError={chartSwitchError}
+                                    onDismissSwitchError={() => setChartSwitchError(null)}
+                                    onSwitchChartType={handleSwitchChartType}
+                                  />
                                 ) : (
                                   <div className="p-4 rounded-xl bg-gray-900 border border-gray-800 text-gray-200 font-mono text-xs overflow-x-auto whitespace-pre">
                                     {groundedAnswer.answer_text}

@@ -373,9 +373,56 @@ export default function KnowledgeBaseFilesPage() {
         })
       });
       const data = await res.json();
-      toast.success(`Started syncing ${selectedDiffUrls.length} pages to this Knowledge Base!`);
+      const pageCount = selectedDiffUrls.length;
       setSyncModalVisible(false);
       fetchKbs();
+
+      if (data?.job_id) {
+        const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL || "/api/v1";
+        const toastId = `sync-job-${data.job_id}`;
+        toast.loading(`Syncing ${pageCount} page(s)... 0% (Queued)`, { id: toastId });
+
+        let attempts = 0;
+        const maxAttempts = 120;
+        const pollTimer = setInterval(async () => {
+          attempts += 1;
+          try {
+            const jobRes = await fetch(`${apiBase}/jobs/${data.job_id}`, {
+              headers: {
+                ...(token ? { "Authorization": `Bearer ${token}` } : {})
+              }
+            });
+            const jobJson = await jobRes.json();
+            const job = jobJson?.data?.job || jobJson?.data || jobJson;
+            const jobStatus = String(job?.status || "").toLowerCase();
+            const pct = typeof job?.progress === "number" ? Math.min(100, Math.max(0, job.progress)) : 0;
+            const step = job?.current_step ? ` (${job.current_step})` : "";
+
+            if (jobStatus === "completed") {
+              clearInterval(pollTimer);
+              toast.success(`Synced ${pageCount} page(s) — 100% Completed!`, { id: toastId });
+              fetchKbs();
+              return;
+            }
+            if (jobStatus === "failed") {
+              clearInterval(pollTimer);
+              toast.error(job?.error_message || "Sync failed", { id: toastId });
+              fetchKbs();
+              return;
+            }
+            toast.loading(`Syncing ${pageCount} page(s)... ${pct}%${step}`, { id: toastId });
+          } catch {
+            // Keep polling silently on transient network hiccups
+          }
+
+          if (attempts >= maxAttempts) {
+            clearInterval(pollTimer);
+            toast.dismiss(toastId);
+          }
+        }, 1500);
+      } else {
+        toast.success(`Started syncing ${pageCount} pages to this Knowledge Base!`);
+      }
     } catch (err: any) {
       toast.error(err.message || "Extraction failed");
     } finally {
