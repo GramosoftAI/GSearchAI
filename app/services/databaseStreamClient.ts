@@ -10,6 +10,8 @@
  * - Never leaks internal SQL, credentials, or sensitive telemetry to the UI
  */
 
+import type { VisualizationResponse } from "../types/visualization";
+
 export type DatabaseStreamEventType =
   | "query.accepted"
   | "retrieval.started"
@@ -29,6 +31,7 @@ export type DatabaseStreamEventType =
   | "grounding.started"
   | "grounding.completed"
   | "answer.completed"
+  | "visualization.ready"
   | "query.error"
   | "query.cancelled"
   | "stream.completed"
@@ -66,6 +69,7 @@ export interface StreamQueryOptions {
   resolvedEntities?: any[];
   selectedTables?: string[];
   executionStrategy?: "separate" | "union";
+  includeVisualization?: boolean;
   onDisambiguationRequired?: (data: {
     message: string;
     options: any[];
@@ -78,6 +82,7 @@ export interface StreamQueryOptions {
   }) => void;
   onEvent?: (event: DatabaseStreamEvent) => void;
   onAnswer?: (answer: any) => void;
+  onVisualization?: (visualization: VisualizationResponse) => void;
   onError?: (error: StreamQueryError) => void;
   onCancelled?: (reason?: string) => void;
   onComplete?: () => void;
@@ -101,6 +106,7 @@ export class DatabaseStreamClient {
       onDisambiguationRequired,
       onEvent,
       onAnswer,
+      onVisualization,
       onError,
       onCancelled,
       onComplete,
@@ -125,6 +131,9 @@ export class DatabaseStreamClient {
     };
     if (timeoutSeconds) {
       payload["timeout_seconds"] = timeoutSeconds;
+    }
+    if (options.includeVisualization !== undefined) {
+      payload["include_visualization"] = options.includeVisualization;
     }
 
     try {
@@ -223,6 +232,17 @@ export class DatabaseStreamClient {
               if (onAnswer && parsedEvent.data) {
                 onAnswer(parsedEvent.data);
               }
+            } else if (parsedEvent.event === "visualization.ready") {
+              const vizData = parsedEvent.data;
+              if (
+                onVisualization &&
+                vizData &&
+                typeof vizData === "object" &&
+                typeof vizData.status === "string" &&
+                typeof vizData.visualization_kind === "string"
+              ) {
+                onVisualization(vizData as VisualizationResponse);
+              }
             } else if (parsedEvent.event === "query.error") {
               hasCompleted = true;
               const isDisambig =
@@ -259,6 +279,9 @@ export class DatabaseStreamClient {
               }
             } else if (parsedEvent.event === "stream.completed") {
               hasCompleted = true;
+              if (onComplete) {
+                onComplete();
+              }
             }
           } catch (parseErr) {
             console.error("Failed to parse SSE JSON data frame:", dataStr, parseErr);
