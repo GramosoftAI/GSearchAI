@@ -81,9 +81,14 @@ class RequestMappingScope:
         self._counters: Dict[str, int] = {}
         self._reserved_tokens: Set[str] = set()
         self._replayed_literal_tokens: Set[str] = set()
+        self._ephemeral_secret: bytes = secrets.token_bytes(32)
         self._key_to_placeholder: Dict[Tuple[str, str], str] = {}
         self._placeholder_to_value: Dict[str, str] = {}
         self._metadata_by_placeholder: Dict[str, MappingEntryMetadata] = {}
+
+    @property
+    def ephemeral_secret(self) -> bytes:
+        return self._ephemeral_secret
 
     @property
     def is_closed(self) -> bool:
@@ -97,6 +102,7 @@ class RequestMappingScope:
         self._counters.clear()
         self._reserved_tokens.clear()
         self._replayed_literal_tokens.clear()
+        self._ephemeral_secret = b""
         self._closed = True
 
     def reserve_existing_placeholders(self, text: str) -> None:
@@ -113,6 +119,10 @@ class RequestMappingScope:
                 stale_keys = [k for k, v in self._key_to_placeholder.items() if v == token]
                 for key in stale_keys:
                     del self._key_to_placeholder[key]
+
+    def normalized_key_string(self, entity_type: str, value: str) -> str:
+        """Return canonical normalized lookup string for external HMAC/tokenization helpers."""
+        return self._normalize_lookup_key(entity_type, value)[1]
 
     def _normalize_lookup_key(self, entity_type: str, value: str) -> Tuple[str, str]:
         """Build entity-specific lookup key without flattening case on names/addresses."""

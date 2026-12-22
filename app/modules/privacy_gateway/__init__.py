@@ -1,13 +1,45 @@
-"""GSearchAI Centralized Enterprise LLM Privacy Gateway (Phase 1 Foundation)."""
+"""GSearchAI Centralized Enterprise LLM Privacy Gateway (Phases 1 & 2)."""
 
+from .audit import PrivacyAuditService
 from .config import PrivacyGatewayConfig
+from .crypto import EnvelopeCryptoService
 from .detector import SensitiveDataDetector
 from .exceptions import (
+    PrivacyApprovalRequiredError,
+    PrivacyBlockedError,
     PrivacyConfigurationError,
+    PrivacyCryptoError,
     PrivacyDetectionError,
     PrivacyGatewayError,
+    PrivacyMappingError,
+    PrivacyPolicyError,
     PrivacyRestorationError,
     PrivacyTransformationError,
+)
+from .mapping import (
+    AuthorizerCallback,
+    PersistentMappingRepository,
+    PolicyRepository,
+    RestorationPrincipal,
+    UnmaskAuthorizer,
+)
+from .mapping.repository import PersistentMappingInput
+from .models import (
+    PrivacyAuditEventModel,
+    PrivacyMappingEntryModel,
+    PrivacyMappingSessionModel,
+    PrivacyPolicyModel,
+    PrivacyPolicyVersionModel,
+)
+from .policy import (
+    ACTION_STRICTNESS,
+    GLOBAL_MANDATORY_FLOOR_RULES,
+    PolicyAction,
+    PolicyDecision,
+    PolicyEngine,
+    PolicyEvaluationResult,
+    PolicyRule,
+    PolicyScope,
 )
 from .schemas import (
     ALL_BUILTIN_ENTITY_TYPES,
@@ -24,34 +56,70 @@ from .schemas import (
     SanitizationResult,
     SensitivityLevel,
     TransformMode,
+    is_secret_entity,
 )
 from .service import PrivacyGateway
-from .transforms import IrreversibleRedactor, PlaceholderMasker, RequestMappingScope
+from .transforms import (
+    IrreversibleRedactor,
+    PlaceholderMasker,
+    PolicyAwareTransformer,
+    RequestMappingScope,
+    generalize_value,
+)
 
 __all__ = [
+    "ACTION_STRICTNESS",
     "ALL_BUILTIN_ENTITY_TYPES",
     "AppliedTransformation",
+    "AuthorizerCallback",
     "CanonicalEntityType",
     "CustomEntityDefinition",
     "EntityCategory",
     "EntityDetection",
+    "EnvelopeCryptoService",
+    "GLOBAL_MANDATORY_FLOOR_RULES",
     "IrreversibleRedactor",
     "MappingEntryMetadata",
+    "PersistentMappingInput",
+    "PersistentMappingRepository",
     "PlaceholderMasker",
+    "PolicyAction",
+    "PolicyAwareTransformer",
+    "PolicyDecision",
+    "PolicyEngine",
+    "PolicyEvaluationResult",
+    "PolicyRepository",
+    "PolicyRule",
+    "PolicyScope",
+    "PrivacyApprovalRequiredError",
+    "PrivacyAuditEventModel",
+    "PrivacyAuditService",
+    "PrivacyBlockedError",
     "PrivacyConfigurationError",
+    "PrivacyCryptoError",
     "PrivacyDetectionError",
     "PrivacyGateway",
     "PrivacyGatewayConfig",
     "PrivacyGatewayError",
+    "PrivacyMappingEntryModel",
+    "PrivacyMappingError",
+    "PrivacyMappingSessionModel",
+    "PrivacyPolicyError",
+    "PrivacyPolicyModel",
+    "PrivacyPolicyVersionModel",
     "PrivacyRequestContext",
     "PrivacyRestorationError",
     "PrivacyTransformationError",
     "RequestMappingScope",
     "RestorationPolicy",
+    "RestorationPrincipal",
     "RestorationResult",
     "SECRET_ENTITY_TYPES",
     "SanitizationResult",
     "SensitiveDataDetector",
     "SensitivityLevel",
     "TransformMode",
+    "UnmaskAuthorizer",
+    "generalize_value",
+    "is_secret_entity",
 ]

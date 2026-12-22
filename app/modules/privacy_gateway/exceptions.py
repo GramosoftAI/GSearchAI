@@ -43,3 +43,47 @@ class PrivacyRestorationError(PrivacyGatewayError):
 
     def __init__(self, message: str):
         super().__init__(message, code="privacy_restoration_error")
+
+
+class PrivacyPolicyError(PrivacyGatewayError):
+    """Raised when policy configuration or resolution is invalid (fail-closed)."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="privacy_policy_error")
+
+
+class PrivacyBlockedError(PrivacyGatewayError):
+    """Raised when deterministic policy enforcement blocks payload processing."""
+
+    def __init__(self, message: str, *, policy_id: Optional[str] = None):
+        self.policy_id = policy_id
+        super().__init__(message, code="privacy_blocked_error")
+
+
+class PrivacyApprovalRequiredError(PrivacyGatewayError):
+    """Raised when deterministic policy requires explicit approval before external egress."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        policy_id: Optional[str] = None,
+        required_role: Optional[str] = None,
+    ):
+        self.policy_id = policy_id
+        self.required_role = required_role
+        super().__init__(message, code="privacy_approval_required")
+
+
+class PrivacyCryptoError(PrivacyGatewayError):
+    """Raised when envelope encryption, key derivation, or ciphertext verification fails."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="privacy_crypto_error")
+
+
+class PrivacyMappingError(PrivacyGatewayError):
+    """Raised when persistent mapping operations violate security, expiry, or storage invariants."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="privacy_mapping_error")

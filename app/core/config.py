@@ -507,13 +507,21 @@ class Settings(BaseSettings):
     langfuse_input_preview_chars: int = 500
     langfuse_output_preview_chars: int = 800
 
-    # ============= PRIVACY GATEWAY (PHASE 1 FOUNDATION) =============
+    # ============= PRIVACY GATEWAY (PHASE 1 & 2) =============
     privacy_gateway_enabled: bool = True
     privacy_gateway_fail_closed: bool = True
     privacy_gateway_enable_presidio: bool = True
     privacy_gateway_spacy_model: str = "en_core_web_sm"
     privacy_gateway_confidence_threshold: float = 0.60
     privacy_gateway_default_mode: str = "mask"
+    privacy_gateway_persistent_mappings_enabled: bool = False
+    privacy_gateway_master_key: Optional[str] = None
+    privacy_gateway_active_key_id: str = "pgw-kek-v1"
+    privacy_gateway_keyring_json: Optional[str] = None
+    privacy_gateway_default_mapping_ttl_seconds: int = 3600
+    privacy_gateway_max_mapping_ttl_seconds: int = 86400
+    privacy_gateway_cleanup_batch_size: int = 500
+    privacy_gateway_audit_enabled: bool = True
 
     # ============= CORS =============
 

@@ -31,10 +31,13 @@ class SensitivityLevel(str, Enum):
 
 
 class TransformMode(str, Enum):
-    """Transformation mechanisms supported in Phase 1."""
+    """Transformation mechanisms supported across Phases 1 and 2."""
 
+    ALLOW = "allow"
     MASK = "mask"
     REDACT = "redact"
+    TOKENIZE = "tokenize"
+    GENERALIZE = "generalize"
 
 
 class RestorationPolicy(str, Enum):
@@ -174,8 +177,11 @@ class PrivacyRequestContext(BaseModel):
     user_id: Optional[str] = None
     session_id: Optional[str] = None
     agent_id: Optional[str] = None
+    user_role: str = "user"
     source_module: str = "standalone"
     purpose: str = "llm_sanitization"
+    token_scope: Optional[str] = None
+    mapping_ttl_seconds: Optional[int] = Field(None, ge=60, le=2592000)
     transform_mode: TransformMode = TransformMode.MASK
     enabled_entities: Optional[List[str]] = None
     disabled_entities: List[str] = Field(default_factory=list)
@@ -232,6 +238,8 @@ class AppliedTransformation(BaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0)
     source: str
     is_secret: bool = False
+    policy_id: Optional[str] = None
+    policy_version: Optional[int] = None
     metadata: Dict[str, Any] = Field(default_factory=dict, repr=False)
 
     def __repr__(self) -> str:  # pragma: no cover - defensive safety guard
@@ -282,6 +290,8 @@ class SanitizationResult(BaseModel):
     detections: List[EntityDetection] = Field(default_factory=list, repr=False)
     transformations: List[AppliedTransformation] = Field(default_factory=list, repr=False)
     entity_counts: Dict[str, int] = Field(default_factory=dict)
+    policy_action_counts: Dict[str, int] = Field(default_factory=dict)
+    persistent_session_id: Optional[str] = None
     masked_count: int = 0
     redacted_count: int = 0
     processing_time_ms: float = 0.0

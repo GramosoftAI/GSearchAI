@@ -383,6 +383,11 @@ async def init_rls_policies():
         "website_plugin_services",
         "website_plugin_sessions",
         "website_plugin_audit_logs",
+        "privacy_policies",
+        "privacy_policy_versions",
+        "privacy_mapping_sessions",
+        "privacy_mapping_entries",
+        "privacy_audit_events",
     ]
 
 
@@ -488,6 +493,8 @@ async def init_rls_policies():
                 try:
 
                     await conn.execute(text(enable_rls))
+                    if table.startswith("privacy_"):
+                        await conn.execute(text(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
 
                     logger.debug(f" RLS enabled on {table}")
 
@@ -655,6 +662,11 @@ async def verify_rls_enabled():
         "website_plugin_services",
         "website_plugin_sessions",
         "website_plugin_audit_logs",
+        "privacy_policies",
+        "privacy_policy_versions",
+        "privacy_mapping_sessions",
+        "privacy_mapping_entries",
+        "privacy_audit_events",
     ]
 
 
@@ -814,6 +826,13 @@ async def init_db():
             DBReconcileStage,
             DBStructuredRecord,
             DBDuckDBTable,
+        )
+        from ..modules.privacy_gateway.models import (
+            PrivacyPolicyModel,
+            PrivacyPolicyVersionModel,
+            PrivacyMappingSessionModel,
+            PrivacyMappingEntryModel,
+            PrivacyAuditEventModel,
         )
         try:
             from ..memory.app.schema.database import EpisodicMemory, UserPreference, init_db as init_memory_db

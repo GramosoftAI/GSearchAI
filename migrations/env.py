@@ -47,6 +47,13 @@ from app.modules.database_knowledgebase.models import (
     DBStructuredRecord,
     DBDuckDBTable,
 )
+from app.modules.privacy_gateway.models import (
+    PrivacyPolicyModel,
+    PrivacyPolicyVersionModel,
+    PrivacyMappingSessionModel,
+    PrivacyMappingEntryModel,
+    PrivacyAuditEventModel,
+)
 
 target_metadata = Base.metadata
 

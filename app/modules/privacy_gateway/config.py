@@ -1,4 +1,4 @@
-"""Configuration for the Privacy Gateway Phase 1 engine.
+"""Configuration for the Privacy Gateway engine (Phases 1 and 2).
 
 Integrates cleanly with GSearchAI's Pydantic BaseSettings (`app.core.config`) while
 remaining directly instantiable in standalone tests without global side effects.
@@ -6,8 +6,9 @@ remaining directly instantiable in standalone tests without global side effects.
 
 from __future__ import annotations
 
+import json
 from typing import Dict, List, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 from .schemas import ALL_BUILTIN_ENTITY_TYPES, CustomEntityDefinition, TransformMode
 
@@ -86,6 +87,42 @@ class PrivacyGatewayConfig(BaseModel):
     max_text_length_chars: int = 2_000_000  # Guard against unbounded DoS inputs
     custom_entities: List[CustomEntityDefinition] = Field(default_factory=list)
 
+    # Phase 2: Persistent mapping, envelope encryption, TTL, & audit configuration
+    # Persistent storage defaults to False so callers opt in with dedicated keys explicitly.
+    persistent_mappings_enabled: bool = False
+    active_key_id: str = "pgw-kek-v1"
+    master_key: Optional[SecretStr] = Field(default=None, repr=False)
+    keyring: Dict[str, SecretStr] = Field(default_factory=dict, repr=False)
+    default_mapping_ttl_seconds: int = Field(3600, ge=60, le=604800)
+    max_mapping_ttl_seconds: int = Field(86400, ge=60, le=2592000)
+    cleanup_batch_size: int = Field(500, ge=10, le=10000)
+    audit_enabled: bool = True
+
+    @model_validator(mode="after")
+    def _validate_phase2_security_invariants(self) -> "PrivacyGatewayConfig":
+        if self.default_mapping_ttl_seconds > self.max_mapping_ttl_seconds:
+            raise ValueError(
+                "default_mapping_ttl_seconds cannot exceed max_mapping_ttl_seconds."
+            )
+        if not self.active_key_id or len(self.active_key_id) > 64:
+            raise ValueError("active_key_id must be a non-empty identifier up to 64 chars.")
+        if self.persistent_mappings_enabled:
+            resolved_active = self.resolve_key_material(self.active_key_id)
+            if not resolved_active or len(resolved_active) < 32:
+                raise ValueError(
+                    "persistent_mappings_enabled requires dedicated Privacy Gateway key material "
+                    "of at least 32 characters for active_key_id."
+                )
+        return self
+
+    def resolve_key_material(self, key_id: str) -> Optional[str]:
+        """Resolve configured key material for `key_id` without exposing secrets in repr/logs."""
+        if key_id in self.keyring:
+            return self.keyring[key_id].get_secret_value()
+        if key_id == self.active_key_id and self.master_key is not None:
+            return self.master_key.get_secret_value()
+        return None
+
     @classmethod
     def from_app_settings(cls, app_settings: Optional[object] = None) -> "PrivacyGatewayConfig":
         """Build PrivacyGatewayConfig from `app.core.config.Settings` safely."""
@@ -101,11 +138,31 @@ class PrivacyGatewayConfig(BaseModel):
             "privacy_gateway_enable_presidio": "enable_presidio",
             "privacy_gateway_spacy_model": "spacy_model_name",
             "privacy_gateway_confidence_threshold": "default_confidence_threshold",
+            "privacy_gateway_persistent_mappings_enabled": "persistent_mappings_enabled",
+            "privacy_gateway_active_key_id": "active_key_id",
+            "privacy_gateway_default_mapping_ttl_seconds": "default_mapping_ttl_seconds",
+            "privacy_gateway_max_mapping_ttl_seconds": "max_mapping_ttl_seconds",
+            "privacy_gateway_cleanup_batch_size": "cleanup_batch_size",
+            "privacy_gateway_audit_enabled": "audit_enabled",
         }
         for src_attr, dst_attr in mapping.items():
             val = getattr(app_settings, src_attr, None)
             if val is not None:
                 kwargs[dst_attr] = val
+
+        raw_master = getattr(app_settings, "privacy_gateway_master_key", None)
+        if raw_master:
+            kwargs["master_key"] = SecretStr(str(raw_master))
+
+        raw_keyring = getattr(app_settings, "privacy_gateway_keyring_json", None)
+        if raw_keyring:
+            try:
+                parsed = json.loads(raw_keyring)
+                if not isinstance(parsed, dict):
+                    raise ValueError("keyring JSON must be a mapping of key_id -> secret")
+                kwargs["keyring"] = {str(k): SecretStr(str(v)) for k, v in parsed.items() if v}
+            except Exception as exc:
+                raise ValueError("Invalid privacy_gateway_keyring_json configuration.") from exc
 
         mode_raw = getattr(app_settings, "privacy_gateway_default_mode", None)
         if mode_raw in (TransformMode.MASK.value, TransformMode.REDACT.value):
