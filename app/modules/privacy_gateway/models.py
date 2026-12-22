@@ -26,10 +26,12 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 
+from .schemas import SECRET_ENTITY_TYPES
 from ...models.base import Base
 
 
 _JSON_VARIANT = JSON().with_variant(JSONB, "postgresql")
+_SECRET_ENTITY_SQL_LIST = ", ".join(f"'{e}'" for e in sorted(SECRET_ENTITY_TYPES))
 
 
 class PrivacyPolicyModel(Base):
@@ -257,11 +259,15 @@ class PrivacyMappingEntryModel(Base):
             name="uq_privacy_mapping_entries_session_placeholder",
         ),
         CheckConstraint(
-            "entity_category != 'secret'",
+            "lower(entity_category) != 'secret'",
             name="ck_privacy_mapping_entries_no_secret_category",
         ),
         CheckConstraint(
-            "restoration_policy = 'eligible'",
+            f"upper(entity_type) NOT IN ({_SECRET_ENTITY_SQL_LIST})",
+            name="ck_privacy_mapping_entries_no_secret_entity_type",
+        ),
+        CheckConstraint(
+            "lower(restoration_policy) = 'eligible'",
             name="ck_privacy_mapping_entries_eligible_only",
         ),
         Index("ix_privacy_mapping_entries_tenant_expires", "tenant_id", "expires_at"),

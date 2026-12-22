@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import re
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Union
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,6 +25,7 @@ from ..schemas import (
     RestorationPolicy,
     RestorationResult,
     SECRET_ENTITY_TYPES,
+    TrustedRestorationPayload,
 )
 from .repository import PersistentMappingRepository, _ensure_utc
 
@@ -99,7 +100,7 @@ class UnmaskAuthorizer:
         self,
         db: AsyncSession,
         *,
-        text: str,
+        payload: Union[TrustedRestorationPayload, object],
         context: PrivacyRequestContext,
         authorizer: Optional[AuthorizerCallback] = None,
         principal: Optional[object] = None,
@@ -107,13 +108,75 @@ class UnmaskAuthorizer:
         allowed_placeholders: Optional[Iterable[str]] = None,
         now: Optional[datetime] = None,
     ) -> RestorationResult:
-        """Verify authorization, scope, ownership, TTL, revocation, replay & GCM auth before restoring."""
+        """Verify payload attestation, authorization, scope, ownership, TTL, revocation, replay & GCM auth."""
         if context is None or not context.tenant_id:
             raise PrivacyRestorationError("Restoration requires tenant_id in PrivacyRequestContext.")
 
+        # STRICT TRUSTED INPUT CONTRACT: reject unattested raw strings or unverified objects fail-closed
+        if isinstance(payload, str) or not isinstance(payload, TrustedRestorationPayload):
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={"reason": "untrusted_restoration_payload"},
+            )
+            raise PrivacyRestorationError(
+                "Untrusted raw text cannot be restored directly; supply a gateway-attested TrustedRestorationPayload."
+            )
+
+        if str(payload.tenant_id) != str(context.tenant_id) or payload.request_id != context.request_id:
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={"reason": "attestation_scope_mismatch"},
+            )
+            raise PrivacyRestorationError(
+                "TrustedRestorationPayload scope does not match restoration request context."
+            )
+
+        if payload.origin != "ai_output":
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={"reason": "untrusted_payload_origin"},
+            )
+            raise PrivacyRestorationError(
+                "Only gateway-attested 'ai_output' payloads are eligible for restoration."
+            )
+
+        if not self.crypto.verify_restoration_payload(
+            tenant_id=str(context.tenant_id),
+            request_id=context.request_id,
+            user_id=context.user_id,
+            session_id=context.session_id,
+            agent_id=context.agent_id,
+            origin=payload.origin,
+            attested_placeholders=payload.attested_placeholders,
+            text=payload.text,
+            text_sha256=payload.text_sha256,
+            issued_at=payload.issued_at,
+            key_id=payload.key_id,
+            attestation_hmac=payload.attestation_hmac,
+        ):
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={"reason": "payload_attestation_failed"},
+            )
+            raise PrivacyRestorationError(
+                "Restoration payload attestation signature is invalid or tampered."
+            )
+
         # DEFAULT DENY: possession of placeholders or allowlist alone NEVER grants restoration
         if authorizer is None or not callable(authorizer):
-            await self._try_audit(
+            await self._try_audit_isolated(
                 db,
                 context=context,
                 event_type="restoration_denied",
@@ -124,10 +187,23 @@ class UnmaskAuthorizer:
                 "Explicit restoration authorizer callback is required (default-deny)."
             )
 
-        resolved_principal = self._validate_principal(principal, context)
+        try:
+            resolved_principal = self._validate_principal(principal, context)
+        except PrivacyRestorationError:
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={"reason": "principal_validation_failed"},
+            )
+            raise
+
+        text = payload.text
         if not text:
             return RestorationResult(request_id=context.request_id, restored_text=text)
 
+        attested_set = set(payload.attested_placeholders)
         ts_now = _ensure_utc(now or datetime.now(timezone.utc))
         candidate_tokens = list({m.group(0) for m in _GATEWAY_PLACEHOLDER_RE.finditer(text)})
         session_row, entries_map = await self.repository.fetch_session_and_entries(
@@ -138,7 +214,7 @@ class UnmaskAuthorizer:
         )
 
         if candidate_tokens and session_row is None:
-            await self._try_audit(
+            await self._try_audit_isolated(
                 db,
                 context=context,
                 event_type="restoration_denied",
@@ -149,13 +225,23 @@ class UnmaskAuthorizer:
 
         session_dek: Optional[bytes] = None
         if session_row is not None:
-            self._validate_session_for_restore(
-                session_row,
-                context=context,
-                principal=resolved_principal,
-                allow_admin_override=allow_admin_override,
-                now=ts_now,
-            )
+            try:
+                self._validate_session_for_restore(
+                    session_row,
+                    context=context,
+                    principal=resolved_principal,
+                    allow_admin_override=allow_admin_override,
+                    now=ts_now,
+                )
+            except PrivacyRestorationError:
+                await self._try_audit_isolated(
+                    db,
+                    context=context,
+                    event_type="restoration_denied",
+                    outcome="denied",
+                    details={"reason": "session_scope_or_status_denied"},
+                )
+                raise
             try:
                 _, session_dek = self.crypto.unwrap_dek(
                     session_row.wrapped_dek,
@@ -164,7 +250,7 @@ class UnmaskAuthorizer:
                     expected_key_id=session_row.key_id,
                 )
             except PrivacyCryptoError as exc:
-                await self._try_audit(
+                await self._try_audit_isolated(
                     db,
                     context=context,
                     event_type="restoration_denied",
@@ -193,13 +279,26 @@ class UnmaskAuthorizer:
                 parts.append(token)
                 continue
 
+            if token not in attested_set:
+                unauthorized_tokens.append(token)
+                parts.append(token)
+                continue
+
             entry = entries_map.get(token)
             if entry is None:
                 skipped_tokens.append(token)
                 parts.append(token)
                 continue
 
-            if not self._entry_eligible_for_restore(entry, context=context, now=ts_now):
+            assert session_row is not None
+            if not self._entry_eligible_for_restore(
+                entry,
+                session_row=session_row,
+                context=context,
+                principal=resolved_principal,
+                allow_admin_override=allow_admin_override,
+                now=ts_now,
+            ):
                 unauthorized_tokens.append(token)
                 parts.append(token)
                 continue
@@ -212,7 +311,7 @@ class UnmaskAuthorizer:
             try:
                 authorized = authorizer(token, entry.entity_type, context)
             except Exception as exc:
-                await self._try_audit(
+                await self._try_audit_isolated(
                     db,
                     context=context,
                     event_type="restoration_denied",
@@ -243,7 +342,7 @@ class UnmaskAuthorizer:
                         key_id=entry.key_id,
                     )
                 except PrivacyCryptoError as exc:
-                    await self._try_audit(
+                    await self._try_audit_isolated(
                         db,
                         context=context,
                         event_type="restoration_denied",
@@ -262,14 +361,26 @@ class UnmaskAuthorizer:
 
         parts.append(text[cursor:])
 
-        if restored_tokens or unauthorized_tokens:
+        if restored_tokens:
             await self._try_audit(
                 db,
                 context=context,
-                event_type="restoration_allowed" if restored_tokens else "restoration_denied",
-                outcome="allowed" if restored_tokens else "denied",
+                event_type="restoration_allowed",
+                outcome="allowed",
                 details={
                     "restored_count": len(restored_tokens),
+                    "unauthorized_count": len(unauthorized_tokens),
+                    "skipped_count": len(skipped_tokens),
+                },
+            )
+        elif unauthorized_tokens:
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={
+                    "restored_count": 0,
                     "unauthorized_count": len(unauthorized_tokens),
                     "skipped_count": len(skipped_tokens),
                 },
@@ -319,7 +430,10 @@ class UnmaskAuthorizer:
     def _entry_eligible_for_restore(
         entry: PrivacyMappingEntryModel,
         *,
+        session_row: PrivacyMappingSessionModel,
         context: PrivacyRequestContext,
+        principal: Optional[RestorationPrincipal],
+        allow_admin_override: bool,
         now: datetime,
     ) -> bool:
         if entry.is_revoked or entry.is_replayed:
@@ -327,13 +441,32 @@ class UnmaskAuthorizer:
         if _ensure_utc(entry.expires_at) <= now:
             return False
         if (
-            entry.entity_category == EntityCategory.SECRET.value
-            or entry.entity_type in SECRET_ENTITY_TYPES
-            or entry.restoration_policy != RestorationPolicy.ELIGIBLE.value
+            (entry.entity_category or "").lower() == EntityCategory.SECRET.value
+            or (entry.entity_type or "").upper() in SECRET_ENTITY_TYPES
+            or (entry.restoration_policy or "").lower() != RestorationPolicy.ELIGIBLE.value
         ):
             return False
-        if str(entry.tenant_id) != str(context.tenant_id):
+        if entry.session_record_id != session_row.id:
             return False
+        if str(entry.tenant_id) != str(context.tenant_id) or str(entry.tenant_id) != str(session_row.tenant_id):
+            return False
+        if entry.request_id != context.request_id or entry.request_id != session_row.request_id:
+            return False
+        ctx_sid = str(context.session_id) if context.session_id is not None else None
+        if entry.session_id != ctx_sid or entry.session_id != session_row.session_id:
+            return False
+        ctx_aid = str(context.agent_id) if context.agent_id is not None else None
+        if entry.agent_id != ctx_aid or entry.agent_id != session_row.agent_id:
+            return False
+        if entry.user_id != session_row.user_id:
+            return False
+        is_admin_override = bool(allow_admin_override and principal and principal.is_admin)
+        ctx_uid = str(context.user_id) if context.user_id is not None else None
+        if not is_admin_override:
+            if entry.user_id != ctx_uid:
+                return False
+            if principal is not None and entry.user_id is not None and entry.user_id != str(principal.user_id):
+                return False
         return True
 
     async def _try_audit(
@@ -350,6 +483,30 @@ class UnmaskAuthorizer:
         if not self.config.audit_enabled or not context.tenant_id:
             return
         await self.audit.record_event(
+            db,
+            context=context,
+            event_type=event_type,
+            outcome=outcome,
+            entity_category=entity_category,
+            entity_type=entity_type,
+            action="restore",
+            details=details,
+        )
+
+    async def _try_audit_isolated(
+        self,
+        db: AsyncSession,
+        *,
+        context: PrivacyRequestContext,
+        event_type: str,
+        outcome: str,
+        entity_category: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        details: Optional[Dict[str, object]] = None,
+    ) -> None:
+        if not self.config.audit_enabled or not context.tenant_id:
+            return
+        await self.audit.record_isolated_event(
             db,
             context=context,
             event_type=event_type,

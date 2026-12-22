@@ -6,6 +6,7 @@ from .crypto import EnvelopeCryptoService
 from .detector import SensitiveDataDetector
 from .exceptions import (
     PrivacyApprovalRequiredError,
+    PrivacyAuditError,
     PrivacyBlockedError,
     PrivacyConfigurationError,
     PrivacyCryptoError,
@@ -56,6 +57,7 @@ from .schemas import (
     SanitizationResult,
     SensitivityLevel,
     TransformMode,
+    TrustedRestorationPayload,
     is_secret_entity,
 )
 from .service import PrivacyGateway
@@ -92,6 +94,7 @@ __all__ = [
     "PolicyRule",
     "PolicyScope",
     "PrivacyApprovalRequiredError",
+    "PrivacyAuditError",
     "PrivacyAuditEventModel",
     "PrivacyAuditService",
     "PrivacyBlockedError",
@@ -119,6 +122,7 @@ __all__ = [
     "SensitiveDataDetector",
     "SensitivityLevel",
     "TransformMode",
+    "TrustedRestorationPayload",
     "UnmaskAuthorizer",
     "generalize_value",
     "is_secret_entity",

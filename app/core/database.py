@@ -8,13 +8,15 @@ from sqlalchemy.pool import NullPool
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from fastapi import Request
 
 from contextlib import asynccontextmanager
 
 import logging
+
+from uuid import UUID
 
 
 
@@ -79,6 +81,24 @@ AsyncSessionLocal = async_sessionmaker(
 
 
 
+def _validate_tenant_uuid(tenant_id: object) -> str:
+    """Validate and normalize a tenant UUID for PostgreSQL RLS GUC binding."""
+    return str(UUID(str(tenant_id)))
+
+
+def _attach_tenant_rls_hook(session: AsyncSession, validated_tenant_id: str):
+    """Ensure every transaction begun on `session` sets transaction-local `app.current_tenant`."""
+
+    def _apply_tenant_on_begin(_sync_session, _tx, connection):
+        connection.execute(
+            text("SELECT set_config('app.current_tenant', :tenant_id, true)"),
+            {"tenant_id": validated_tenant_id},
+        )
+
+    event.listen(session.sync_session, "after_begin", _apply_tenant_on_begin)
+    return _apply_tenant_on_begin
+
+
 async def get_db(request: Request) -> AsyncSession:
 
     """
@@ -135,21 +155,25 @@ async def get_db(request: Request) -> AsyncSession:
 
 
 
+    validated_tid = _validate_tenant_uuid(tenant_id)
+
     async with AsyncSessionLocal() as session:
+
+        rls_hook = _attach_tenant_rls_hook(session, validated_tid)
 
         try:
 
             # ============= SET TENANT CONTEXT FOR RLS =============
 
-            # This PostgreSQL session variable is checked by RLS policies
-
-            # If a query somehow doesn't filter by tenant_id, RLS will catch it
+            # Bind PostgreSQL app.current_tenant locally to the active transaction (`is_local=true`)
+            # and re-bind via `after_begin` if subsequent transactions start on the same session.
+            # This prevents stale tenant identity from leaking across pooled connections.
 
             await session.execute(
 
-                text("SELECT set_config('app.current_tenant', :tenant_id, false)"),
+                text("SELECT set_config('app.current_tenant', :tenant_id, true)"),
 
-                {"tenant_id": str(tenant_id)}
+                {"tenant_id": validated_tid}
 
             )
 
@@ -170,6 +194,8 @@ async def get_db(request: Request) -> AsyncSession:
             raise
         finally:
             import anyio
+            if event.contains(session.sync_session, "after_begin", rls_hook):
+                event.remove(session.sync_session, "after_begin", rls_hook)
             try:
                 with anyio.CancelScope(shield=True):
                     await session.close()
@@ -216,6 +242,9 @@ async def get_db_public() -> AsyncSession:
 
         try:
 
+            # Explicitly clear any legacy session-level tenant state on checkout
+            await session.execute(text("SELECT set_config('app.current_tenant', '', false)"))
+
             yield session
 
             await session.commit()
@@ -245,17 +274,21 @@ async def _get_db_with_tenant(tenant_id: str) -> AsyncSession:
 
     """Internal generator for database session with explicit tenant_id."""
 
+    validated_tid = _validate_tenant_uuid(tenant_id)
+
     async with AsyncSessionLocal() as session:
+
+        rls_hook = _attach_tenant_rls_hook(session, validated_tid)
 
         try:
 
-            # Set the tenant context for RLS policies securely using parameters
+            # Set transaction-local tenant context for RLS (`is_local=true`) cleanly across commits
 
             await session.execute(
 
-                text("SELECT set_config('app.current_tenant', :tenant_id, false)"),
+                text("SELECT set_config('app.current_tenant', :tenant_id, true)"),
 
-                {"tenant_id": str(tenant_id)}
+                {"tenant_id": validated_tid}
 
             )
 
@@ -271,6 +304,8 @@ async def _get_db_with_tenant(tenant_id: str) -> AsyncSession:
             raise
         finally:
             import anyio
+            if event.contains(session.sync_session, "after_begin", rls_hook):
+                event.remove(session.sync_session, "after_begin", rls_hook)
             try:
                 with anyio.CancelScope(shield=True):
                     await session.close()
@@ -282,6 +317,95 @@ async def _get_db_with_tenant(tenant_id: str) -> AsyncSession:
 
 
 get_db_with_tenant = asynccontextmanager(_get_db_with_tenant)
+
+PRIVACY_RLS_TABLES = (
+    "privacy_policies",
+    "privacy_policy_versions",
+    "privacy_mapping_sessions",
+    "privacy_mapping_entries",
+    "privacy_audit_events",
+)
+
+
+async def enforce_rls_on_tables(conn, tables) -> None:
+    """Enable RLS (and FORCE RLS + append-only audit protections for `privacy_*`) failing closed on error."""
+    for table in tables:
+        try:
+            await conn.execute(text(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+            if table.startswith("privacy_"):
+                await conn.execute(text(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+            logger.debug(f" RLS enabled on {table}")
+        except Exception as e:
+            logger.error(f" CRITICAL: Enabling/Forcing RLS FAILED on {table}: {e}")
+            raise RuntimeError(
+                f"RLS enable/force FAILED on {table}. "
+                f"Application cannot start without RLS enforcement. Error: {e}"
+            ) from e
+
+        if table == "privacy_audit_events":
+            try:
+                await conn.execute(
+                    text("DROP POLICY IF EXISTS privacy_audit_events_tenant_isolation ON privacy_audit_events")
+                )
+                await conn.execute(
+                    text("DROP POLICY IF EXISTS privacy_audit_events_tenant_select ON privacy_audit_events")
+                )
+                await conn.execute(
+                    text("DROP POLICY IF EXISTS privacy_audit_events_tenant_insert ON privacy_audit_events")
+                )
+                await conn.execute(text(
+                    "CREATE POLICY privacy_audit_events_tenant_select ON privacy_audit_events "
+                    "FOR SELECT USING ("
+                    "tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
+                    "'00000000-0000-0000-0000-000000000000'))"
+                ))
+                await conn.execute(text(
+                    "CREATE POLICY privacy_audit_events_tenant_insert ON privacy_audit_events "
+                    "FOR INSERT WITH CHECK ("
+                    "tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
+                    "'00000000-0000-0000-0000-000000000000'))"
+                ))
+                await conn.execute(text(
+                    "CREATE OR REPLACE FUNCTION pgw_reject_audit_mutation() RETURNS trigger AS $$ "
+                    "BEGIN RAISE EXCEPTION 'privacy_audit_events is append-only; UPDATE and DELETE are prohibited.' "
+                    "USING ERRCODE = 'insufficient_privilege'; END; $$ LANGUAGE plpgsql;"
+                ))
+                await conn.execute(text(
+                    "DROP TRIGGER IF EXISTS trg_privacy_audit_events_append_only ON privacy_audit_events"
+                ))
+                await conn.execute(text(
+                    "CREATE TRIGGER trg_privacy_audit_events_append_only "
+                    "BEFORE UPDATE OR DELETE ON privacy_audit_events "
+                    "FOR EACH STATEMENT EXECUTE FUNCTION pgw_reject_audit_mutation();"
+                ))
+                logger.debug(" Append-only RLS and immutability trigger verified on privacy_audit_events")
+            except Exception as e:
+                logger.error(f" CRITICAL: Failed to enforce append-only RLS on {table}: {e}")
+                raise RuntimeError(
+                    f"Append-only audit RLS creation FAILED on {table}. "
+                    f"Application cannot start. Error: {e}"
+                ) from e
+            continue
+
+        await conn.execute(text(f"DROP POLICY IF EXISTS {table}_tenant_isolation ON {table}"))
+        tenant_guard = (
+            "tenant_id IS NULL OR " if table == "personalities" else ""
+        ) + "tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, '00000000-0000-0000-0000-000000000000')"
+        create_policy = f"""
+        CREATE POLICY {table}_tenant_isolation ON {table}
+        FOR ALL
+        USING ({tenant_guard})
+        WITH CHECK ({tenant_guard})
+        """
+        try:
+            await conn.execute(text(create_policy))
+            logger.debug(f" RLS policy created on {table}")
+        except Exception as e:
+            logger.error(f" CRITICAL: Failed to create RLS policy on {table}: {e}")
+            raise RuntimeError(
+                f"RLS policy creation FAILED on {table}. "
+                f"Application cannot start without RLS enforcement. Error: {e}"
+            ) from e
 
 
 
@@ -424,7 +548,9 @@ async def init_rls_policies():
 
                 if "already enabled" not in str(e).lower():
 
-                    logger.warning(f"Enabling RLS on tenants: {e}")
+                    logger.error(f" CRITICAL: Enabling RLS failed on tenants: {e}")
+
+                    raise RuntimeError(f"RLS enable FAILED on tenants: {e}") from e
 
 
 
@@ -483,98 +609,7 @@ async def init_rls_policies():
 
 
             # ============= ENABLE RLS ON OTHER TABLES =============
-
-            for table in tables_with_rls:
-
-                # Enable RLS
-
-                enable_rls = f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"
-
-                try:
-
-                    await conn.execute(text(enable_rls))
-                    if table.startswith("privacy_"):
-                        await conn.execute(text(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
-
-                    logger.debug(f" RLS enabled on {table}")
-
-                except Exception as e:
-
-                    # RLS already enabled is OK
-
-                    if "already enabled" not in str(e).lower():
-
-                        logger.warning(f"Enabling RLS on {table}: {e}")
-
-
-
-                # Drop existing policy (if any)
-
-                drop_policy = (
-
-                    f"DROP POLICY IF EXISTS {table}_tenant_isolation ON {table}"
-
-                )
-
-                try:
-
-                    await conn.execute(text(drop_policy))
-
-                except:
-
-                    pass  # Policy doesn't exist yet
-
-
-
-                # Create new policy - CRITICAL for multi-tenancy
-
-                # This policy BLOCKS any query that tries to read data from different tenants
-
-                create_policy = f"""
-
-                CREATE POLICY {table}_tenant_isolation ON {table}
-
-                FOR ALL
-
-                USING (
-
-                    { "tenant_id IS NULL OR " if table == "personalities" else "" }
-
-                    tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, '00000000-0000-0000-0000-000000000000')
-
-                )
-
-                WITH CHECK (
-
-                    { "tenant_id IS NULL OR " if table == "personalities" else "" }
-
-                    tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, '00000000-0000-0000-0000-000000000000')
-
-                )
-
-                """
-
-                try:
-
-                    await conn.execute(text(create_policy))
-
-                    logger.debug(f" RLS policy created on {table}")
-
-                except Exception as e:
-
-                    logger.error(
-
-                        f" CRITICAL: Failed to create RLS policy on {table}: {e}"
-
-                    )
-
-                    raise RuntimeError(
-
-                        f"RLS policy creation FAILED on {table}. "
-
-                        f"Application cannot start without RLS enforcement. Error: {e}"
-
-                    )
+            await enforce_rls_on_tables(conn, tables_with_rls)
 
 
 
@@ -675,15 +710,21 @@ async def verify_rls_enabled():
 
         try:
 
-            # Query PostgreSQL system tables
+            # Query PostgreSQL system catalogs directly for both relrowsecurity and relforcerowsecurity
 
             query = """
 
-            SELECT tablename, rowsecurity
+            SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
 
-            FROM pg_tables
+            FROM pg_class c
 
-            WHERE schemaname = 'public' AND tablename = ANY(:tables)
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+
+            WHERE n.nspname = 'public'
+
+              AND c.relkind IN ('r', 'p')
+
+              AND c.relname = ANY(:tables)
 
             """
 
@@ -695,11 +736,11 @@ async def verify_rls_enabled():
 
 
 
-            found_tables = {row[0]: row[1] for row in rows}
+            found_tables = {row[0]: (bool(row[1]), bool(row[2])) for row in rows}
 
 
 
-            # Check that RLS is enabled on all required tables
+            # Check that RLS is enabled (and FORCED for privacy_* tables) on all required tables
 
             for table in required_tables:
 
@@ -715,7 +756,7 @@ async def verify_rls_enabled():
 
 
 
-                rls_enabled = found_tables[table]
+                rls_enabled, force_rls_enabled = found_tables[table]
 
                 if not rls_enabled:
 
@@ -729,9 +770,37 @@ async def verify_rls_enabled():
 
                     )
 
-                else:
+                if table.startswith("privacy_") and not force_rls_enabled:
 
-                    logger.debug(f" RLS verified on {table}")
+                    logger.error(f" CRITICAL: FORCE RLS NOT ENABLED on {table}")
+
+                    raise RuntimeError(
+
+                        f"FORCE RLS verification FAILED: {table} does not have relforcerowsecurity=true. "
+
+                        f"Application cannot start. Run init_rls_policies() to fix."
+
+                    )
+
+                logger.debug(f" RLS verified on {table}")
+
+            if "privacy_audit_events" in found_tables:
+
+                trg_res = await conn.execute(text(
+                    "SELECT t.tgname, t.tgenabled "
+                    "FROM pg_trigger t "
+                    "JOIN pg_class c ON c.oid = t.tgrelid "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' "
+                    "AND c.relname = 'privacy_audit_events' "
+                    "AND t.tgname = 'trg_privacy_audit_events_append_only' "
+                    "AND NOT t.tgisinternal"
+                ))
+                trg_row = trg_res.fetchone()
+                if trg_row is None or trg_row[1] == "D":
+                    raise RuntimeError(
+                        "RLS verification FAILED: privacy_audit_events append-only trigger missing or disabled."
+                    )
 
 
 

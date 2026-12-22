@@ -1,6 +1,7 @@
 """Unit tests for Phase 2 Envelope Encryption, Key Rotation, & Default-Deny Authorizer."""
 
 import base64
+from datetime import datetime, timezone
 import uuid
 
 import pytest
@@ -8,10 +9,17 @@ from pydantic import SecretStr, ValidationError
 
 from app.modules.privacy_gateway import (
     EnvelopeCryptoService,
+    PrivacyAuditError,
+    PrivacyAuditService,
     PrivacyConfigurationError,
     PrivacyCryptoError,
+    PrivacyGateway,
     PrivacyGatewayConfig,
+    PrivacyRequestContext,
+    PrivacyRestorationError,
+    SanitizationResult,
 )
+from app.modules.privacy_gateway.audit import sanitize_audit_details
 
 
 def _cfg_with_keys() -> PrivacyGatewayConfig:
@@ -161,3 +169,133 @@ def test_aes_gcm_envelope_encrypt_tamper_wrong_key_aad_and_rotation():
         entity_type="PERSON",
         key_id=used_kid,
     ) == plaintext
+
+
+def test_audit_strict_allowlist_rejects_free_text_and_unknown_fields():
+    ok = sanitize_audit_details(
+        {
+            "action_counts": {"mask": 2, "redact": 1},
+            "entity_counts": {"PERSON": 1, "API_KEY": 1},
+            "entry_count": 1,
+            "mandatory_floors": 1,
+            "has_secrets": True,
+            "reason": "untrusted_restoration_payload",
+            "persistent_session_id": str(uuid.uuid4()),
+        }
+    )
+    assert ok["entry_count"] == 1
+    assert ok["reason"] == "untrusted_restoration_payload"
+
+    for bad_payload in (
+        {"message": "Customer Arun Kumar, PAN ABCPE1234F"},
+        {"plaintext": "arun@example.com"},
+        {"reason": "Customer Arun Kumar PAN ABCPE1234F"},
+        {"reason": "user@example.com"},
+        {"action_counts": {"Customer Arun": 1}},
+        {"entry_count": -1},
+        {"entry_count": True},
+        {"has_secrets": "yes"},
+    ):
+        with pytest.raises(PrivacyAuditError):
+            sanitize_audit_details(bad_payload)
+
+    with pytest.raises(PrivacyAuditError):
+        PrivacyAuditService._build_event(
+            tenant_uuid=uuid.uuid4(),
+            context=PrivacyRequestContext(tenant_id=str(uuid.uuid4()), user_id="Arun Kumar <arun@example.com>"),
+            event_type="policy_decision",
+            outcome="sanitized",
+        )
+
+
+def test_trusted_restoration_payload_contract_and_tamper_rejection():
+    cfg = _cfg_with_keys()
+    gw = PrivacyGateway(cfg)
+    tid = str(uuid.uuid4())
+    ctx = PrivacyRequestContext(
+        request_id="req-attest-1",
+        tenant_id=tid,
+        user_id="user-1",
+        session_id="sess-1",
+        agent_id="agent-1",
+    )
+    san_res = SanitizationResult(
+        request_id="req-attest-1",
+        sanitized_text="Customer <PERSON_gw_aabbccddeeff> contacted support.",
+        issued_placeholders=["<PERSON_gw_aabbccddeeff>"],
+        restoration_key_id="pgw-kek-v1",
+        masked_count=1,
+        has_sensitive_data=True,
+    )
+    payload = gw.bind_restoration_output(
+        "Dear <PERSON_gw_aabbccddeeff>, your request is ready.",
+        sanitization=san_res,
+        context=ctx,
+    )
+    assert "<PERSON_gw_aabbccddeeff>" not in repr(payload)
+    assert "your request" not in repr(payload)
+    assert payload.attestation_hmac not in repr(payload)
+    assert repr(payload) == str(payload)
+
+    assert gw.crypto.verify_restoration_payload(
+        tenant_id=tid,
+        request_id=ctx.request_id,
+        user_id=ctx.user_id,
+        session_id=ctx.session_id,
+        agent_id=ctx.agent_id,
+        origin=payload.origin,
+        attested_placeholders=payload.attested_placeholders,
+        text=payload.text,
+        text_sha256=payload.text_sha256,
+        issued_at=payload.issued_at,
+        key_id=payload.key_id,
+        attestation_hmac=payload.attestation_hmac,
+    )
+
+    # Tampered text, injected extra attested placeholder, tampered scope, or wrong HMAC MUST fail
+    assert not gw.crypto.verify_restoration_payload(
+        tenant_id=tid,
+        request_id=ctx.request_id,
+        user_id=ctx.user_id,
+        session_id=ctx.session_id,
+        agent_id=ctx.agent_id,
+        origin=payload.origin,
+        attested_placeholders=payload.attested_placeholders,
+        text=payload.text + " <EMAIL_gw_112233445566>",
+        text_sha256=payload.text_sha256,
+        issued_at=payload.issued_at,
+        key_id=payload.key_id,
+        attestation_hmac=payload.attestation_hmac,
+    )
+    assert not gw.crypto.verify_restoration_payload(
+        tenant_id=tid,
+        request_id=ctx.request_id,
+        user_id=ctx.user_id,
+        session_id=ctx.session_id,
+        agent_id=ctx.agent_id,
+        origin=payload.origin,
+        attested_placeholders=["<PERSON_gw_aabbccddeeff>", "<EMAIL_gw_112233445566>"],
+        text=payload.text,
+        text_sha256=payload.text_sha256,
+        issued_at=payload.issued_at,
+        key_id=payload.key_id,
+        attestation_hmac=payload.attestation_hmac,
+    )
+    assert not gw.crypto.verify_restoration_payload(
+        tenant_id=tid,
+        request_id=ctx.request_id,
+        user_id="attacker-user",
+        session_id=ctx.session_id,
+        agent_id=ctx.agent_id,
+        origin=payload.origin,
+        attested_placeholders=payload.attested_placeholders,
+        text=payload.text,
+        text_sha256=payload.text_sha256,
+        issued_at=payload.issued_at,
+        key_id=payload.key_id,
+        attestation_hmac=payload.attestation_hmac,
+    )
+    with pytest.raises(PrivacyRestorationError):
+        gw.bind_restoration_output(
+            "text", sanitization=san_res, context=ctx, origin="quarantined_text"
+        )

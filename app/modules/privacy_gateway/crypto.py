@@ -7,10 +7,12 @@ Reuses GSearchAI's approved `cryptography` AESGCM + HKDF-SHA256 primitives
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import hashlib
 import hmac
+import json
 import os
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -294,3 +296,109 @@ class EnvelopeCryptoService:
         digest = hmac.new(subkey, msg, hashlib.sha256).hexdigest()[:12].upper()
         prefix = placeholder_prefix_for(entity_type, custom_prefix=custom_prefix)
         return f"<{prefix}_TOK_{digest}>"
+
+    @staticmethod
+    def _restoration_attestation_message(
+        *,
+        tenant_id: str,
+        request_id: str,
+        user_id: Optional[str],
+        session_id: Optional[str],
+        agent_id: Optional[str],
+        origin: str,
+        attested_placeholders: Sequence[str],
+        text_sha256: str,
+        issued_at: datetime,
+    ) -> bytes:
+        issued_utc = (
+            issued_at.replace(tzinfo=timezone.utc)
+            if issued_at.tzinfo is None
+            else issued_at.astimezone(timezone.utc)
+        )
+        canonical = json.dumps(
+            {
+                "v": 1,
+                "tenant_id": str(tenant_id),
+                "request_id": str(request_id),
+                "user_id": str(user_id) if user_id is not None else None,
+                "session_id": str(session_id) if session_id is not None else None,
+                "agent_id": str(agent_id) if agent_id is not None else None,
+                "origin": str(origin),
+                "attested_placeholders": sorted(set(attested_placeholders)),
+                "text_sha256": str(text_sha256),
+                "issued_at": issued_utc.isoformat(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return canonical.encode("utf-8")
+
+    def sign_restoration_payload(
+        self,
+        *,
+        tenant_id: str,
+        request_id: str,
+        user_id: Optional[str],
+        session_id: Optional[str],
+        agent_id: Optional[str],
+        origin: str,
+        attested_placeholders: Sequence[str],
+        text: str,
+        issued_at: datetime,
+        key_id: Optional[str] = None,
+    ) -> Tuple[str, str, str]:
+        """Sign a `TrustedRestorationPayload` with HMAC-SHA256 binding scope, origin & placeholders."""
+        used_key_id = key_id or self.active_key_id
+        subkey = self._derive_lookup_key(key_id=used_key_id, purpose="restoration-attestation")
+        text_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        msg = self._restoration_attestation_message(
+            tenant_id=tenant_id,
+            request_id=request_id,
+            user_id=user_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            origin=origin,
+            attested_placeholders=attested_placeholders,
+            text_sha256=text_sha256,
+            issued_at=issued_at,
+        )
+        sig = hmac.new(subkey, msg, hashlib.sha256).hexdigest()
+        return used_key_id, text_sha256, sig
+
+    def verify_restoration_payload(
+        self,
+        *,
+        tenant_id: str,
+        request_id: str,
+        user_id: Optional[str],
+        session_id: Optional[str],
+        agent_id: Optional[str],
+        origin: str,
+        attested_placeholders: Sequence[str],
+        text: str,
+        text_sha256: str,
+        issued_at: datetime,
+        key_id: str,
+        attestation_hmac: str,
+    ) -> bool:
+        """Verify HMAC-SHA256 attestation and SHA-256 text binding on a restoration payload."""
+        computed_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if not hmac.compare_digest(computed_sha256, text_sha256):
+            return False
+        try:
+            subkey = self._derive_lookup_key(key_id=key_id, purpose="restoration-attestation")
+        except (PrivacyConfigurationError, PrivacyCryptoError):
+            return False
+        msg = self._restoration_attestation_message(
+            tenant_id=tenant_id,
+            request_id=request_id,
+            user_id=user_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            origin=origin,
+            attested_placeholders=attested_placeholders,
+            text_sha256=text_sha256,
+            issued_at=issued_at,
+        )
+        expected = hmac.new(subkey, msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, attestation_hmac or "")

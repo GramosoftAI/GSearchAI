@@ -87,3 +87,10 @@ class PrivacyMappingError(PrivacyGatewayError):
 
     def __init__(self, message: str):
         super().__init__(message, code="privacy_mapping_error")
+
+
+class PrivacyAuditError(PrivacyGatewayError):
+    """Raised when an audit record contains forbidden free-text or disallowed fields."""
+
+    def __init__(self, message: str):
+        super().__init__(message, code="privacy_audit_error")

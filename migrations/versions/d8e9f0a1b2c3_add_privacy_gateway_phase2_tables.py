@@ -195,11 +195,18 @@ def upgrade() -> None:
                 name="uq_privacy_mapping_entries_session_placeholder",
             ),
             sa.CheckConstraint(
-                "entity_category != 'secret'",
+                "lower(entity_category) != 'secret'",
                 name="ck_privacy_mapping_entries_no_secret_category",
             ),
             sa.CheckConstraint(
-                "restoration_policy = 'eligible'",
+                "upper(entity_type) NOT IN ("
+                "'ACCESS_TOKEN', 'API_KEY', 'CLOUD_CREDENTIAL', "
+                "'DB_CONNECTION_STRING', 'JWT_TOKEN', 'PASSWORD', 'PRIVATE_KEY'"
+                ")",
+                name="ck_privacy_mapping_entries_no_secret_entity_type",
+            ),
+            sa.CheckConstraint(
+                "lower(restoration_policy) = 'eligible'",
                 name="ck_privacy_mapping_entries_eligible_only",
             ),
         )
@@ -277,23 +284,69 @@ def upgrade() -> None:
     )
 
     # Enable & force PostgreSQL Row-Level Security on all 5 Privacy Gateway tables
+    # Note: privacy_audit_events only permits tenant-scoped SELECT and INSERT under RLS
+    # plus a statement-level BEFORE UPDATE OR DELETE trigger enforcing append-only records.
     for tbl in _PRIVACY_RLS_TABLES:
         op.execute(f"ALTER TABLE {tbl} ENABLE ROW LEVEL SECURITY;")
         op.execute(f"ALTER TABLE {tbl} FORCE ROW LEVEL SECURITY;")
         op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_isolation ON {tbl};")
-        op.execute(
-            f"CREATE POLICY {tbl}_tenant_isolation ON {tbl} "
-            "FOR ALL "
-            "USING (tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
-            "'00000000-0000-0000-0000-000000000000')) "
-            "WITH CHECK (tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
-            "'00000000-0000-0000-0000-000000000000'));"
-        )
+        op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_select ON {tbl};")
+        op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_insert ON {tbl};")
+        if tbl == "privacy_audit_events":
+            op.execute(
+                "CREATE POLICY privacy_audit_events_tenant_select ON privacy_audit_events "
+                "FOR SELECT "
+                "USING (tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
+                "'00000000-0000-0000-0000-000000000000'));"
+            )
+            op.execute(
+                "CREATE POLICY privacy_audit_events_tenant_insert ON privacy_audit_events "
+                "FOR INSERT "
+                "WITH CHECK (tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
+                "'00000000-0000-0000-0000-000000000000'));"
+            )
+        else:
+            op.execute(
+                f"CREATE POLICY {tbl}_tenant_isolation ON {tbl} "
+                "FOR ALL "
+                "USING (tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
+                "'00000000-0000-0000-0000-000000000000')) "
+                "WITH CHECK (tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
+                "'00000000-0000-0000-0000-000000000000'));"
+            )
+
+    op.execute(
+        """
+        CREATE OR REPLACE FUNCTION pgw_reject_audit_mutation()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            RAISE EXCEPTION 'privacy_audit_events is append-only; UPDATE and DELETE are prohibited'
+                USING ERRCODE = 'insufficient_privilege';
+        END;
+        $$;
+        """
+    )
+    op.execute("DROP TRIGGER IF EXISTS trg_privacy_audit_events_append_only ON privacy_audit_events;")
+    op.execute(
+        """
+        CREATE TRIGGER trg_privacy_audit_events_append_only
+        BEFORE UPDATE OR DELETE ON privacy_audit_events
+        FOR EACH STATEMENT
+        EXECUTE FUNCTION pgw_reject_audit_mutation();
+        """
+    )
 
 
 def downgrade() -> None:
+    """Destructive schema rollback: take a verified retention backup before running."""
+    op.execute("DROP TRIGGER IF EXISTS trg_privacy_audit_events_append_only ON privacy_audit_events;")
+    op.execute("DROP FUNCTION IF EXISTS pgw_reject_audit_mutation();")
     for tbl in reversed(_PRIVACY_RLS_TABLES):
         op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_isolation ON {tbl};")
+        op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_select ON {tbl};")
+        op.execute(f"DROP POLICY IF EXISTS {tbl}_tenant_insert ON {tbl};")
         op.execute(f"ALTER TABLE IF EXISTS {tbl} NO FORCE ROW LEVEL SECURITY;")
         op.execute(f"ALTER TABLE IF EXISTS {tbl} DISABLE ROW LEVEL SECURITY;")
 

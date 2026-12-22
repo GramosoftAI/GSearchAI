@@ -11,7 +11,7 @@ Coordinates:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import re
 import time
@@ -47,6 +47,7 @@ from .schemas import (
     RestorationResult,
     SanitizationResult,
     TransformMode,
+    TrustedRestorationPayload,
     is_secret_entity,
 )
 from .transforms import (
@@ -200,15 +201,24 @@ class PrivacyGateway:
         scope: Optional[RequestMappingScope] = None,
         policy_rules: Optional[Sequence[PolicyRule]] = None,
         now: Optional[datetime] = None,
+        allow_ephemeral_only: bool = False,
     ) -> Tuple[SanitizationResult, RequestMappingScope]:
         """Async Phase 2 sanitization with DB policy loading, encrypted mappings & auditing.
 
         Detection runs off the event loop via `asyncio.to_thread` to keep FastAPI async
         request handling non-blocking. Fails closed on any policy, crypto, or DB failure.
+        When `persistent_mappings_enabled=True`, fails closed if `db` or `tenant_id` is missing
+        unless `allow_ephemeral_only=True` is passed explicitly.
         """
         t_start = time.perf_counter()
         self._require_enabled()
         ctx = context or PrivacyRequestContext()
+        if self.config.persistent_mappings_enabled and not allow_ephemeral_only:
+            if db is None or not ctx.tenant_id:
+                raise PrivacyMappingError(
+                    "Persistent mappings are enabled; sanitize_async requires both db and tenant_id "
+                    "(pass allow_ephemeral_only=True only when explicitly allowing ephemeral operation)."
+                )
         effective_mode = mode or ctx.transform_mode or self.config.default_transform_mode
         if scope is not None:
             self._validate_scope_identity(scope, ctx)
@@ -243,7 +253,7 @@ class PrivacyGateway:
 
             if eval_res.blocked:
                 if db is not None and ctx.tenant_id and self.config.audit_enabled:
-                    await self.audit_service.record_event(
+                    await self.audit_service.record_isolated_event(
                         db,
                         context=ctx,
                         event_type="policy_blocked",
@@ -259,7 +269,7 @@ class PrivacyGateway:
 
             if eval_res.approval_required:
                 if db is not None and ctx.tenant_id and self.config.audit_enabled:
-                    await self.audit_service.record_event(
+                    await self.audit_service.record_isolated_event(
                         db,
                         context=ctx,
                         event_type="approval_required",
@@ -285,7 +295,15 @@ class PrivacyGateway:
                 active_scope,
                 context=ctx,
             )
-            result = result.model_copy(update={"policy_action_counts": eval_res.action_counts})
+            masked_placeholders = sorted(
+                {tr.replacement for tr in result.transformations if tr.mode == TransformMode.MASK}
+            )
+            result = result.model_copy(
+                update={
+                    "policy_action_counts": eval_res.action_counts,
+                    "issued_placeholders": masked_placeholders,
+                }
+            )
             self._verify_sanitization_invariants(detections, result, active_scope)
 
             # 5. Quarantine any replayed literal gateway tokens + persist encrypted reversible entries
@@ -312,7 +330,10 @@ class PrivacyGateway:
                     )
                     persistent_session_id = str(sess_row.id)
                     result = result.model_copy(
-                        update={"persistent_session_id": persistent_session_id}
+                        update={
+                            "persistent_session_id": persistent_session_id,
+                            "restoration_key_id": sess_row.key_id,
+                        }
                     )
                     if self.config.audit_enabled:
                         await self.audit_service.record_event(
@@ -474,9 +495,80 @@ class PrivacyGateway:
             context=context,
         )
 
-    async def restore_async(
+    def bind_restoration_output(
+        self,
+        output_text: str,
+        *,
+        sanitization: SanitizationResult,
+        context: PrivacyRequestContext,
+        origin: str = "ai_output",
+    ) -> TrustedRestorationPayload:
+        """Issue an HMAC-attested `TrustedRestorationPayload` binding outbound text to issued placeholders.
+
+        Persistent restoration (`restore_async` / `UnmaskAuthorizer.restore_from_db`) only accepts
+        gateway-attested payloads produced through this method, preventing bare untrusted strings or
+        replayed literal placeholders from reaching persistent decryption directly.
+        """
+        self._require_enabled()
+        if context is None or not context.tenant_id:
+            raise PrivacyRestorationError("Attested restoration binding requires tenant_id in context.")
+        if not isinstance(sanitization, SanitizationResult):
+            raise PrivacyRestorationError("Attested restoration binding requires a SanitizationResult.")
+        if sanitization.request_id != context.request_id:
+            raise PrivacyRestorationError("SanitizationResult request_id does not match restoration context.")
+        if origin != "ai_output":
+            raise PrivacyRestorationError("Only 'ai_output' payloads are eligible for restoration attestation.")
+
+        key_id = self.crypto.active_key_id
+        issued_at = datetime.now(timezone.utc)
+        used_key_id, text_sha256, sig = self.crypto.sign_restoration_payload(
+            tenant_id=str(context.tenant_id),
+            request_id=context.request_id,
+            user_id=context.user_id,
+            session_id=context.session_id,
+            agent_id=context.agent_id,
+            origin=origin,
+            attested_placeholders=sanitization.issued_placeholders,
+            text=output_text,
+            issued_at=issued_at,
+            key_id=key_id,
+        )
+        return TrustedRestorationPayload(
+            request_id=context.request_id,
+            tenant_id=str(context.tenant_id),
+            text=output_text,
+            origin="ai_output",
+            attested_placeholders=list(sanitization.issued_placeholders),
+            text_sha256=text_sha256,
+            issued_at=issued_at,
+            key_id=used_key_id,
+            attestation_hmac=sig,
+        )
+
+    async def quarantine_input_async(
         self,
         text: str,
+        *,
+        db: AsyncSession,
+        context: PrivacyRequestContext,
+    ) -> int:
+        """Explicitly quarantine any gateway-format placeholders present in untrusted input text."""
+        self._require_enabled()
+        if context is None or not context.tenant_id:
+            raise PrivacyMappingError("Input quarantine requires tenant_id in context.")
+        literal_tokens = sorted({m.group(0) for m in _LITERAL_GW_TOKEN_RE.finditer(text or "")})
+        if not literal_tokens:
+            return 0
+        return await self.mapping_repository.quarantine_replayed_tokens(
+            db,
+            tenant_id=context.tenant_id,
+            request_id=context.request_id,
+            placeholders=literal_tokens,
+        )
+
+    async def restore_async(
+        self,
+        payload: TrustedRestorationPayload,
         *,
         db: AsyncSession,
         context: PrivacyRequestContext,
@@ -486,11 +578,11 @@ class PrivacyGateway:
         allowed_placeholders: Optional[Iterable[str]] = None,
         now: Optional[datetime] = None,
     ) -> RestorationResult:
-        """Default-deny persistent restoration backed by `UnmaskAuthorizer` & AES-GCM verification."""
+        """Default-deny persistent restoration backed by `UnmaskAuthorizer`, attestation & AES-GCM verification."""
         self._require_enabled()
         return await self.unmask_authorizer.restore_from_db(
             db,
-            text=text,
+            payload=payload,
             context=context,
             authorizer=authorizer,
             principal=principal,

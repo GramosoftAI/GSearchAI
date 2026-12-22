@@ -5,6 +5,7 @@ envelope key rotation, TTL cleanup, concurrency, isolation, and audit logs.
 from __future__ import annotations
 
 import asyncio
+from contextlib import aclosing
 from datetime import datetime, timedelta, timezone
 import os
 import time
@@ -21,11 +22,14 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
+import app.core.database as core_db
 from app.core.config import get_settings
 from app.modules.auth.models import Tenant, User
 from app.modules.privacy_gateway import (
     PolicyAction,
+    PrivacyAuditError,
     PrivacyAuditEventModel,
+    PrivacyAuditService,
     PrivacyGateway,
     PrivacyGatewayConfig,
     PrivacyMappingEntryModel,
@@ -36,6 +40,7 @@ from app.modules.privacy_gateway import (
     PrivacyRequestContext,
     PrivacyRestorationError,
     RestorationPrincipal,
+    TrustedRestorationPayload,
 )
 
 
@@ -271,25 +276,31 @@ async def test_postgresql_rls_enforces_cross_tenant_select_insert_update_delete(
             assert (await db_b.execute(select(PrivacyPolicyModel).where(PrivacyPolicyModel.id == pol_a.id))).scalar_one_or_none() is None
             assert (await db_b.execute(select(PrivacyPolicyVersionModel).where(PrivacyPolicyVersionModel.policy_id == pol_a.id))).scalars().all() == []
 
-            # Cross-tenant UPDATE affects 0 rows
+            # Cross-tenant UPDATE affects 0 rows on mutable tenant tables
             upd_sess = await db_b.execute(update(PrivacyMappingSessionModel).values(status="revoked"))
             assert upd_sess.rowcount == 0
             upd_pol = await db_b.execute(update(PrivacyPolicyModel).values(priority=999))
             assert upd_pol.rowcount == 0
-            upd_audit = await db_b.execute(update(PrivacyAuditEventModel).values(outcome="tampered"))
-            assert upd_audit.rowcount == 0
 
-            # Cross-tenant DELETE affects 0 rows
+            # Cross-tenant DELETE affects 0 rows on mutable tenant tables
             del_entry = await db_b.execute(delete(PrivacyMappingEntryModel))
             del_sess = await db_b.execute(delete(PrivacyMappingSessionModel))
             del_pol = await db_b.execute(delete(PrivacyPolicyModel))
             del_ver = await db_b.execute(delete(PrivacyPolicyVersionModel))
-            del_audit = await db_b.execute(delete(PrivacyAuditEventModel))
             assert del_entry.rowcount == 0
             assert del_sess.rowcount == 0
             assert del_pol.rowcount == 0
             assert del_ver.rowcount == 0
-            assert del_audit.rowcount == 0
+
+            # privacy_audit_events is DB-enforced append-only (statement trigger + no UPDATE/DELETE RLS)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db_b.execute(update(PrivacyAuditEventModel).values(outcome="tampered"))
+            await db_b.rollback()
+            await _set_rls_tenant(db_b, tb)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db_b.execute(delete(PrivacyAuditEventModel))
+            await db_b.rollback()
+            await _set_rls_tenant(db_b, tb)
 
             # Cross-tenant INSERT rejected by PostgreSQL RLS WITH CHECK
             db_b.add(
@@ -394,30 +405,37 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
                 assert "arun.pg@example.com" not in serialized
                 assert secret_tok not in serialized
 
-            # PostgreSQL CHECK constraint blocks secret insertion (inside savepoint so valid session stays committed)
-            try:
-                async with db.begin_nested():
-                    db.add(
-                        PrivacyMappingEntryModel(
-                            id=uuid.uuid4(),
-                            tenant_id=ta,
-                            session_record_id=uuid.UUID(res.persistent_session_id),
-                            request_id=ctx.request_id,
-                            placeholder="<API_KEY_gw_1234567890ab>",
-                            value_hmac="a" * 64,
-                            entity_type="API_KEY",
-                            entity_category="secret",
-                            sensitivity_level="critical",
-                            restoration_policy="eligible",
-                            key_id="pgw-kek-v1",
-                            ciphertext_b64="v1:bad",
-                            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            # PostgreSQL CHECK constraints block secret insertion (lowercase/uppercase category & secret entity types)
+            secret_probe_cases = [
+                ("secret", "API_KEY", "<API_KEY_gw_1234567890ab>"),
+                ("SECRET", "CUSTOM_TOKEN", "<CUSTOM_gw_2234567890ab>"),
+                ("custom", "API_KEY", "<CUSTOM_gw_3234567890ab>"),
+                ("general_pii", "JWT_TOKEN", "<CUSTOM_gw_4234567890ab>"),
+            ]
+            for idx, (cat_val, ent_val, ph_val) in enumerate(secret_probe_cases):
+                try:
+                    async with db.begin_nested():
+                        db.add(
+                            PrivacyMappingEntryModel(
+                                id=uuid.uuid4(),
+                                tenant_id=ta,
+                                session_record_id=uuid.UUID(res.persistent_session_id),
+                                request_id=ctx.request_id,
+                                placeholder=ph_val,
+                                value_hmac=f"{idx:064x}",
+                                entity_type=ent_val,
+                                entity_category=cat_val,
+                                sensitivity_level="critical",
+                                restoration_policy="eligible",
+                                key_id="pgw-kek-v1",
+                                ciphertext_b64="v1:bad",
+                                expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+                            )
                         )
-                    )
-                    await db.flush()
-                pytest.fail("Expected PostgreSQL CHECK constraint failure for secret category entry")
-            except (IntegrityError, DBAPIError):
-                pass
+                        await db.flush()
+                    pytest.fail(f"Expected PostgreSQL CHECK failure for {(cat_val, ent_val)}")
+                except (IntegrityError, DBAPIError):
+                    pass
             await db.commit()
             scope.clear()
 
@@ -430,22 +448,26 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
             user_a_inactive_orm = (await db.execute(select(User).where(User.id == u_a_inactive))).scalar_one()
             user_a_admin_orm = (await db.execute(select(User).where(User.id == u_a_admin))).scalar_one()
 
+            attested_payload = gw.bind_restoration_output(
+                res.sanitized_text, sanitization=res, context=ctx
+            )
+
             # Missing authorizer -> default deny
             with pytest.raises(PrivacyRestorationError):
                 await gw.restore_async(
-                    res.sanitized_text, db=db, context=ctx, allowed_placeholders=[person_tok]
+                    attested_payload, db=db, context=ctx, allowed_placeholders=[person_tok]
                 )
 
             # Inactive User ORM denied restoration
             with pytest.raises(PrivacyRestorationError):
                 await gw.restore_async(
-                    res.sanitized_text, db=db, context=ctx, authorizer=allow_all, principal=user_a_inactive_orm
+                    attested_payload, db=db, context=ctx, authorizer=allow_all, principal=user_a_inactive_orm
                 )
 
             # Cross-tenant principal rejected
             with pytest.raises(PrivacyRestorationError):
                 await gw.restore_async(
-                    res.sanitized_text,
+                    attested_payload,
                     db=db,
                     context=ctx,
                     authorizer=allow_all,
@@ -459,11 +481,11 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
                 PrivacyRequestContext(request_id=ctx.request_id, tenant_id=str(ta), user_id=str(u_a1), session_id="sess-persist-1", agent_id="other-agent"),
             ):
                 with pytest.raises(PrivacyRestorationError):
-                    await gw.restore_async(res.sanitized_text, db=db, context=bad_ctx, authorizer=allow_all)
+                    await gw.restore_async(attested_payload, db=db, context=bad_ctx, authorizer=allow_all)
 
             # Authorized owner restoration succeeds cleanly
             ok = await gw.restore_async(
-                res.sanitized_text, db=db, context=ctx, authorizer=allow_all, principal=user_a1_orm
+                attested_payload, db=db, context=ctx, authorizer=allow_all, principal=user_a1_orm
             )
             assert "Arun Kumar" in ok.restored_text
             assert "arun.pg@example.com" in ok.restored_text
@@ -471,16 +493,20 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
             assert secret_tok not in ok.restored_text
 
             # Admin break-glass override works when explicitly enabled and active admin User ORM supplied
+            admin_ctx = PrivacyRequestContext(
+                request_id=ctx.request_id,
+                tenant_id=str(ta),
+                user_id=str(u_a_admin),
+                session_id="sess-persist-1",
+                agent_id="agent-persist-1",
+            )
+            admin_payload = gw.bind_restoration_output(
+                res.sanitized_text, sanitization=res, context=admin_ctx
+            )
             admin_ok = await gw.restore_async(
-                res.sanitized_text,
+                admin_payload,
                 db=db,
-                context=PrivacyRequestContext(
-                    request_id=ctx.request_id,
-                    tenant_id=str(ta),
-                    user_id=str(u_a_admin),
-                    session_id="sess-persist-1",
-                    agent_id="agent-persist-1",
-                ),
+                context=admin_ctx,
                 authorizer=allow_all,
                 principal=user_a_admin_orm,
                 allow_admin_override=True,
@@ -494,8 +520,11 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
                 context=ctx,
             )
             sc2.clear()
+            payload_turn2 = gw.bind_restoration_output(
+                res_turn2.sanitized_text, sanitization=res_turn2, context=ctx
+            )
             after_replay = await gw.restore_async(
-                res_turn2.sanitized_text,
+                payload_turn2,
                 db=db,
                 context=ctx,
                 authorizer=allow_all,
@@ -536,7 +565,10 @@ async def test_key_rotation_revocation_ttl_cleanup_tamper_concurrency_and_db_fai
         allow_all = lambda _t, _e, _c: True
         async with rls_sm() as db:
             await _set_rls_tenant(db, ta)
-            rest_v2 = await gw_v2_only.restore_async(res.sanitized_text, db=db, context=ctx_rot, authorizer=allow_all)
+            payload_rot = gw_v2_only.bind_restoration_output(
+                res.sanitized_text, sanitization=res, context=ctx_rot
+            )
+            rest_v2 = await gw_v2_only.restore_async(payload_rot, db=db, context=ctx_rot, authorizer=allow_all)
             assert "Arun Kumar" in rest_v2.restored_text
 
             # Concurrent duplicate session creation on separate sessions
@@ -565,12 +597,15 @@ async def test_key_rotation_revocation_ttl_cleanup_tamper_concurrency_and_db_fai
                 .values(ciphertext_b64="v1:AAAAtamperedBBBBccccdddd")
             )
             with pytest.raises(PrivacyRestorationError):
-                await gw_v2_only.restore_async(res.sanitized_text, db=db, context=ctx_rot, authorizer=allow_all)
+                await gw_v2_only.restore_async(payload_rot, db=db, context=ctx_rot, authorizer=allow_all)
 
             # Revocation denies restoration
             await gw_v2_only.mapping_repository.revoke_session(db, tenant_id=ta, request_id=ctx_conc.request_id)
+            payload_conc = gw_v2_only.bind_restoration_output(
+                s1.sanitized_text, sanitization=s1, context=ctx_conc
+            )
             with pytest.raises(PrivacyRestorationError):
-                await gw_v2_only.restore_async(s1.sanitized_text, db=db, context=ctx_conc, authorizer=allow_all)
+                await gw_v2_only.restore_async(payload_conc, db=db, context=ctx_conc, authorizer=allow_all)
 
             # Expiration denies restoration and bounded cleanup purges expired rows
             ctx_exp = PrivacyRequestContext(tenant_id=str(ta), user_id=str(u_a1), session_id="sess-exp", agent_id="agent-exp")
@@ -581,8 +616,11 @@ async def test_key_rotation_revocation_ttl_cleanup_tamper_concurrency_and_db_fai
             sc_exp.clear()
             assert res_exp.persistent_session_id is not None
             assert res_exp.masked_count >= 1
+            payload_exp = gw_v2_only.bind_restoration_output(
+                res_exp.sanitized_text, sanitization=res_exp, context=ctx_exp
+            )
             with pytest.raises(PrivacyRestorationError):
-                await gw_v2_only.restore_async(res_exp.sanitized_text, db=db, context=ctx_exp, authorizer=allow_all)
+                await gw_v2_only.restore_async(payload_exp, db=db, context=ctx_exp, authorizer=allow_all)
 
             purged = await gw_v2_only.mapping_repository.cleanup_expired_mappings(db, tenant_id=ta, batch_size=25)
             assert purged["deleted_entries"] >= 1
@@ -625,8 +663,11 @@ async def test_phase2_policy_and_persistent_mapping_benchmark(pg_rls_env):
             res1, sc1 = await gw.sanitize_async(sample, db=db, context=ctx2)
             sanitize_ms = (time.perf_counter() - t0) * 1000.0
 
+            payload1 = gw.bind_restoration_output(
+                res1.sanitized_text, sanitization=res1, context=ctx2
+            )
             t1 = time.perf_counter()
-            rest = await gw.restore_async(res1.sanitized_text, db=db, context=ctx2, authorizer=lambda *_a: True)
+            rest = await gw.restore_async(payload1, db=db, context=ctx2, authorizer=lambda *_a: True)
             restore_ms = (time.perf_counter() - t1) * 1000.0
             sc1.clear()
             await db.commit()
@@ -637,3 +678,325 @@ async def test_phase2_policy_and_persistent_mapping_benchmark(pg_rls_env):
         print(f"PHASE2_BENCH_SANITIZE_PERSIST_MS={sanitize_ms:.2f} RESTORE_DB_MS={restore_ms:.2f}")
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_audit_immutability_and_denied_event_rollback_survival(pg_rls_env):
+    """Verify DB-level append-only audit enforcement + survival of denied audits across session rollbacks."""
+    from app.modules.privacy_gateway.policy import PolicyRule
+
+    admin_url, rls_url, _sync_url = _pg_urls()
+    rls_engine = create_async_engine(rls_url, poolclass=NullPool)
+    admin_engine = create_async_engine(admin_url, poolclass=NullPool)
+    rls_sm = async_sessionmaker(rls_engine, class_=AsyncSession, expire_on_commit=False)
+    admin_sm = async_sessionmaker(admin_engine, class_=AsyncSession, expire_on_commit=False)
+    ta = pg_rls_env["tenant_a"]
+    u_a1 = pg_rls_env["user_a1"]
+    gw = _make_gateway()
+
+    try:
+        # 1. Denied operations inside a failing/rolled-back transaction MUST survive caller rollback
+        ctx_blocked = PrivacyRequestContext(
+            tenant_id=str(ta), user_id=str(u_a1), session_id="sess-blk", agent_id="agent-blk"
+        )
+        async with rls_sm() as db:
+            await _set_rls_tenant(db, ta)
+            from app.modules.privacy_gateway import PrivacyBlockedError
+
+            block_rule = PolicyRule(
+                policy_id="11111111-1111-1111-1111-111111111199",
+                name="block_pan",
+                tenant_id=str(ta),
+                entity_type="IN_PAN",
+                action=PolicyAction.BLOCK,
+            )
+            with pytest.raises(PrivacyBlockedError):
+                await gw.sanitize_async(
+                    "Customer PAN ABCPE1234F",
+                    db=db,
+                    context=ctx_blocked,
+                    policy_rules=[block_rule],
+                )
+            await db.rollback()  # Simulates FastAPI get_db() rollback on exception
+
+        ctx_raw_restore = PrivacyRequestContext(
+            tenant_id=str(ta), user_id=str(u_a1), session_id="sess-raw", agent_id="agent-raw"
+        )
+        async with rls_sm() as db:
+            await _set_rls_tenant(db, ta)
+            with pytest.raises(PrivacyRestorationError):
+                await gw.restore_async(
+                    "Customer <PERSON_gw_aabbccddeeff>",
+                    db=db,
+                    context=ctx_raw_restore,
+                    authorizer=lambda *_: True,
+                )
+            await db.rollback()
+
+        async with rls_sm() as db:
+            await _set_rls_tenant(db, ta)
+            blk_rows = (
+                await db.execute(
+                    select(PrivacyAuditEventModel).where(
+                        PrivacyAuditEventModel.request_id == ctx_blocked.request_id,
+                        PrivacyAuditEventModel.event_type == "policy_blocked",
+                    )
+                )
+            ).scalars().all()
+            assert len(blk_rows) == 1
+            assert blk_rows[0].outcome == "blocked"
+
+            raw_rows = (
+                await db.execute(
+                    select(PrivacyAuditEventModel).where(
+                        PrivacyAuditEventModel.request_id == ctx_raw_restore.request_id,
+                        PrivacyAuditEventModel.event_type == "restoration_denied",
+                    )
+                )
+            ).scalars().all()
+            assert len(raw_rows) == 1
+            assert raw_rows[0].details_json.get("reason") == "untrusted_restoration_payload"
+
+            # Free-text audit details MUST fail closed with PrivacyAuditError
+            with pytest.raises(PrivacyAuditError):
+                await PrivacyAuditService().record_event(
+                    db,
+                    context=ctx_raw_restore,
+                    event_type="custom_evt",
+                    outcome="info",
+                    details={"message": "Customer Arun Kumar, PAN ABCPE1234F"},
+                )
+            await db.rollback()
+
+        # 2. Same-tenant AND table-owner UPDATE/DELETE on privacy_audit_events MUST fail at DB level
+        async with rls_sm() as db:
+            await _set_rls_tenant(db, ta)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db.execute(update(PrivacyAuditEventModel).values(outcome="altered"))
+            await db.rollback()
+            await _set_rls_tenant(db, ta)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db.execute(delete(PrivacyAuditEventModel))
+            await db.rollback()
+
+        async with admin_sm() as db_owner:
+            await _set_rls_tenant(db_owner, ta)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db_owner.execute(delete(PrivacyAuditEventModel))
+            await db_owner.rollback()
+    finally:
+        await rls_engine.dispose()
+        await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_direct_untrusted_restoration_and_entry_metadata_checks(pg_rls_env):
+    """Verify bare literal placeholders & forged envelopes fail closed directly at restoration boundary."""
+    engine = create_async_engine(pg_rls_env["rls_async_url"], poolclass=NullPool)
+    rls_sm = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    ta, u_a1 = pg_rls_env["tenant_a"], pg_rls_env["user_a1"]
+    gw = _make_gateway()
+    allow_all = lambda *_: True
+    ctx = PrivacyRequestContext(
+        tenant_id=str(ta), user_id=str(u_a1), session_id="sess-direct", agent_id="agent-direct"
+    )
+
+    try:
+        async with rls_sm() as db:
+            await _set_rls_tenant(db, ta)
+            res1, sc1 = await gw.sanitize_async("My name is Arun Kumar.", db=db, context=ctx)
+            sc1.clear()
+            person_tok = next(tr.replacement for tr in res1.transformations if tr.entity_type == "PERSON")
+            await db.commit()
+
+        async with rls_sm() as db:
+            await _set_rls_tenant(db, ta)
+            # 1. Passing Turn-1's genuine placeholder as a bare string MUST fail closed even with allow_all
+            with pytest.raises(PrivacyRestorationError):
+                await gw.restore_async(
+                    person_tok,  # type: ignore[arg-type]
+                    db=db,
+                    context=ctx,
+                    authorizer=allow_all,
+                )
+
+            # 2. Forged TrustedRestorationPayload MUST fail HMAC verification
+            valid_payload = gw.bind_restoration_output(
+                res1.sanitized_text, sanitization=res1, context=ctx
+            )
+            forged = valid_payload.model_copy(update={"attestation_hmac": "0" * 64})
+            with pytest.raises(PrivacyRestorationError):
+                await gw.restore_async(forged, db=db, context=ctx, authorizer=allow_all)
+
+            # 3. Unattested extra placeholder spliced with a valid payload cannot unmask if not attested
+            unattested_extra = "<EMAIL_gw_1234567890ab>"
+            payload_mismatch = gw.bind_restoration_output(
+                f"Hello {person_tok} {unattested_extra}",
+                sanitization=res1,
+                context=ctx,
+            )
+            res_partial = await gw.restore_async(
+                payload_mismatch, db=db, context=ctx, authorizer=allow_all
+            )
+            assert "Arun Kumar" in res_partial.restored_text
+            assert unattested_extra in res_partial.restored_text
+            assert unattested_extra in res_partial.unauthorized_placeholders
+
+            # 4. Entry-level metadata mismatch (session_id altered in entry row) denies unmasking
+            await db.execute(
+                update(PrivacyMappingEntryModel)
+                .where(
+                    PrivacyMappingEntryModel.request_id == ctx.request_id,
+                    PrivacyMappingEntryModel.placeholder == person_tok,
+                )
+                .values(agent_id="tampered-agent-id")
+            )
+            after_entry_mismatch = await gw.restore_async(
+                valid_payload, db=db, context=ctx, authorizer=allow_all
+            )
+            assert "Arun Kumar" not in after_entry_mismatch.restored_text
+            assert person_tok in after_entry_mismatch.unauthorized_placeholders
+
+            # Reset entry agent_id cleanly so explicit quarantine test exercises DB replay quarantine
+            await db.execute(
+                update(PrivacyMappingEntryModel)
+                .where(
+                    PrivacyMappingEntryModel.request_id == ctx.request_id,
+                    PrivacyMappingEntryModel.placeholder == person_tok,
+                )
+                .values(agent_id="agent-direct")
+            )
+            quarantined_cnt = await gw.quarantine_input_async(
+                f"User replayed {person_tok}", db=db, context=ctx
+            )
+            assert quarantined_cnt == 1
+            after_q = await gw.restore_async(
+                valid_payload, db=db, context=ctx, authorizer=allow_all
+            )
+            assert "Arun Kumar" not in after_q.restored_text
+            assert person_tok in after_q.unauthorized_placeholders
+            await db.commit()
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_force_rls_blocks_table_owner_and_verify_rls_catches_missing_force(pg_rls_env):
+    """Prove FORCE ROW LEVEL SECURITY blocks a NOSUPERUSER table owner & startup fails if FORCE is absent."""
+    s = get_settings()
+    host = "127.0.0.1" if s.postgres_host in ("localhost", "127.0.0.1") else s.postgres_host
+    admin_url, _rls_url, _sync_url = _pg_urls()
+    owner_role = "pgw_table_owner_test"
+    owner_pass = "pgw_owner_pass_45678"
+    owner_url = f"postgresql+asyncpg://{owner_role}:{owner_pass}@{host}:{s.postgres_port}/{TEST_DB_NAME}"
+
+    admin_engine = create_async_engine(admin_url, poolclass=NullPool)
+    owner_engine = create_async_engine(owner_url, poolclass=NullPool)
+    orig_core_engine = core_db.engine
+    ta, tb = pg_rls_env["tenant_a"], pg_rls_env["tenant_b"]
+
+    try:
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f"DROP ROLE IF EXISTS {owner_role}"))
+            await conn.execute(
+                text(
+                    f"CREATE ROLE {owner_role} WITH LOGIN PASSWORD '{owner_pass}' "
+                    "NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
+                )
+            )
+            for tbl in _PRIVACY_TABLES:
+                await conn.execute(text(f"ALTER TABLE {tbl} OWNER TO {owner_role}"))
+
+        # 1. Non-superuser TABLE OWNER is still isolated by FORCE ROW LEVEL SECURITY
+        owner_sm = async_sessionmaker(owner_engine, class_=AsyncSession, expire_on_commit=False)
+        async with owner_sm() as owner_db:
+            await _set_rls_tenant(owner_db, tb)
+            leaked = (await owner_db.execute(select(PrivacyMappingEntryModel))).scalars().all()
+            assert leaked == []
+
+        # 2. Enable RLS on tenants/users in the isolated test DB, verify verify_rls_enabled() passes,
+        # then remove FORCE RLS on a privacy table -> verify_rls_enabled() MUST fail closed (RuntimeError),
+        # and enforce_rls_on_tables() restores BOTH relrowsecurity and relforcerowsecurity.
+        async with admin_engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE tenants ENABLE ROW LEVEL SECURITY"))
+            await conn.execute(text("DROP POLICY IF EXISTS tenants_tenant_isolation ON tenants"))
+            await conn.execute(text(
+                "CREATE POLICY tenants_tenant_isolation ON tenants FOR ALL "
+                "USING (id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, '00000000-0000-0000-0000-000000000000'))"
+            ))
+            await core_db.enforce_rls_on_tables(conn, ("users",))
+
+        core_db.engine = admin_engine
+        assert await core_db.verify_rls_enabled() is True
+
+        async with admin_engine.begin() as conn:
+            await conn.execute(text("ALTER TABLE privacy_mapping_entries NO FORCE ROW LEVEL SECURITY"))
+
+        with pytest.raises(RuntimeError, match="FORCE RLS verification FAILED"):
+            await core_db.verify_rls_enabled()
+
+        async with admin_engine.begin() as conn:
+            await core_db.enforce_rls_on_tables(conn, core_db.PRIVACY_RLS_TABLES)
+
+        assert await core_db.verify_rls_enabled() is True
+
+        # 3. Simulated FORCE RLS error inside enforce_rls_on_tables MUST raise RuntimeError (never swallowed)
+        class _FailingConn:
+            async def execute(self, stmt, *args, **kwargs):
+                sql = str(stmt)
+                if "FORCE ROW LEVEL SECURITY" in sql:
+                    raise PermissionError("simulated insufficient privilege for FORCE RLS")
+                return None
+
+        with pytest.raises(RuntimeError, match="RLS enable/force FAILED"):
+            await core_db.enforce_rls_on_tables(_FailingConn(), ("privacy_mapping_entries",))
+    finally:
+        core_db.engine = orig_core_engine
+        async with admin_engine.begin() as conn:
+            for tbl in _PRIVACY_TABLES:
+                await conn.execute(text(f"ALTER TABLE {tbl} OWNER TO {s.postgres_user}"))
+            await conn.execute(text(f"DROP ROLE IF EXISTS {owner_role}"))
+        await owner_engine.dispose()
+        await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_transaction_local_tenant_guc_and_pool_non_leakage(pg_rls_env):
+    """Verify get_db_with_tenant uses transaction-local set_config + after_begin & leaks 0 tenant state on pool reuse."""
+    _admin_url, rls_url, _sync_url = _pg_urls()
+    # Single-connection pool guarantees get_db_public reuses the exact physical PG connection!
+    pooled_engine = create_async_engine(rls_url, pool_size=1, max_overflow=0)
+    orig_session_local = core_db.AsyncSessionLocal
+    ta = pg_rls_env["tenant_a"]
+
+    try:
+        core_db.AsyncSessionLocal = async_sessionmaker(
+            pooled_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with core_db.get_db_with_tenant(str(ta)) as db_a:
+            cur1 = (
+                await db_a.execute(text("SELECT current_setting('app.current_tenant', true)"))
+            ).scalar_one()
+            assert cur1 == str(ta)
+
+            # Commit mid-session to force a brand-new transaction on the same session;
+            # after_begin hook must automatically re-bind app.current_tenant locally.
+            await db_a.commit()
+            cur2 = (
+                await db_a.execute(text("SELECT current_setting('app.current_tenant', true)"))
+            ).scalar_one()
+            assert cur2 == str(ta)
+
+        # Now acquire a public session reusing the EXACT same physical pool connection
+        async with aclosing(core_db.get_db_public()) as pub_gen:
+            async for db_pub in pub_gen:
+                leaked_setting = (
+                    await db_pub.execute(text("SELECT NULLIF(current_setting('app.current_tenant', true), '')"))
+                ).scalar_one()
+                assert leaked_setting is None
+                visible_entries = (await db_pub.execute(select(PrivacyMappingEntryModel))).scalars().all()
+                assert visible_entries == []
+                break
+    finally:
+        core_db.AsyncSessionLocal = orig_session_local
+        await pooled_engine.dispose()

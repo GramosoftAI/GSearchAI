@@ -20,6 +20,7 @@ from app.modules.privacy_gateway import (
     PrivacyGateway,
     PrivacyGatewayConfig,
     PrivacyPolicyError,
+    PrivacyMappingError,
     PrivacyRequestContext,
     SECRET_ENTITY_TYPES,
     SensitivityLevel,
@@ -382,3 +383,29 @@ def test_tokenize_unlinkability_across_tenants_and_scopes():
     assert r1a.transformations[0].replacement != r2.transformations[0].replacement
     for sc in (s1a, s1b, s1u, s2):
         sc.clear()
+
+
+@pytest.mark.asyncio
+async def test_sanitize_async_persistent_enabled_fails_closed_without_db_or_tenant():
+    gw = PrivacyGateway(_make_key_config(persistent=True))
+    tid = str(uuid.uuid4())
+    ctx = PrivacyRequestContext(tenant_id=tid, user_id="u-1", session_id="s-1")
+
+    with pytest.raises(PrivacyMappingError):
+        await gw.sanitize_async("Email arun@example.com", db=None, context=ctx)
+
+    with pytest.raises(PrivacyMappingError):
+        await gw.sanitize_async(
+            "Email arun@example.com",
+            db=object(),  # type: ignore[arg-type]
+            context=PrivacyRequestContext(tenant_id=None, user_id="u-1"),
+        )
+
+    res, sc = await gw.sanitize_async(
+        "Email arun@example.com",
+        db=None,
+        context=ctx,
+        allow_ephemeral_only=True,
+    )
+    assert "arun@example.com" not in res.sanitized_text
+    sc.clear()
