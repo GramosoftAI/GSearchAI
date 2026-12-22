@@ -67,6 +67,8 @@ class GraphState(TypedDict):
     just_attached_ephemeral: bool
     source_origin: Optional[str]
     attached_filenames: Optional[List[str]]
+    ephemeral_trace: Optional[Any]
+    ephemeral_max_page: Optional[int]
 
     # ==========================================
     # 5. RERANKING STATE

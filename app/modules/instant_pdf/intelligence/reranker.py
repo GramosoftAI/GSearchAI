@@ -22,37 +22,112 @@ class EphemeralReranker:
         candidates: List[RetrievedCandidate],
         top_n: Optional[int] = None,
     ) -> List[RetrievedCandidate]:
+        from ..observability.sanitization import summarize_candidates
+        from ..observability.tracing import get_active_instant_pdf_trace
+
+        trace = get_active_instant_pdf_trace()
         limit = top_n or self.config.rerank_top_n
-        if len(candidates) <= 1 or not self.config.privacy.can_use_external_reranking():
-            return candidates[:limit]
+        external_allowed = self.config.privacy.can_use_external_reranking()
+
+        rerank_span = (
+            trace.start_span(
+                "reranking",
+                input={
+                    "candidate_count": len(candidates),
+                    "top_n": limit,
+                    "external_reranking_allowed": external_allowed,
+                },
+            )
+            if trace is not None
+            else None
+        )
 
         try:
-            from app.core.config import get_settings
-            from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+            if len(candidates) <= 1 or not external_allowed:
+                result = candidates[:limit]
+                if rerank_span is not None:
+                    rerank_span.update(
+                        output={
+                            "status": "skipped",
+                            "reason": "single_or_empty" if len(candidates) <= 1 else "privacy_policy_local_only",
+                            "returned_count": len(result),
+                            "candidates": summarize_candidates([(c.chunk, c.final_score) for c in result]),
+                        }
+                    )
+                return result
 
-            settings = get_settings()
-            model_reranker = getattr(settings, "model_reranker", None)
-            if not model_reranker:
-                return candidates[:limit]
+            try:
+                from app.core.config import get_settings
+                from app.core.llm.deepinfra_llm import DeepInfraLLMClient
 
-            llm = DeepInfraLLMClient.get_instance()
-            docs_text = [c.chunk.content for c in candidates]
-            reranked = await asyncio.wait_for(
-                llm.rerank_documents(query=query, documents=docs_text, model=model_reranker, top_n=limit),
-                timeout=10.0,
-            )
-            if not reranked:
-                return candidates[:limit]
+                settings = get_settings()
+                model_reranker = getattr(settings, "model_reranker", None)
+                if not model_reranker:
+                    result = candidates[:limit]
+                    if rerank_span is not None:
+                        rerank_span.update(
+                            output={
+                                "status": "skipped",
+                                "reason": "no_reranker_model_configured",
+                                "returned_count": len(result),
+                            }
+                        )
+                    return result
 
-            reordered: List[RetrievedCandidate] = []
-            for item in reranked:
-                idx = item.get("index")
-                score = float(item.get("relevance_score", 0.0))
-                if isinstance(idx, int) and 0 <= idx < len(candidates):
-                    cand = candidates[idx]
-                    cand.rerank_score = max(0.0, min(1.0, score))
-                    reordered.append(cand)
-            return reordered[:limit] if reordered else candidates[:limit]
-        except Exception as exc:
-            logger.debug(f"[INSTANT_PDF_RERANK] Reranker fallback to RRF: {exc}")
-            return candidates[:limit]
+                llm = DeepInfraLLMClient.get_instance()
+                docs_text = [c.chunk.content for c in candidates]
+                reranked = await asyncio.wait_for(
+                    llm.rerank_documents(query=query, documents=docs_text, model=model_reranker, top_n=limit),
+                    timeout=10.0,
+                )
+                if not reranked:
+                    result = candidates[:limit]
+                    if rerank_span is not None:
+                        rerank_span.update(
+                            level="WARNING",
+                            status_message="Empty reranker response; fell back to RRF ordering.",
+                            metadata={"model": model_reranker, "fallback": "rrf_order"},
+                            output={"returned_count": len(result)},
+                        )
+                    return result
+
+                reordered: List[RetrievedCandidate] = []
+                for item in reranked:
+                    idx = item.get("index")
+                    score = float(item.get("relevance_score", 0.0))
+                    if isinstance(idx, int) and 0 <= idx < len(candidates):
+                        cand = candidates[idx]
+                        cand.rerank_score = max(0.0, min(1.0, score))
+                        reordered.append(cand)
+                result = reordered[:limit] if reordered else candidates[:limit]
+                if rerank_span is not None:
+                    rerank_span.update(
+                        metadata={
+                            "model": model_reranker,
+                            "fallback": "none" if reordered else "rrf_order",
+                        },
+                        output={
+                            "status": "reranked" if reordered else "fallback_rrf_order",
+                            "returned_count": len(result),
+                            "candidates": summarize_candidates([(c.chunk, c.final_score) for c in result]),
+                        },
+                    )
+                return result
+            except Exception as exc:
+                logger.debug(f"[INSTANT_PDF_RERANK] Reranker fallback to RRF: {exc}")
+                result = candidates[:limit]
+                if rerank_span is not None:
+                    rerank_span.set_error(
+                        exc,
+                        metadata={"fallback": "rrf_order", "degraded": True},
+                    )
+                    rerank_span.update(
+                        output={
+                            "status": "fallback_rrf_order",
+                            "returned_count": len(result),
+                        }
+                    )
+                return result
+        finally:
+            if rerank_span is not None:
+                rerank_span.end()

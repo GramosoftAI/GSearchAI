@@ -201,40 +201,97 @@ class InstantPDFOrchestrator:
         agent_id: Optional[str] = None,
     ) -> Tuple[str, List[EphemeralCitation], int, List[str]]:
         """Acquire ready ephemeral documents (session or agent-scoped), retrieve & rerank evidence."""
+        from .observability.sanitization import summarize_documents
+        from .observability.tracing import (
+            get_active_instant_pdf_trace,
+            reset_active_instant_pdf_trace,
+            set_active_instant_pdf_trace,
+            start_instant_pdf_trace,
+        )
+
+        existing_trace = get_active_instant_pdf_trace()
+        owns_trace = existing_trace is None
+        trace = (
+            start_instant_pdf_trace(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                agent_id=agent_id or "default",
+                session_id=session_id or f"agent:{agent_id or 'default'}",
+                query=query,
+                requested_doc_ids=doc_ids,
+                entry_point="orchestrator_retrieve",
+            )
+            if owns_trace
+            else existing_trace
+        )
+        token = set_active_instant_pdf_trace(trace) if owns_trace else None
+
         target_ids = list(doc_ids or [])
-        if not target_ids and agent_id:
-            agent_docs = await self.context_manager.list_agent_documents(tenant_id, user_id, agent_id)
-            ready_docs = [d for d in agent_docs if d.status == DocumentStatus.READY]
-            if not ready_docs and agent_docs:
-                # Raise readiness error on the processing doc if none are ready yet
-                target_ids = [agent_docs[0].doc_id]
-            else:
-                target_ids = [d.doc_id for d in ready_docs]
-        if not target_ids and session_id:
-            session_docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
-            target_ids = [d.doc_id for d in session_docs]
-
-        if not target_ids:
-            return "", [], 0, []
-
         stack = AsyncExitStack()
         acquired_docs: List[EphemeralDocumentContext] = []
+        trace_error: Optional[BaseException] = None
+        citations: List[EphemeralCitation] = []
         try:
-            for did in target_ids:
-                try:
-                    ctx = await stack.enter_async_context(
-                        self.context_manager.acquire_for_query(
-                            doc_id=did,
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            agent_id=agent_id,
-                        )
+            doc_span = trace.start_span(
+                "document_resolution",
+                input={
+                    "requested_doc_ids": list(doc_ids or []),
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                },
+            )
+            resolution_source = "explicit" if target_ids else "none"
+            try:
+                if not target_ids and agent_id:
+                    resolution_source = "agent"
+                    agent_docs = await self.context_manager.list_agent_documents(tenant_id, user_id, agent_id)
+                    ready_docs = [d for d in agent_docs if d.status == DocumentStatus.READY]
+                    if not ready_docs and agent_docs:
+                        # Raise readiness error on the processing doc if none are ready yet
+                        target_ids = [agent_docs[0].doc_id]
+                    else:
+                        target_ids = [d.doc_id for d in ready_docs]
+                if not target_ids and session_id:
+                    resolution_source = "session"
+                    session_docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
+                    target_ids = [d.doc_id for d in session_docs]
+
+                if not target_ids:
+                    doc_span.update(
+                        output={"resolved_doc_ids": [], "doc_count": 0, "source": resolution_source}
                     )
-                    acquired_docs.append(ctx)
-                except DocumentNotFoundError:
-                    if doc_ids:
-                        continue
-                    raise
+                    return "", [], 0, []
+
+                for did in target_ids:
+                    try:
+                        ctx = await stack.enter_async_context(
+                            self.context_manager.acquire_for_query(
+                                doc_id=did,
+                                tenant_id=tenant_id,
+                                user_id=user_id,
+                                agent_id=agent_id,
+                            )
+                        )
+                        acquired_docs.append(ctx)
+                    except DocumentNotFoundError:
+                        if doc_ids:
+                            continue
+                        raise
+
+                doc_span.update(
+                    output={
+                        "source": resolution_source,
+                        "resolved_doc_ids": [d.doc_id for d in acquired_docs],
+                        "doc_count": len(acquired_docs),
+                        "documents": summarize_documents(acquired_docs),
+                    }
+                )
+            except Exception as exc:
+                doc_span.set_error(exc)
+                trace.record_stage_error("document_resolution", exc)
+                raise
+            finally:
+                doc_span.end()
 
             if not acquired_docs:
                 return "", [], 0, []
@@ -245,8 +302,21 @@ class InstantPDFOrchestrator:
             )
             doc_names = [d.filename for d in acquired_docs]
             return context_str, citations, max_page, doc_names
+        except Exception as exc:
+            trace_error = exc
+            raise
         finally:
             await stack.aclose()
+            if owns_trace:
+                if trace_error is not None:
+                    trace.finish(error=trace_error)
+                else:
+                    trace.finish(
+                        status="empty_evidence" if not citations else "success",
+                        output={"citation_count": len(citations)},
+                    )
+                if token is not None:
+                    reset_active_instant_pdf_trace(token)
 
     async def stream_qa(
         self,
@@ -258,26 +328,73 @@ class InstantPDFOrchestrator:
         chat_history: Optional[str] = None,
     ) -> Tuple[AsyncIterator[str], List[EphemeralCitation], int]:
         """Acquire all target ready documents with ref-count protection and stream grounded answer."""
-        target_ids = list(doc_ids or [])
-        if not target_ids and session_id:
-            session_docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
-            target_ids = [d.doc_id for d in session_docs]
+        from .observability.sanitization import summarize_documents
+        from .observability.tracing import (
+            get_active_instant_pdf_trace,
+            reset_active_instant_pdf_trace,
+            set_active_instant_pdf_trace,
+            start_instant_pdf_trace,
+        )
 
-        if not target_ids:
-            raise DocumentNotFoundError("No active ephemeral PDF documents found for this conversation.")
+        existing_trace = get_active_instant_pdf_trace()
+        owns_trace = existing_trace is None
+        trace = (
+            start_instant_pdf_trace(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                agent_id="default",
+                session_id=session_id or "ephemeral",
+                query=query,
+                requested_doc_ids=doc_ids,
+                entry_point="orchestrator_stream_qa",
+            )
+            if owns_trace
+            else existing_trace
+        )
+        token = set_active_instant_pdf_trace(trace)
 
         stack = AsyncExitStack()
         acquired_docs: List[EphemeralDocumentContext] = []
+        handed_off_stream = False
         try:
-            for did in target_ids:
-                ctx = await stack.enter_async_context(
-                    self.context_manager.acquire_for_query(
-                        doc_id=did,
-                        tenant_id=tenant_id,
-                        user_id=user_id,
+            doc_span = trace.start_span(
+                "document_resolution",
+                input={"requested_doc_ids": list(doc_ids or []), "session_id": session_id},
+            )
+            try:
+                target_ids = list(doc_ids or [])
+                resolution_source = "explicit" if target_ids else "session"
+                if not target_ids and session_id:
+                    session_docs = await self.context_manager.list_session_documents(tenant_id, user_id, session_id)
+                    target_ids = [d.doc_id for d in session_docs]
+
+                if not target_ids:
+                    raise DocumentNotFoundError("No active ephemeral PDF documents found for this conversation.")
+
+                for did in target_ids:
+                    ctx = await stack.enter_async_context(
+                        self.context_manager.acquire_for_query(
+                            doc_id=did,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                        )
                     )
+                    acquired_docs.append(ctx)
+
+                doc_span.update(
+                    output={
+                        "source": resolution_source,
+                        "resolved_doc_ids": [d.doc_id for d in acquired_docs],
+                        "doc_count": len(acquired_docs),
+                        "documents": summarize_documents(acquired_docs),
+                    }
                 )
-                acquired_docs.append(ctx)
+            except Exception as exc:
+                doc_span.set_error(exc)
+                trace.record_stage_error("document_resolution", exc)
+                raise
+            finally:
+                doc_span.end()
 
             token_iter, citations, max_page = await self.qa_engine.stream_answer(
                 query=query,
@@ -286,16 +403,53 @@ class InstantPDFOrchestrator:
             )
 
             async def _managed_stream() -> AsyncIterator[str]:
+                inner_token = set_active_instant_pdf_trace(trace)
+                stream_error: Optional[BaseException] = None
+                collected: List[str] = []
                 try:
                     async for tok in token_iter:
+                        collected.append(tok)
                         yield tok
+                except Exception as exc:
+                    stream_error = exc
+                    trace.record_stage_error("llm_answer_generation", exc)
+                    raise
                 finally:
                     await stack.aclose()
+                    if owns_trace:
+                        answer_len = sum(len(t) for t in collected)
+                        with trace.span(
+                            "final_response",
+                            output={
+                                "answer_char_length": answer_len,
+                                "citation_count": len(citations),
+                                "max_page": max_page,
+                                "status": "error" if stream_error is not None else "success",
+                            },
+                        ) as final_span:
+                            if stream_error is not None:
+                                final_span.set_error(stream_error)
+                        if stream_error is not None:
+                            trace.finish(error=stream_error)
+                        else:
+                            trace.finish(
+                                status="empty_evidence" if not citations else "success",
+                                output={
+                                    "answer_char_length": answer_len,
+                                    "citation_count": len(citations),
+                                },
+                            )
+                    reset_active_instant_pdf_trace(inner_token)
 
+            handed_off_stream = True
             return _managed_stream(), citations, max_page
-        except Exception:
+        except Exception as exc:
             await stack.aclose()
+            if owns_trace:
+                trace.finish(error=exc)
             raise
+        finally:
+            reset_active_instant_pdf_trace(token)
 
 
 _ORCHESTRATOR: Optional[InstantPDFOrchestrator] = None

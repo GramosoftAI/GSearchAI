@@ -89,6 +89,14 @@ class EphemeralHybridRetriever:
         docs: Sequence[EphemeralDocumentContext],
         top_k: Optional[int] = None,
     ) -> List[RetrievedCandidate]:
+        from ..observability.sanitization import (
+            sanitize_text_for_trace,
+            summarize_candidates,
+            summarize_documents,
+        )
+        from ..observability.tracing import get_active_instant_pdf_trace
+
+        trace = get_active_instant_pdf_trace()
         k = top_k or self.config.retrieval_top_k
         all_chunks: List[EphemeralChunk] = []
         page_counts: Dict[str, int] = {}
@@ -97,61 +105,202 @@ class EphemeralHybridRetriever:
             page_counts[doc.doc_id] = doc.page_count
             all_chunks.extend(doc.chunks)
 
-        if not all_chunks:
-            return []
-
-        q_tokens = tokenize_for_bm25(query)
-        bm25 = _bm25_scores(q_tokens, all_chunks)
-
-        # Optional semantic similarity
-        vec_scores = [0.0] * len(all_chunks)
-        any_embeddings = any(c.embedding is not None for c in all_chunks)
-        if any_embeddings and self.config.privacy.can_use_external_embeddings():
-            q_vec = await self._embed_query(query)
-            if q_vec:
-                vec_scores = [
-                    _cosine_similarity(q_vec, c.embedding) if c.embedding else 0.0
-                    for c in all_chunks
-                ]
-
-        # Build rank orders for RRF (k_rrf = 60)
-        bm25_ranked = sorted(range(len(all_chunks)), key=lambda i: bm25[i], reverse=True)
-        vec_ranked = sorted(range(len(all_chunks)), key=lambda i: vec_scores[i], reverse=True)
-
-        bm25_rank_pos = {idx: rank + 1 for rank, idx in enumerate(bm25_ranked)}
-        vec_rank_pos = {idx: rank + 1 for rank, idx in enumerate(vec_ranked)}
-
-        candidates: List[RetrievedCandidate] = []
-        k_rrf = 60.0
-        for idx, chunk in enumerate(all_chunks):
-            rrf = 1.0 / (k_rrf + bm25_rank_pos[idx])
-            if any_embeddings and vec_scores[idx] > 0.0:
-                rrf += 1.0 / (k_rrf + vec_rank_pos[idx])
-            # Slight boost for table chunks when query mentions numerical/table concepts
-            if chunk.is_table and any(
-                w in q_tokens for w in ("table", "total", "sum", "amount", "price", "rate", "row", "column", "percent")
-            ):
-                rrf *= 1.15
-            candidates.append(
-                RetrievedCandidate(
-                    chunk=chunk,
-                    doc_page_count=page_counts.get(chunk.doc_id, 1),
-                    bm25_score=bm25[idx],
-                    vector_score=vec_scores[idx],
-                    rrf_score=rrf,
-                )
+        if trace is not None:
+            ret_span = trace.start_span(
+                "pdf_retrieval",
+                as_type="retriever",
+                input={
+                    "query": sanitize_text_for_trace(query, trace.config, kind="input"),
+                    "doc_count": len(docs),
+                    "total_chunks": len(all_chunks),
+                    "top_k": k,
+                },
+                metadata={"documents": summarize_documents(docs)},
             )
+        else:
+            ret_span = None
 
-        candidates.sort(key=lambda c: c.rrf_score, reverse=True)
-        return candidates[:k]
+        try:
+            if not all_chunks:
+                if ret_span is not None:
+                    ret_span.update(
+                        level="WARNING",
+                        status_message="No chunks available in acquired PDF documents.",
+                        output={"returned_count": 0, "candidates": []},
+                        metadata={"empty_evidence": True},
+                    )
+                return []
 
-    @staticmethod
-    async def _embed_query(query: str) -> Optional[List[float]]:
+            with trace.span(
+                "keyword_search",
+                parent=ret_span,
+                input={"chunk_count": len(all_chunks)},
+            ) if trace is not None else _NullContext() as kw_span:
+                q_tokens = tokenize_for_bm25(query)
+                bm25 = _bm25_scores(q_tokens, all_chunks)
+                if kw_span is not None:
+                    kw_hits = sum(1 for s in bm25 if s > 0.0)
+                    kw_span.update(
+                        output={
+                            "token_count": len(q_tokens),
+                            "matched_chunks": kw_hits,
+                            "top_bm25_score": round(max(bm25, default=0.0), 4),
+                        }
+                    )
+
+            # Optional semantic similarity
+            vec_scores = [0.0] * len(all_chunks)
+            any_embeddings = any(c.embedding is not None for c in all_chunks)
+            external_emb_allowed = self.config.privacy.can_use_external_embeddings()
+            with trace.span(
+                "vector_search",
+                parent=ret_span,
+                input={
+                    "any_embeddings": any_embeddings,
+                    "external_embeddings_allowed": external_emb_allowed,
+                    "chunk_count": len(all_chunks),
+                },
+            ) if trace is not None else _NullContext() as vec_span:
+                if any_embeddings and external_emb_allowed:
+                    self._last_embed_error = None
+                    q_vec = await self._embed_query(query)
+                    if q_vec:
+                        vec_scores = [
+                            _cosine_similarity(q_vec, c.embedding) if c.embedding else 0.0
+                            for c in all_chunks
+                        ]
+                        if vec_span is not None:
+                            vec_span.update(
+                                output={
+                                    "status": "success",
+                                    "vector_dim": len(q_vec),
+                                    "matched_chunks": sum(1 for s in vec_scores if s > 0.0),
+                                    "top_cosine_score": round(max(vec_scores, default=0.0), 4),
+                                }
+                            )
+                    elif vec_span is not None:
+                        err_msg = getattr(self, "_last_embed_error", None)
+                        if err_msg:
+                            vec_span.set_error(
+                                err_msg,
+                                metadata={"fallback": "bm25_only", "degraded": True},
+                            )
+                        else:
+                            vec_span.update(
+                                level="WARNING",
+                                status_message="Empty query embedding; using BM25 only.",
+                                output={"status": "fallback_bm25_only"},
+                            )
+                elif vec_span is not None:
+                    reason = (
+                        "privacy_policy_local_only"
+                        if not external_emb_allowed
+                        else "no_chunk_embeddings"
+                    )
+                    vec_span.update(
+                        output={"status": "skipped", "reason": reason},
+                        metadata={"vector_enabled": False},
+                    )
+
+            with trace.span(
+                "hybrid_result_merging",
+                parent=ret_span,
+                input={"k_rrf": 60.0, "top_k": k},
+            ) if trace is not None else _NullContext() as merge_span:
+                # Build rank orders for RRF (k_rrf = 60)
+                bm25_ranked = sorted(range(len(all_chunks)), key=lambda i: bm25[i], reverse=True)
+                vec_ranked = sorted(range(len(all_chunks)), key=lambda i: vec_scores[i], reverse=True)
+
+                bm25_rank_pos = {idx: rank + 1 for rank, idx in enumerate(bm25_ranked)}
+                vec_rank_pos = {idx: rank + 1 for rank, idx in enumerate(vec_ranked)}
+
+                candidates: List[RetrievedCandidate] = []
+                k_rrf = 60.0
+                table_boosted = 0
+                for idx, chunk in enumerate(all_chunks):
+                    rrf = 1.0 / (k_rrf + bm25_rank_pos[idx])
+                    if any_embeddings and vec_scores[idx] > 0.0:
+                        rrf += 1.0 / (k_rrf + vec_rank_pos[idx])
+                    # Slight boost for table chunks when query mentions numerical/table concepts
+                    if chunk.is_table and any(
+                        w in q_tokens for w in ("table", "total", "sum", "amount", "price", "rate", "row", "column", "percent")
+                    ):
+                        rrf *= 1.15
+                        table_boosted += 1
+                    candidates.append(
+                        RetrievedCandidate(
+                            chunk=chunk,
+                            doc_page_count=page_counts.get(chunk.doc_id, 1),
+                            bm25_score=bm25[idx],
+                            vector_score=vec_scores[idx],
+                            rrf_score=rrf,
+                        )
+                    )
+
+                candidates.sort(key=lambda c: c.rrf_score, reverse=True)
+                top_candidates = candidates[:k]
+
+                if merge_span is not None:
+                    cand_pairs = [(c.chunk, c.final_score) for c in top_candidates]
+                    nonzero_hits = sum(
+                        1 for c in top_candidates if c.bm25_score > 0.0 or c.vector_score > 0.0
+                    )
+                    merge_kwargs: Dict[str, Any] = {
+                        "output": {
+                            "returned_count": len(top_candidates),
+                            "nonzero_hits": nonzero_hits,
+                            "table_boosted": table_boosted,
+                            "candidates": summarize_candidates(cand_pairs),
+                        }
+                    }
+                    if not top_candidates or nonzero_hits == 0:
+                        merge_kwargs["level"] = "WARNING"
+                        merge_kwargs["metadata"] = {"empty_evidence": True}
+                    merge_span.update(**merge_kwargs)
+
+            if ret_span is not None:
+                cand_pairs = [(c.chunk, c.final_score) for c in top_candidates]
+                nonzero_hits = sum(
+                    1 for c in top_candidates if c.bm25_score > 0.0 or c.vector_score > 0.0
+                )
+                ret_kwargs: Dict[str, Any] = {
+                    "output": {
+                        "returned_count": len(top_candidates),
+                        "nonzero_hits": nonzero_hits,
+                        "candidates": summarize_candidates(cand_pairs),
+                    }
+                }
+                if not top_candidates or nonzero_hits == 0:
+                    ret_kwargs["level"] = "WARNING"
+                    ret_kwargs["metadata"] = {"empty_evidence": True}
+                ret_span.update(**ret_kwargs)
+
+            return top_candidates
+        except Exception as exc:
+            if ret_span is not None:
+                ret_span.set_error(exc)
+            raise
+        finally:
+            if ret_span is not None:
+                ret_span.end()
+
+    async def _embed_query(self, query: str) -> Optional[List[float]]:
         try:
             from app.core.llm.deepinfra import DeepInfraEmbeddingClient
 
             client = DeepInfraEmbeddingClient()
             return await client.generate_embedding(query)
         except Exception as exc:
+            from ..observability.sanitization import sanitize_error
+
+            self._last_embed_error = sanitize_error(exc)
             logger.debug(f"[INSTANT_PDF_RETRIEVER] Query embedding failed; using BM25 only: {exc}")
             return None
+
+
+class _NullContext:
+    def __enter__(self):
+        return None
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False

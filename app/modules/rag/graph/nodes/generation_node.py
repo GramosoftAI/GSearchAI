@@ -408,27 +408,98 @@ async def generation_node(state: GraphState) -> dict:
     t_start = time.perf_counter()
     logger.info(f"[TIMING] generation_node prompt assembly took {t_start - t_entry:.3f}s")
     ttft_logged = False
-    
+
+    ephem_trace = state.get("ephemeral_trace")
+    ephem_trace_active = ephem_trace is not None and not getattr(ephem_trace, "is_noop", True)
+    gen_span = None
+    usage_payload = {}
+    stream_error = None
+    if ephem_trace_active:
+        from app.modules.instant_pdf.observability.sanitization import sanitize_text_for_trace
+
+        model_name = getattr(llm_client, "model_answer", None)
+        gen_span = ephem_trace.start_generation(
+            "llm_answer_generation",
+            model=model_name,
+            model_parameters={
+                "temperature": getattr(llm_client, "temperature", None),
+                "max_tokens": getattr(llm_client, "max_tokens_answer", None),
+                "enable_thinking": False,
+            },
+            input={
+                "query": sanitize_text_for_trace(query, ephem_trace.config, kind="input"),
+                "ephemeral_doc_names": ephemeral_doc_names,
+                "has_ephemeral_context": bool(ephemeral_context_text),
+                "context_char_length": len(context_text),
+                "reranked_kb_chunks": len(reranked_chunks),
+            },
+        )
+
+    def _on_ephem_usage(u: dict) -> None:
+        if isinstance(u, dict):
+            usage_payload.update(u)
+
+    stream_kwargs = {
+        "query": query,
+        "context": context_text,
+        "tenant_id": state.get("tenant_id"),
+        "agent_id": state.get("agent_id"),
+        "agent_persona": agent_persona,
+        "enable_thinking": False,
+    }
+    if ephem_trace_active:
+        stream_kwargs["on_usage_callback"] = _on_ephem_usage
+
     try:
-        async for chunk in llm_client.stream_answer(
-            query=query,
-            context=context_text,
-            tenant_id=state.get("tenant_id"),
-            agent_id=state.get("agent_id"),
-            agent_persona=agent_persona,
-            enable_thinking=False,
-        ):
+        async for chunk in llm_client.stream_answer(**stream_kwargs):
             if not ttft_logged:
                 t_ttft = time.perf_counter()
                 logger.info(f"[TIMING] generation_node TTFT (Time To First Token): {t_ttft - t_start:.3f}s")
                 ttft_logged = True
-            
+            if gen_span is not None and chunk:
+                gen_span.mark_first_token()
+
             full_answer.append(chunk)
             if stream_queue is not None:
                 await stream_queue.put(chunk)
+    except Exception as exc:
+        stream_error = exc
+        if gen_span is not None:
+            gen_span.set_error(exc)
+        if ephem_trace_active:
+            ephem_trace.record_stage_error("llm_answer_generation", exc)
+        raise
     finally:
         t_end = time.perf_counter()
         logger.info(f"[TIMING] generation_node full stream duration: {t_end - t_start:.3f}s")
+        if gen_span is not None:
+            from app.modules.instant_pdf.observability.sanitization import sanitize_text_for_trace
+            from app.modules.instant_pdf.observability.tracing import (
+                build_usage_and_cost_details,
+                detect_inline_llm_error,
+            )
+
+            partial_text = "".join(full_answer).strip()
+            inline_err = detect_inline_llm_error(partial_text)
+            model_name = getattr(llm_client, "model_answer", None)
+            usage_details, cost_details = build_usage_and_cost_details(
+                usage_payload,
+                model_name=model_name,
+            )
+            if stream_error is None and inline_err is not None:
+                gen_span.set_error(inline_err, metadata={"inline_stream_error": True})
+                ephem_trace.record_stage_error("llm_answer_generation", inline_err)
+            elif stream_error is None:
+                gen_span.update(
+                    output=sanitize_text_for_trace(partial_text, ephem_trace.config, kind="output"),
+                    usage_details=usage_details,
+                    cost_details=cost_details,
+                    metadata={
+                        "chunk_count": len(full_answer),
+                        "answer_char_length": len(partial_text),
+                    },
+                )
+            gen_span.end()
         # Ensure sentinel is sent to stream_queue even if streaming errors or aborts
         if stream_queue is not None:
             await stream_queue.put(None)
@@ -545,6 +616,23 @@ async def generation_node(state: GraphState) -> dict:
             if s.get("ephemeral") and (s.get("filename") or s.get("source"))
         )
     )
+
+    if ephem_trace_active and ephemeral_context_text:
+        try:
+            from app.modules.instant_pdf.intelligence.evidence import EvidenceBuilder
+            from app.modules.instant_pdf.observability.tracing import (
+                reset_active_instant_pdf_trace,
+                set_active_instant_pdf_trace,
+            )
+
+            max_page = int(state.get("ephemeral_max_page") or 0)
+            tok = set_active_instant_pdf_trace(ephem_trace)
+            try:
+                _ = EvidenceBuilder.validate_page_citations(final_answer_text, max_page)
+            finally:
+                reset_active_instant_pdf_trace(tok)
+        except Exception:
+            pass
 
     return {
         "system_prompt": system_prompt,

@@ -491,6 +491,30 @@ class Settings(BaseSettings):
     db_kb_deterministic_answer_enabled: bool = True
     db_kb_pipeline_mode: str = "grounded_docs"  # "grounded_docs" (D:\DB\main architecture) or "legacy_planner"
 
+    # ============= LANGFUSE OBSERVABILITY (INSTANT PDF ONLY) =============
+    langfuse_enabled: bool = False
+    langfuse_public_key: Optional[str] = None
+    langfuse_secret_key: Optional[str] = None
+    langfuse_base_url: Optional[str] = None
+    langfuse_environment: str = "development"
+    langfuse_release: Optional[str] = None
+    langfuse_sample_rate: float = 1.0
+    langfuse_timeout_seconds: int = 5
+    langfuse_flush_at: int = 16
+    langfuse_flush_interval: float = 2.0
+    langfuse_redact_content: bool = False
+    langfuse_capture_full_text: bool = False
+    langfuse_input_preview_chars: int = 500
+    langfuse_output_preview_chars: int = 800
+
+    # ============= PRIVACY GATEWAY (PHASE 1 FOUNDATION) =============
+    privacy_gateway_enabled: bool = True
+    privacy_gateway_fail_closed: bool = True
+    privacy_gateway_enable_presidio: bool = True
+    privacy_gateway_spacy_model: str = "en_core_web_sm"
+    privacy_gateway_confidence_threshold: float = 0.60
+    privacy_gateway_default_mode: str = "mask"
+
     # ============= CORS =============
 
 

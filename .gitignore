@@ -291,6 +291,14 @@ test_*.py
 !app/modules/instant_pdf/cleanup/
 !app/modules/instant_pdf/cleanup/*.py
 
+# Privacy Gateway Phase 1: explicitly track implementation and tests
+!app/modules/privacy_gateway/detection/secret_detector.py
+!tests/unit/
+tests/unit/*
+!tests/unit/privacy_gateway/
+!tests/unit/privacy_gateway/*.py
+!tests/unit/privacy_gateway/**/*.py
+
 frontend/
 data/parquet/*.parquet
 data/parquet/*.json

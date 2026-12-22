@@ -51,6 +51,14 @@ class EphemeralQAEngine:
         docs: Sequence[EphemeralDocumentContext],
         chat_history: Optional[str] = None,
     ) -> Tuple[AsyncIterator[str], List[EphemeralCitation], int]:
+        from ..observability.sanitization import sanitize_text_for_trace
+        from ..observability.tracing import (
+            build_usage_and_cost_details,
+            detect_inline_llm_error,
+            get_active_instant_pdf_trace,
+        )
+
+        trace = get_active_instant_pdf_trace()
         context_str, citations, max_page = await self.prepare_evidence(query=query, docs=docs)
 
         async def _token_generator() -> AsyncIterator[str]:
@@ -68,13 +76,78 @@ class EphemeralQAEngine:
             user_prompt_parts.append(f"Question: {query}")
             full_prompt = "\n\n".join(user_prompt_parts)
 
-            async for token in llm.stream_answer(
-                query=full_prompt,
-                context=context_str,
-                agent_persona={"system_prompt": _SYSTEM_PROMPT},
-                enable_thinking=False,
-            ):
-                if token:
-                    yield token
+            model_name = getattr(llm, "model_answer", None)
+            gen_span = (
+                trace.start_generation(
+                    "llm_answer_generation",
+                    model=model_name,
+                    model_parameters={
+                        "temperature": getattr(llm, "temperature", None),
+                        "max_tokens": getattr(llm, "max_tokens_answer", None),
+                        "enable_thinking": False,
+                    },
+                    input={
+                        "query": sanitize_text_for_trace(query, trace.config, kind="input"),
+                        "doc_names": [d.filename for d in docs],
+                        "citation_count": len(citations),
+                        "context_char_length": len(context_str),
+                        "has_chat_history": bool(chat_history),
+                    },
+                )
+                if trace is not None
+                else None
+            )
+
+            usage_payload: dict = {}
+            chunks: List[str] = []
+            gen_error: Optional[BaseException] = None
+
+            def _on_usage(u: dict) -> None:
+                if isinstance(u, dict):
+                    usage_payload.update(u)
+
+            try:
+                async for token in llm.stream_answer(
+                    query=full_prompt,
+                    context=context_str,
+                    agent_persona={"system_prompt": _SYSTEM_PROMPT},
+                    enable_thinking=False,
+                    on_usage_callback=_on_usage,
+                ):
+                    if token:
+                        if gen_span is not None:
+                            gen_span.mark_first_token()
+                        chunks.append(token)
+                        yield token
+            except Exception as exc:
+                gen_error = exc
+                if gen_span is not None:
+                    gen_span.set_error(exc)
+                if trace is not None:
+                    trace.record_stage_error("llm_answer_generation", exc)
+                raise
+            finally:
+                if gen_span is not None:
+                    answer_text = "".join(chunks)
+                    inline_err = detect_inline_llm_error(answer_text)
+                    usage_details, cost_details = build_usage_and_cost_details(
+                        usage_payload,
+                        model_name=model_name,
+                    )
+                    if gen_error is None and inline_err is not None:
+                        gen_span.set_error(inline_err, metadata={"inline_stream_error": True})
+                        if trace is not None:
+                            trace.record_stage_error("llm_answer_generation", inline_err)
+                    elif gen_error is None:
+                        gen_span.update(
+                            output=sanitize_text_for_trace(answer_text, trace.config, kind="output"),
+                            usage_details=usage_details,
+                            cost_details=cost_details,
+                            metadata={
+                                "chunk_count": len(chunks),
+                                "answer_char_length": len(answer_text),
+                            },
+                        )
+                    gen_span.end()
 
         return _token_generator(), citations, max_page

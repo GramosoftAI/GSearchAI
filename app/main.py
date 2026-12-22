@@ -389,6 +389,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"[STARTUP] Instant PDF reaper initialization skipped: {e}")
 
+    try:
+        from app.modules.instant_pdf.observability import validate_instant_pdf_langfuse_startup
+
+        validate_instant_pdf_langfuse_startup()
+    except Exception as e:
+        logger.warning(f"[STARTUP] Instant PDF Langfuse startup check skipped: {e}")
+
     yield  # Application is running
 
 
@@ -410,6 +417,13 @@ async def lifespan(app: FastAPI):
         CleanupManager.purge_all_temp_dirs()
     except Exception as e:
         logger.warning(f"Instant PDF shutdown cleanup warning: {e}")
+
+    try:
+        from app.modules.instant_pdf.observability import shutdown_instant_pdf_observability
+
+        await shutdown_instant_pdf_observability()
+    except Exception as e:
+        logger.warning(f"Instant PDF Langfuse shutdown warning: {e}")
 
     try:
 

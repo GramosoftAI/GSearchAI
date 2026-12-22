@@ -26,6 +26,7 @@ class EphemeralRetrievalResult:
     top_score: float = 0.0
     has_strong_match: bool = False
     error: Optional[str] = None
+    trace_session: Optional[Any] = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -65,9 +66,31 @@ class ConversationPDFAdapter:
         session_id: Optional[str],
         ephemeral_doc_ids: Optional[List[str]],
         agent_id: Optional[str] = None,
+        enable_observability: bool = True,
+        keep_trace_open: bool = False,
+        conversation_id: Optional[str] = None,
     ) -> EphemeralRetrievalResult:
         """Retrieve ranked ephemeral PDF evidence to merge with Knowledge Base RAG."""
+        from ..observability.tracing import (
+            reset_active_instant_pdf_trace,
+            set_active_instant_pdf_trace,
+            start_instant_pdf_trace,
+        )
+
         orchestrator = get_instant_pdf_orchestrator()
+        trace = start_instant_pdf_trace(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            agent_id=agent_id or "default",
+            session_id=session_id or f"agent:{agent_id or 'default'}",
+            query=query,
+            conversation_id=conversation_id or session_id,
+            requested_doc_ids=ephemeral_doc_ids,
+            entry_point="dashboard_websocket" if keep_trace_open else "conversation_adapter_retrieve",
+            enabled_override=enable_observability,
+        )
+        token = set_active_instant_pdf_trace(trace)
+        handed_off_trace = False
         try:
             agent_items: List[Dict[str, Any]] = []
             if agent_id:
@@ -104,6 +127,20 @@ class ConversationPDFAdapter:
             ev_toks = set(re.findall(r"[a-z0-9]+", ev_text))
             has_strong_match = bool(q_toks and len(q_toks & ev_toks) >= 1 and citations)
 
+            active_trace_for_caller = None
+            if keep_trace_open and not trace.is_noop and (doc_names or citations or context_str):
+                handed_off_trace = True
+                active_trace_for_caller = trace
+            else:
+                trace.finish(
+                    status="empty_evidence" if not citations else "success",
+                    output={
+                        "citation_count": len(citations),
+                        "doc_names": doc_names,
+                        "has_strong_match": has_strong_match,
+                    },
+                )
+
             return EphemeralRetrievalResult(
                 context_text=context_str,
                 sources=ws_sources,
@@ -115,12 +152,19 @@ class ConversationPDFAdapter:
                 ],
                 top_score=top_score,
                 has_strong_match=has_strong_match,
+                trace_session=active_trace_for_caller,
             )
         except InstantPDFError as exc:
+            trace.finish(error=exc)
             return EphemeralRetrievalResult(error=exc.message)
         except Exception as exc:
             logger.error(f"[INSTANT_PDF_ADAPTER] Evidence retrieval failed: {exc}", exc_info=True)
+            trace.finish(error=exc)
             return EphemeralRetrievalResult(error="Failed to retrieve evidence from attached PDF.")
+        finally:
+            reset_active_instant_pdf_trace(token)
+            if not handed_off_trace and not trace.closed:
+                trace.finish()
 
     @staticmethod
     async def stream_turn(
@@ -133,8 +177,30 @@ class ConversationPDFAdapter:
         on_token: Callable[[str], Awaitable[None]],
         on_sources: Callable[[List[Dict[str, Any]]], Awaitable[None]],
         on_error: Callable[[str], Awaitable[None]],
+        agent_id: Optional[str] = None,
+        enable_observability: bool = True,
     ) -> AdapterStreamResult:
+        from ..observability.sanitization import sanitize_text_for_trace, summarize_sources
+        from ..observability.tracing import (
+            detect_inline_llm_error,
+            reset_active_instant_pdf_trace,
+            set_active_instant_pdf_trace,
+            start_instant_pdf_trace,
+        )
+
         orchestrator = get_instant_pdf_orchestrator()
+        trace = start_instant_pdf_trace(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            agent_id=agent_id or "default",
+            session_id=session_id or "ephemeral",
+            query=query,
+            conversation_id=session_id,
+            requested_doc_ids=ephemeral_doc_ids,
+            entry_point="conversation_adapter_stream_turn",
+            enabled_override=enable_observability,
+        )
+        token = set_active_instant_pdf_trace(trace)
         tokens: List[str] = []
         try:
             token_stream, citations, max_page = await orchestrator.stream_qa(
@@ -145,9 +211,17 @@ class ConversationPDFAdapter:
                 doc_ids=ephemeral_doc_ids,
                 chat_history=chat_history,
             )
-            async for tok in token_stream:
-                tokens.append(tok)
-                await on_token(tok)
+            try:
+                async for tok in token_stream:
+                    tokens.append(tok)
+                    await on_token(tok)
+            finally:
+                aclose = getattr(token_stream, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
             raw_answer = "".join(tokens)
             validated_answer = EvidenceBuilder.validate_page_citations(raw_answer, max_page)
@@ -155,11 +229,43 @@ class ConversationPDFAdapter:
             if ws_sources:
                 await on_sources(ws_sources)
 
+            inline_err = detect_inline_llm_error(raw_answer)
+            with trace.span(
+                "final_response",
+                output={
+                    "answer": sanitize_text_for_trace(validated_answer, trace.config, kind="output"),
+                    "answer_char_length": len(validated_answer),
+                    "source_count": len(ws_sources),
+                    "sources": summarize_sources(ws_sources),
+                },
+            ) as final_span:
+                if inline_err:
+                    final_span.set_error(inline_err)
+                elif not citations:
+                    final_span.update(level="WARNING", metadata={"empty_evidence": True})
+
+            if inline_err:
+                trace.finish(error=inline_err)
+            else:
+                trace.finish(
+                    status="empty_evidence" if not citations else "success",
+                    output={
+                        "answer": sanitize_text_for_trace(validated_answer, trace.config, kind="output"),
+                        "source_count": len(ws_sources),
+                    },
+                )
+
             return AdapterStreamResult(full_text=validated_answer, sources=ws_sources, handled=True)
         except InstantPDFError as exc:
+            trace.finish(error=exc)
             await on_error(exc.message)
             return AdapterStreamResult(full_text="", sources=[], handled=True, error=exc.message)
         except Exception as exc:
             logger.error(f"[INSTANT_PDF_ADAPTER] Streaming failed: {exc}", exc_info=True)
+            trace.finish(error=exc)
             await on_error("Failed to analyze the attached PDF.")
             return AdapterStreamResult(full_text="", sources=[], handled=True, error=str(exc))
+        finally:
+            reset_active_instant_pdf_trace(token)
+            if not trace.closed:
+                trace.finish()

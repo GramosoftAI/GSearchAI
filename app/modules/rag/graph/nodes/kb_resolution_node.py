@@ -113,16 +113,49 @@ async def kb_resolution_node(state: GraphState) -> GraphState:
             except Exception as probe_err:
                 logger.debug(f"[KB_RESOLVER_PROBE] Chunk probe skipped: {probe_err}")
 
-    intent_decision = QueryIntentDetector.detect_intent(
-        query=query,
-        resources=all_descriptors,
-        ephemeral_doc_names=ephemeral_doc_names,
-        active_target_kb_id=effective_target_kb_id,
-        chunk_probe_kb_ids=chunk_probe_kb_ids,
-        just_attached_ephemeral=bool(state.get("just_attached_ephemeral", False)),
-        ephemeral_doc_items=list(state.get("ephemeral_doc_items") or []),
-        ephemeral_strong_match=bool(state.get("ephemeral_strong_match", False)),
+    ephem_trace = state.get("ephemeral_trace")
+    intent_span = (
+        ephem_trace.start_span(
+            "query_intent_detection",
+            input={
+                "has_ephemeral_docs": bool(ephemeral_doc_names),
+                "ephemeral_doc_names": ephemeral_doc_names,
+                "just_attached_ephemeral": bool(state.get("just_attached_ephemeral", False)),
+                "ephemeral_strong_match": bool(state.get("ephemeral_strong_match", False)),
+                "target_kb_id": effective_target_kb_id,
+            },
+        )
+        if ephem_trace is not None and not getattr(ephem_trace, "is_noop", True)
+        else None
     )
+    try:
+        intent_decision = QueryIntentDetector.detect_intent(
+            query=query,
+            resources=all_descriptors,
+            ephemeral_doc_names=ephemeral_doc_names,
+            active_target_kb_id=effective_target_kb_id,
+            chunk_probe_kb_ids=chunk_probe_kb_ids,
+            just_attached_ephemeral=bool(state.get("just_attached_ephemeral", False)),
+            ephemeral_doc_items=list(state.get("ephemeral_doc_items") or []),
+            ephemeral_strong_match=bool(state.get("ephemeral_strong_match", False)),
+        )
+        if intent_span is not None:
+            intent_span.update(
+                output={
+                    "scope": getattr(intent_decision.scope, "value", str(intent_decision.scope)),
+                    "confidence": intent_decision.confidence,
+                    "reason": intent_decision.reason,
+                    "matched_kb_ids": intent_decision.matched_kb_ids,
+                    "candidate_count": len(intent_decision.candidates or []),
+                }
+            )
+    except Exception as exc:
+        if intent_span is not None:
+            intent_span.set_error(exc)
+        raise
+    finally:
+        if intent_span is not None:
+            intent_span.end()
 
     if intent_decision.scope == QueryScope.CONVERSATION_UPLOAD:
         doc_kbs = []

@@ -230,7 +230,11 @@ async def run_unified_rag_websocket_loop(
                     agent_id=agent_id,
                 )
 
+            ephemeral_trace_session = None
+            ephemeral_max_page = 0
+
             if has_ephemeral_pdfs:
+                is_dashboard_obs = channel != "embed"
                 ephem_res = await ConversationPDFAdapter.retrieve_evidence(
                     query=original_query,
                     tenant_id=tenant_id,
@@ -238,6 +242,9 @@ async def run_unified_rag_websocket_loop(
                     session_id=active_session_id,
                     ephemeral_doc_ids=req_ephem_ids or None,
                     agent_id=agent_id,
+                    enable_observability=is_dashboard_obs,
+                    keep_trace_open=is_dashboard_obs,
+                    conversation_id=active_session_id,
                 )
                 if ephem_res.error:
                     has_error = True
@@ -249,129 +256,191 @@ async def run_unified_rag_websocket_loop(
                     ephemeral_doc_names = ephem_res.doc_names
                     ephemeral_doc_items = ephem_res.doc_items
                     ephemeral_strong_match = ephem_res.has_strong_match
+                    ephemeral_max_page = ephem_res.max_page
+                    ephemeral_trace_session = ephem_res.trace_session
 
-            if not has_error:
-                from app.modules.rag.graph.workflow import build_rag_graph
-                import asyncio
-                
-                stream_queue = asyncio.Queue()
-                
-                initial_state = {
-                    "query": original_query,
-                    "original_query": original_query,
-                    "tenant_id": tenant_id,
-                    "agent_id": agent_id,
-                    "session_id": active_session_id,
-                    "user_id": user_id,
-                    "kb_ids": kb_ids,
-                    "chat_history": chat_history_str,
-                    "skip_search": False,
-                    "top_k": request.top_k,
-                    "max_depth": request.max_depth,
-                    "stream_queue": stream_queue,
-                    "ephemeral_context_text": ephemeral_context_text,
-                    "ephemeral_sources": ephemeral_sources,
-                    "ephemeral_doc_names": ephemeral_doc_names,
-                    "ephemeral_doc_items": ephemeral_doc_items,
-                    "ephemeral_strong_match": ephemeral_strong_match,
-                    "just_attached_ephemeral": req_just_attached,
-                }
-                
-                # Track and retain selected target_kb_id across follow-up turns
-                if req_target_kb:
-                    active_target_kb_id = req_target_kb
-                effective_target_kb = req_target_kb or active_target_kb_id
-                if effective_target_kb:
-                    initial_state["target_kb_id"] = effective_target_kb
+            try:
+                if not has_error:
+                    from app.modules.rag.graph.workflow import build_rag_graph
+                    import asyncio
                     
-                graph = build_rag_graph().compile()
-                graph_task = asyncio.create_task(graph.ainvoke(initial_state))
-                
-                # Watchdog: ensure sentinel None is queued if graph_task dies prematurely
-                def _on_graph_done(t):
-                    if t.cancelled() or t.exception():
-                        try:
-                            stream_queue.put_nowait(None)
-                        except Exception:
-                            pass
-                graph_task.add_done_callback(_on_graph_done)
+                    stream_queue = asyncio.Queue()
+                    
+                    initial_state = {
+                        "query": original_query,
+                        "original_query": original_query,
+                        "tenant_id": tenant_id,
+                        "agent_id": agent_id,
+                        "session_id": active_session_id,
+                        "user_id": user_id,
+                        "kb_ids": kb_ids,
+                        "chat_history": chat_history_str,
+                        "skip_search": False,
+                        "top_k": request.top_k,
+                        "max_depth": request.max_depth,
+                        "stream_queue": stream_queue,
+                        "ephemeral_context_text": ephemeral_context_text,
+                        "ephemeral_sources": ephemeral_sources,
+                        "ephemeral_doc_names": ephemeral_doc_names,
+                        "ephemeral_doc_items": ephemeral_doc_items,
+                        "ephemeral_strong_match": ephemeral_strong_match,
+                        "just_attached_ephemeral": req_just_attached,
+                    }
+                    if ephemeral_trace_session is not None:
+                        initial_state["ephemeral_trace"] = ephemeral_trace_session
+                        initial_state["ephemeral_max_page"] = ephemeral_max_page
+                    
+                    # Track and retain selected target_kb_id across follow-up turns
+                    if req_target_kb:
+                        active_target_kb_id = req_target_kb
+                    effective_target_kb = req_target_kb or active_target_kb_id
+                    if effective_target_kb:
+                        initial_state["target_kb_id"] = effective_target_kb
+                        
+                    graph = build_rag_graph().compile()
+                    graph_task = asyncio.create_task(graph.ainvoke(initial_state))
+                    
+                    # Watchdog: ensure sentinel None is queued if graph_task dies prematurely
+                    def _on_graph_done(t):
+                        if t.cancelled() or t.exception():
+                            try:
+                                stream_queue.put_nowait(None)
+                            except Exception:
+                                pass
+                    graph_task.add_done_callback(_on_graph_done)
 
-                # Consumer Loop for LLM Tokens with watchdog protection
-                final_state = {}
-                while True:
-                    if stream_queue.empty() and graph_task.done():
-                        break
-
-                    get_task = asyncio.create_task(stream_queue.get())
-                    done, _ = await asyncio.wait(
-                        [graph_task, get_task],
-                        return_when=asyncio.FIRST_COMPLETED
-                    )
-
-                    if get_task in done:
-                        chunk = get_task.result()
-                        if chunk is None:
+                    # Consumer Loop for LLM Tokens with watchdog protection
+                    final_state = {}
+                    while True:
+                        if stream_queue.empty() and graph_task.done():
                             break
-                        response_buffer.append(chunk)
-                        await adapter.send(websocket, LoopEvent(type="token", text=chunk))
-                    elif graph_task in done:
-                        get_task.cancel()
-                        # Drain any tokens that were already pushed to the queue
-                        while not stream_queue.empty():
-                            chunk = stream_queue.get_nowait()
+
+                        get_task = asyncio.create_task(stream_queue.get())
+                        done, _ = await asyncio.wait(
+                            [graph_task, get_task],
+                            return_when=asyncio.FIRST_COMPLETED
+                        )
+
+                        if get_task in done:
+                            chunk = get_task.result()
                             if chunk is None:
                                 break
                             response_buffer.append(chunk)
                             await adapter.send(websocket, LoopEvent(type="token", text=chunk))
-                        break
-                    
-                try:
-                    final_state = await graph_task
-                except Exception as e:
-                    has_error = True
-                    logger.error(f"[LANGGRAPH] Execution failed: {e}", exc_info=True)
-                    await adapter.send_error(websocket, str(e))
-                    final_state = {}
-                    
-                if final_state.get("requires_clarification"):
-                    parsed = final_state["clarification_payload"]
-                    plain_fallback = parsed.get("message", "Please choose a file.")
-                    response_buffer.append(plain_fallback)
-                    msg_metadata["clarification"] = parsed
-                    await adapter.send(
-                        websocket, 
-                        LoopEvent(
-                            type="clarification_needed", 
-                            text=plain_fallback, 
-                            clarification=parsed,
-                            candidates=parsed.get("candidates")
+                        elif graph_task in done:
+                            get_task.cancel()
+                            # Drain any tokens that were already pushed to the queue
+                            while not stream_queue.empty():
+                                chunk = stream_queue.get_nowait()
+                                if chunk is None:
+                                    break
+                                response_buffer.append(chunk)
+                                await adapter.send(websocket, LoopEvent(type="token", text=chunk))
+                            break
+                        
+                    try:
+                        final_state = await graph_task
+                    except Exception as e:
+                        has_error = True
+                        if ephemeral_trace_session is not None:
+                            ephemeral_trace_session.record_stage_error("graph_execution", e)
+                        logger.error(f"[LANGGRAPH] Execution failed: {e}", exc_info=True)
+                        await adapter.send_error(websocket, str(e))
+                        final_state = {}
+                        
+                    if final_state.get("requires_clarification"):
+                        parsed = final_state["clarification_payload"]
+                        plain_fallback = parsed.get("message", "Please choose a file.")
+                        response_buffer.append(plain_fallback)
+                        msg_metadata["clarification"] = parsed
+                        await adapter.send(
+                            websocket, 
+                            LoopEvent(
+                                type="clarification_needed", 
+                                text=plain_fallback, 
+                                clarification=parsed,
+                                candidates=parsed.get("candidates")
+                            )
                         )
-                    )
-                    
-                if final_state.get("source_documents"):
-                    sources_payload = final_state["source_documents"]
-                elif final_state.get("sources"):
-                    sources_payload = [{"source": s} for s in final_state["sources"]]
-                else:
-                    sources_payload = []
+                        
+                    if final_state.get("source_documents"):
+                        sources_payload = final_state["source_documents"]
+                    elif final_state.get("sources"):
+                        sources_payload = [{"source": s} for s in final_state["sources"]]
+                    else:
+                        sources_payload = []
 
-                source_origin = final_state.get("source_origin")
-                attached_filenames = list(final_state.get("attached_filenames") or [])
+                    source_origin = final_state.get("source_origin")
+                    attached_filenames = list(final_state.get("attached_filenames") or [])
 
-                if sources_payload:
-                    collected_sources = sources_payload
-                    await adapter.send(
-                        websocket,
-                        LoopEvent(
-                            type="sources",
-                            sources=sources_payload,
-                            triplets=[],
-                            source_origin=source_origin,
-                            attached_filenames=attached_filenames,
-                        ),
-                    )
+                    if sources_payload:
+                        collected_sources = sources_payload
+                        await adapter.send(
+                            websocket,
+                            LoopEvent(
+                                type="sources",
+                                sources=sources_payload,
+                                triplets=[],
+                                source_origin=source_origin,
+                                attached_filenames=attached_filenames,
+                            ),
+                        )
 
-                full_response = "".join(response_buffer)
+                    full_response = "".join(response_buffer)
+            finally:
+                if ephemeral_trace_session is not None and not ephemeral_trace_session.closed:
+                    try:
+                        from app.modules.instant_pdf.observability.sanitization import (
+                            sanitize_text_for_trace,
+                            summarize_sources,
+                        )
+                        from app.modules.instant_pdf.observability.tracing import detect_inline_llm_error
+
+                        final_answer_text = "".join(response_buffer) or full_response
+                        inline_err = detect_inline_llm_error(final_answer_text)
+                        with ephemeral_trace_session.span(
+                            "final_response",
+                            output={
+                                "answer": sanitize_text_for_trace(
+                                    final_answer_text,
+                                    ephemeral_trace_session.config,
+                                    kind="output",
+                                ),
+                                "answer_char_length": len(final_answer_text),
+                                "source_origin": source_origin,
+                                "attached_filenames": attached_filenames,
+                                "source_count": len(collected_sources),
+                                "sources": summarize_sources(collected_sources),
+                                "requires_clarification": bool(msg_metadata.get("clarification")),
+                            },
+                        ) as final_span:
+                            if has_error or inline_err:
+                                final_span.set_error(inline_err or "websocket_turn_error")
+
+                        if has_error or inline_err:
+                            ephemeral_trace_session.finish(
+                                error=inline_err or "websocket_turn_error",
+                                output={
+                                    "source_origin": source_origin,
+                                    "source_count": len(collected_sources),
+                                },
+                            )
+                        else:
+                            ephemeral_trace_session.finish(
+                                status="success",
+                                output={
+                                    "answer": sanitize_text_for_trace(
+                                        final_answer_text,
+                                        ephemeral_trace_session.config,
+                                        kind="output",
+                                    ),
+                                    "source_origin": source_origin,
+                                    "attached_filenames": attached_filenames,
+                                    "source_count": len(collected_sources),
+                                },
+                            )
+                    except Exception:
+                        ephemeral_trace_session.finish()
 
             if has_error:
                 try:
