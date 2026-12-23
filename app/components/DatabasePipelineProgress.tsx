@@ -28,6 +28,7 @@ export interface StageInfo {
 interface DatabasePipelineProgressProps {
   events: DatabaseStreamEvent[];
   isStreaming: boolean;
+  forceShow?: boolean;
   onCancel: () => void;
   error?: string | null;
   cancelled?: boolean;
@@ -48,6 +49,7 @@ const INITIAL_STAGES: StageInfo[] = [
 export const DatabasePipelineProgress: React.FC<DatabasePipelineProgressProps> = ({
   events,
   isStreaming,
+  forceShow = false,
   onCancel,
   error,
   cancelled,
@@ -175,22 +177,26 @@ export const DatabasePipelineProgress: React.FC<DatabasePipelineProgressProps> =
   const completedCount = stages.filter((s) => s.state === "completed").length;
   const progressPercent = Math.round((completedCount / stages.length) * 100);
 
+  if (!isStreaming && !error && !cancelled && !forceShow) {
+    return null;
+  }
+
   return (
     <Card
       style={{
-        background: "rgba(15, 23, 42, 0.75)",
-        backdropFilter: "blur(12px)",
-        borderColor: "rgba(56, 189, 248, 0.2)",
+        background: "rgba(255, 255, 255, 0.72)",
+        backdropFilter: "blur(8px)",
+        borderColor: "#d1e7e2",
         borderRadius: 14,
-        boxShadow: "0 10px 30px -10px rgba(0,0,0,0.5)",
+        boxShadow: "0 4px 20px -4px rgba(13, 148, 136, 0.08)",
       }}
-      styles={{ body: { padding: "20px 24px" } }}
+      styles={{ body: { padding: "16px 20px" } }}
     >
       {/* Header with Title, Timer, and Cancel Button */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-800 pb-3">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/70 pb-3">
         <div className="flex items-center gap-3">
-          <Title level={5} style={{ margin: 0, color: "#f8fafc" }}>
-            Real-Time Pipeline Execution
+          <Title level={5} style={{ margin: 0, color: "#0f172a", fontSize: 14 }}>
+            Thinking &amp; Pipeline Steps
           </Title>
           {isDeterministic && (
             <Tag
@@ -240,35 +246,44 @@ export const DatabasePipelineProgress: React.FC<DatabasePipelineProgressProps> =
         />
       </div>
 
-      {/* Pipeline Stages Vertical Stepper */}
-      <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3">
-        {stages.map((stage) => {
-          let statusIcon = <div className="w-3.5 h-3.5 rounded-full border border-gray-600 bg-gray-900" />;
-          let textColor = "text-gray-400";
-          let badgeBorder = "border-gray-800 bg-gray-900/40";
+      {/* Transparent Vertical Reasoning Steps */}
+      <div className="mt-3 flex flex-col gap-2">
+        {stages
+          .filter(
+            (s) =>
+              ![
+                "Query Accepted",
+                "AST Security Validation",
+                "Tenant Authorization",
+              ].includes(s.label)
+          )
+          .map((stage) => {
+          let statusIcon = <div className="w-3 h-3 rounded-full border border-slate-300 bg-white/70" />;
+          let textColor = "text-slate-400";
+          let badgeBorder = "border-transparent bg-transparent opacity-60";
 
           if (stage.state === "in_progress") {
-            statusIcon = <LoadingOutlined style={{ color: "#38bdf8", fontSize: 14 }} />;
-            textColor = "text-cyan-300 font-medium";
-            badgeBorder = "border-cyan-500/40 bg-cyan-950/20";
+            statusIcon = <LoadingOutlined style={{ color: "#0d9488", fontSize: 14 }} />;
+            textColor = "text-teal-700 font-semibold";
+            badgeBorder = "border-teal-200 bg-teal-50/60";
           } else if (stage.state === "completed") {
             statusIcon = <CheckCircleFilled style={{ color: "#10b981", fontSize: 14 }} />;
-            textColor = "text-gray-200";
-            badgeBorder = "border-emerald-500/20 bg-emerald-950/10";
+            textColor = "text-slate-700 font-medium";
+            badgeBorder = "border-emerald-100 bg-white/60";
           } else if (stage.state === "error") {
             statusIcon = <CloseCircleFilled style={{ color: "#ef4444", fontSize: 14 }} />;
-            textColor = "text-red-300";
-            badgeBorder = "border-red-500/30 bg-red-950/20";
+            textColor = "text-red-600 font-medium";
+            badgeBorder = "border-red-200 bg-red-50/60";
           } else if (stage.state === "cancelled") {
             statusIcon = <StopOutlined style={{ color: "#f59e0b", fontSize: 14 }} />;
-            textColor = "text-amber-300";
-            badgeBorder = "border-amber-500/30 bg-amber-950/20";
+            textColor = "text-amber-700 font-medium";
+            badgeBorder = "border-amber-200 bg-amber-50/60";
           }
 
           return (
             <div
               key={stage.id}
-              className={`flex items-start gap-2.5 p-2.5 rounded-lg border transition-all ${badgeBorder}`}
+              className={`flex items-start gap-2.5 px-3 py-2 rounded-lg border transition-all ${badgeBorder}`}
             >
               <div className="mt-0.5">{statusIcon}</div>
               <div className="flex-1 min-w-0">

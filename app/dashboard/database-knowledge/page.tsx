@@ -1,6 +1,8 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { useSession } from "next-auth/react";
 import {
   Typography,
   Button,
@@ -68,12 +70,15 @@ import {
   SaveOutlined,
   FunctionOutlined,
   BarChartOutlined,
+  MenuOutlined,
+  MessageOutlined,
+  CheckOutlined,
 } from "@ant-design/icons";
 import { BsDatabaseFillGear } from "react-icons/bs";
 import { marked } from "marked";
 import { toast } from "react-hot-toast";
 import { getCookie } from "../../config/cookies";
-import { API_BASE_URL } from "../../config/config";
+import { API_BASE_URL, AUTH_COOKIE_KEY } from "../../config/config";
 import { DatabaseStreamClient, DatabaseStreamEvent } from "../../services/databaseStreamClient";
 import { DatabasePipelineProgress } from "../../components/DatabasePipelineProgress";
 import { DatabaseChartView } from "../../components/DatabaseChartView";
@@ -341,7 +346,1171 @@ interface GroundedAnswer {
   columns: string[];
   pipeline_trace?: PipelineTrace;
   visualization?: VisualizationResponse | null;
+  execution_time_ms?: number | null;
 }
+
+interface DBChatSession {
+  id: string;
+  db_knowledgebase_id?: string;
+  title: string;
+  message_count?: number;
+  last_message_at?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+interface DBChatTurn {
+  id: string;
+  session_id?: string | null;
+  position?: number;
+  question: string;
+  answer: GroundedAnswer;
+  visualization?: VisualizationResponse | null;
+  streamEvents?: DatabaseStreamEvent[];
+  created_at?: string;
+  time?: string;
+}
+
+function getTurnAuthHeaders(): Record<string, string> {
+  const token = getCookie(AUTH_COOKIE_KEY);
+  return {
+    "Content-Type": "application/json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
+
+function parseMarkdownTable(text: string): { columns: string[]; rows: Record<string, any>[] } {
+  if (!text) return { columns: [], rows: [] };
+  const lines = text
+    .trim()
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("|") && l.endsWith("|"));
+
+  if (lines.length < 3) return { columns: [], rows: [] };
+
+  const rawHeaders = lines[0]
+    .slice(1, -1)
+    .split("|")
+    .map((h) => h.trim());
+
+  const isDivider = lines[1]
+    .slice(1, -1)
+    .split("|")
+    .every((cell) => /^[:\s-]+$/.test(cell.trim()));
+
+  if (!isDivider || rawHeaders.length === 0) return { columns: [], rows: [] };
+
+  const columns = rawHeaders;
+  const rows: Record<string, any>[] = [];
+
+  for (let i = 2; i < lines.length; i++) {
+    const rawCells = lines[i].slice(1, -1).split("|").map((c) => c.trim());
+    const rowObj: Record<string, any> = {};
+    columns.forEach((col, idx) => {
+      const val = idx < rawCells.length ? rawCells[idx] : "";
+      const colLower = col.toLowerCase().replace(/\s+/g, "_");
+      rowObj[`${colLower}_${idx}`] = val;
+      if (rowObj[col] === undefined) {
+        rowObj[col] = val;
+      }
+    });
+    rows.push(rowObj);
+  }
+
+  return { columns, rows };
+}
+
+function formatColumnTitle(raw: string, count: number): string {
+  let title = raw
+    .replace(/_id_id$/, "_id")
+    .replace(/_/g, " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  if (count > 1) {
+    title = `${title} (#${count})`;
+  }
+  return title;
+}
+
+function formatRelativeTime(iso?: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const diffMs = Date.now() - date.getTime();
+  const diffMins = Math.floor(diffMs / 60000);
+  if (diffMins < 1) return "Just now";
+  if (diffMins < 60) return `${diffMins}m ago`;
+  const diffHours = Math.floor(diffMins / 60);
+  if (diffHours < 24) return `${diffHours}h ago`;
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays === 1) return "Yesterday";
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return date.toLocaleDateString([], { month: "short", day: "numeric" });
+}
+
+function getSessionDateBucket(iso?: string | null): "Today" | "Yesterday" | "Previous 7 Days" | "Older" {
+  if (!iso) return "Today";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "Older";
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const startOfYesterday = startOfToday - 86400000;
+  const startOf7Days = startOfToday - 7 * 86400000;
+  const ts = date.getTime();
+  if (ts >= startOfToday) return "Today";
+  if (ts >= startOfYesterday) return "Yesterday";
+  if (ts >= startOf7Days) return "Previous 7 Days";
+  return "Older";
+}
+
+function createTurnId(): string {
+  return `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+interface DatabaseTurnItemProps {
+  turn: DBChatTurn;
+  userInitials: string;
+  selectedKb: DBKnowledgebase | null;
+  isVisualizationLoading?: boolean;
+  onInspectTrace: (turn: DBChatTurn) => void;
+  onOpenDetailModal: (data: { title: string; content: string }) => void;
+  onUpdateVisualization: (turnId: string, viz: VisualizationResponse | null) => void;
+  onReRunQuery?: (question: string) => void;
+}
+
+const DatabaseTurnItem: React.FC<DatabaseTurnItemProps> = ({
+  turn,
+  userInitials,
+  selectedKb,
+  isVisualizationLoading = false,
+  onInspectTrace,
+  onOpenDetailModal,
+  onUpdateVisualization,
+  onReRunQuery,
+}) => {
+  const answer = turn.answer;
+  const visualization = turn.visualization ?? answer.visualization ?? null;
+
+  const [answerViewMode, setAnswerViewMode] = useState<"formatted" | "chart" | "raw">("raw");
+  const [tableFilter, setTableFilter] = useState("");
+  const [copiedAnswer, setCopiedAnswer] = useState(false);
+  const [copiedQuestion, setCopiedQuestion] = useState(false);
+  const [showProcessedPipeline, setShowProcessedPipeline] = useState(false);
+  const [expandedCellKeys, setExpandedCellKeys] = useState<Record<string, boolean>>({});
+  const [chartSwitching, setChartSwitching] = useState(false);
+  const [pendingChartType, setPendingChartType] = useState<ChartType | null>(null);
+  const [chartSwitchError, setChartSwitchError] = useState<string | null>(null);
+
+  const effectiveRows = React.useMemo(() => {
+    if (answer.rows && answer.rows.length > 0) {
+      return answer.rows;
+    }
+    if (answer.answer_text) {
+      return parseMarkdownTable(answer.answer_text).rows;
+    }
+    return [];
+  }, [answer]);
+
+  const effectiveColumns = React.useMemo(() => {
+    if (answer.columns && answer.columns.length > 0) {
+      return answer.columns;
+    }
+    if (effectiveRows.length > 0) {
+      const parsed = parseMarkdownTable(answer.answer_text || "");
+      if (parsed.columns.length > 0) return parsed.columns;
+      return Object.keys(effectiveRows[0]);
+    }
+    return [];
+  }, [answer, effectiveRows]);
+
+  const disambiguatedColumns = React.useMemo(() => {
+    const rawCols =
+      effectiveColumns.length > 0
+        ? effectiveColumns
+        : effectiveRows.length > 0
+        ? Object.keys(effectiveRows[0])
+        : [];
+    if (rawCols.length === 0) return [];
+
+    const counts: Record<string, number> = {};
+    return rawCols.map((col, idx) => {
+      counts[col] = (counts[col] || 0) + 1;
+      const displayTitle = formatColumnTitle(col, counts[col]);
+      const colLower = col.toLowerCase();
+      let colWidth = 150;
+      let align: "left" | "center" | "right" = "left";
+
+      if (colLower === "id" || colLower.endsWith("_id")) {
+        colWidth = 75;
+        align = "center";
+      } else if (colLower.includes("status") || colLower.includes("rating") || colLower.includes("gender")) {
+        colWidth = 110;
+        align = "center";
+      } else if (colLower.includes("date") || colLower.includes("time") || colLower.includes("dob")) {
+        colWidth = 120;
+        align = "center";
+      } else if (
+        colLower.includes("salary") ||
+        colLower.includes("amount") ||
+        colLower.includes("expense") ||
+        colLower.includes("cost") ||
+        colLower.includes("budget") ||
+        colLower.includes("total")
+      ) {
+        colWidth = 125;
+        align = "right";
+      } else if (colLower.includes("email")) {
+        colWidth = 190;
+      } else if (colLower.includes("phone") || colLower.includes("mobile")) {
+        colWidth = 135;
+      } else if (
+        colLower.includes("address") ||
+        colLower.includes("location") ||
+        colLower.includes("description") ||
+        colLower.includes("notes") ||
+        colLower.includes("comment") ||
+        colLower.includes("reason")
+      ) {
+        colWidth = 450;
+      } else if (
+        colLower.includes("name") ||
+        colLower.includes("title") ||
+        colLower.includes("department") ||
+        colLower.includes("city")
+      ) {
+        colWidth = 160;
+      }
+
+      const fallbackKey = `${colLower.replace(/\s+/g, "_")}_${idx}`;
+      const directKey = col;
+      const isLongTextCol =
+        colLower.includes("description") ||
+        colLower.includes("notes") ||
+        colLower.includes("comment") ||
+        colLower.includes("reason") ||
+        colLower.includes("address") ||
+        colLower.includes("body");
+
+      return {
+        title: displayTitle,
+        key: `${col}_${idx}`,
+        width: colWidth,
+        align,
+        ellipsis: !isLongTextCol,
+        sorter: (a: any, b: any) => {
+          const valA = a[fallbackKey] !== undefined ? a[fallbackKey] : a[directKey] !== undefined ? a[directKey] : "";
+          const valB = b[fallbackKey] !== undefined ? b[fallbackKey] : b[directKey] !== undefined ? b[directKey] : "";
+          if (typeof valA === "number" && typeof valB === "number") return valA - valB;
+          return String(valA ?? "").localeCompare(String(valB ?? ""));
+        },
+        render: (_: any, record: any) => {
+          const val =
+            record[fallbackKey] !== undefined ? record[fallbackKey] : record[directKey] !== undefined ? record[directKey] : null;
+          if (val === null || val === undefined || val === "" || val === "-") {
+            return <span className="text-gray-400 italic text-xs">NULL</span>;
+          }
+          const strVal = String(val);
+          const lower = strVal.toLowerCase();
+          if (
+            lower === "approved" ||
+            lower === "active" ||
+            lower === "completed" ||
+            lower === "verified" ||
+            lower === "present"
+          ) {
+            return (
+              <Tag color="green" style={{ borderRadius: 4, margin: 0, fontSize: 11 }}>
+                {strVal.toUpperCase()}
+              </Tag>
+            );
+          }
+          if (
+            lower === "rejected" ||
+            lower === "failed" ||
+            lower === "inactive" ||
+            lower === "cancelled" ||
+            lower === "absent" ||
+            lower === "expired"
+          ) {
+            return (
+              <Tag color="red" style={{ borderRadius: 4, margin: 0, fontSize: 11 }}>
+                {strVal.toUpperCase()}
+              </Tag>
+            );
+          }
+          if (
+            lower === "pending" ||
+            lower === "in_progress" ||
+            lower === "configured" ||
+            lower === "half_day" ||
+            lower === "new"
+          ) {
+            return (
+              <Tag color="orange" style={{ borderRadius: 4, margin: 0, fontSize: 11 }}>
+                {strVal.toUpperCase()}
+              </Tag>
+            );
+          }
+          if (lower.includes("@") && lower.includes(".")) {
+            return (
+              <Tooltip title={strVal}>
+                <a href={`mailto:${strVal}`} className="text-teal-400 hover:underline truncate block font-mono text-xs">
+                  {strVal}
+                </a>
+              </Tooltip>
+            );
+          }
+
+          const cellKey = `${record.key ?? idx}_${col}`;
+          const isExpanded = !!expandedCellKeys[cellKey];
+          const isLongContent = strVal.length > 45 || strVal.includes("\n");
+
+          if (isLongTextCol || isLongContent) {
+            return (
+              <div className="text-xs font-sans leading-relaxed text-[var(--app-text)] py-1 group/cell">
+                <div
+                  className="custom-scrollbar"
+                  style={{
+                    display: isExpanded ? "block" : "-webkit-box",
+                    WebkitLineClamp: isExpanded ? "unset" : isLongTextCol ? 3 : 2,
+                    WebkitBoxOrient: "vertical",
+                    overflowY: isExpanded ? "auto" : "hidden",
+                    textOverflow: isExpanded ? "unset" : "ellipsis",
+                    whiteSpace: isExpanded ? "pre-wrap" : "normal",
+                    wordBreak: "break-word",
+                    lineHeight: "1.55",
+                    maxHeight: isExpanded ? "260px" : isLongTextCol ? "4.6em" : "3.2em",
+                  }}
+                >
+                  {strVal}
+                </div>
+                {isLongContent && (
+                  <div className="flex items-center gap-2 mt-1.5 pt-1 border-t border-[var(--app-border)]/40">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setExpandedCellKeys((prev) => ({ ...prev, [cellKey]: !prev[cellKey] }));
+                      }}
+                      className="text-[11px] font-medium text-teal-600 dark:text-teal-400 hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      {isExpanded ? "Show Less" : "Expand"}
+                    </button>
+                    <span className="text-[10px] text-gray-400">•</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onOpenDetailModal({
+                          title: `${displayTitle}: ${record.subject || record.title || record.name || ""}`,
+                          content: strVal,
+                        });
+                      }}
+                      className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
+                    >
+                      <EyeOutlined style={{ fontSize: 10 }} />
+                      Full Modal
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          }
+
+          return (
+            <span
+              className="text-xs font-sans truncate block cursor-pointer hover:text-teal-500"
+              onClick={() => {
+                if (strVal.length > 25) {
+                  onOpenDetailModal({
+                    title: `${displayTitle}: ${record.subject || record.title || record.name || ""}`,
+                    content: strVal,
+                  });
+                }
+              }}
+              title={strVal.length > 25 ? "Click to view full text" : undefined}
+            >
+              {strVal}
+            </span>
+          );
+        },
+      };
+    });
+  }, [effectiveColumns, effectiveRows, expandedCellKeys, onOpenDetailModal]);
+
+  const filteredEvidenceRows = React.useMemo(() => {
+    if (effectiveRows.length === 0) return [];
+    if (!tableFilter.trim()) return effectiveRows;
+    const q = tableFilter.toLowerCase();
+    return effectiveRows.filter((row: any) =>
+      Object.values(row).some((val) => String(val || "").toLowerCase().includes(q))
+    );
+  }, [effectiveRows, tableFilter]);
+
+  const { parsedCleanHtml, parsedProvHtml, parsedRawProv } = React.useMemo(() => {
+    if (!answer.answer_text) return { parsedCleanHtml: "", parsedProvHtml: "", parsedRawProv: "" };
+    const markedObj = marked as any;
+    const render = (t: string) => {
+      try {
+        return typeof markedObj === "function" ? markedObj(t) : markedObj.parse(t);
+      } catch {
+        return t;
+      }
+    };
+    let txt = answer.answer_text;
+    const provMarkerRegex = /(?:###?\s*📋?\s*Data Source & Provenance|📋\s*Data Source & Provenance)/i;
+    const match = txt.match(provMarkerRegex);
+    let prov = "";
+    if (match && match.index !== undefined) {
+      prov = txt.slice(match.index).trim();
+      txt = txt.slice(0, match.index).trim();
+    }
+    return {
+      parsedCleanHtml: render(txt),
+      parsedProvHtml: render(prov),
+      parsedRawProv: prov,
+    };
+  }, [answer.answer_text]);
+
+  const { provenanceHtml, rawProvenanceText, summaryMarkdownHtml } = React.useMemo(() => {
+    if (!answer.answer_text) {
+      return { provenanceHtml: "", rawProvenanceText: "", summaryMarkdownHtml: "" };
+    }
+    const markedObj = marked as any;
+    const renderMd = (txt: string) => {
+      if (!txt.trim()) return "";
+      try {
+        return typeof markedObj === "function" ? markedObj(txt) : markedObj.parse(txt);
+      } catch {
+        return txt;
+      }
+    };
+
+    const text = answer.answer_text;
+    const lines = text.split("\n");
+    let tableStart = -1;
+    let tableEnd = -1;
+
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+        if (tableStart === -1) tableStart = i;
+        tableEnd = i;
+      }
+    }
+
+    let intro = tableStart === -1 ? text.trim() : lines.slice(0, tableStart).join("\n").trim();
+    let summary = tableStart === -1 ? "" : lines.slice(tableEnd + 1).join("\n").trim();
+
+    let provText = "";
+    const provMarkerRegex = /(?:###?\s*📋?\s*Data Source & Provenance|📋\s*Data Source & Provenance)/i;
+    const matchIntro = intro.match(provMarkerRegex);
+    const matchSummary = summary.match(provMarkerRegex);
+
+    if (matchIntro && matchIntro.index !== undefined) {
+      provText = intro.slice(matchIntro.index).trim();
+      intro = intro.slice(0, matchIntro.index).trim();
+    } else if (matchSummary && matchSummary.index !== undefined) {
+      provText = summary.slice(matchSummary.index).trim();
+      summary = summary.slice(0, matchSummary.index).trim();
+    }
+
+    return {
+      provenanceHtml: renderMd(provText),
+      rawProvenanceText: provText,
+      summaryMarkdownHtml: renderMd(summary),
+    };
+  }, [answer.answer_text]);
+
+  const isTabularAnswer = React.useMemo(() => {
+    const text = (answer.answer_text || "").trim();
+    return effectiveRows.length > 0 || (text.startsWith("|") && text.includes("---"));
+  }, [answer.answer_text, effectiveRows]);
+
+  const hasChartView = Boolean(
+    visualization && (visualization.status === "ready" || visualization.visualization_kind === "KPI")
+  );
+  const effectiveAnswerViewMode: "formatted" | "chart" | "raw" =
+    answerViewMode === "chart" && !hasChartView
+      ? effectiveRows.length > 0
+        ? "formatted"
+        : "raw"
+      : answerViewMode;
+
+  const executionTimeMs =
+    answer.pipeline_trace?.execution?.execution_time_ms ??
+    answer.execution_time_ms ??
+    answer.generation_metadata?.execution_time_ms ??
+    answer.generation_metadata?.latency_ms ??
+    null;
+
+  const hasStreamEvents = Boolean(turn.streamEvents && turn.streamEvents.length > 0);
+  const hasProvenance = Boolean(
+    parsedRawProv ||
+      rawProvenanceText ||
+      selectedKb ||
+      (answer.source_columns && answer.source_columns.length > 0) ||
+      answer.generation_metadata?.sql
+  );
+
+  const handleExportCSV = () => {
+    if (effectiveRows.length === 0) {
+      toast.error("No tabular records available to export.");
+      return;
+    }
+
+    const cols = effectiveColumns.length > 0 ? effectiveColumns : Object.keys(effectiveRows[0]);
+    const headerRow = cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(",");
+    const dataRows = effectiveRows.map((r: any) =>
+      cols
+        .map((c: string, idx: number) => {
+          const colLower = c.toLowerCase().replace(/\s+/g, "_");
+          const fallbackKey = `${colLower}_${idx}`;
+          const val = r[c] !== undefined ? r[c] : r[fallbackKey] !== undefined ? r[fallbackKey] : "";
+          if (val === null || val === undefined) return '""';
+          return `"${String(val).replace(/"/g, '""')}"`;
+        })
+        .join(",")
+    );
+
+    const csvContent = "\uFEFF" + [headerRow, ...dataRows].join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `query_result_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "_")}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    toast.success(`Exported ${effectiveRows.length} records as CSV.`);
+  };
+
+  const handleCopyAnswer = () => {
+    navigator.clipboard.writeText(answer.answer_text || "");
+    setCopiedAnswer(true);
+    toast.success("Answer copied to clipboard!");
+    setTimeout(() => setCopiedAnswer(false), 2000);
+  };
+
+  const handleCopyQuestion = () => {
+    navigator.clipboard.writeText(turn.question || "");
+    setCopiedQuestion(true);
+    toast.success("Question copied to clipboard!");
+    setTimeout(() => setCopiedQuestion(false), 2000);
+  };
+
+  const handleSwitchChartType = async (chartType: ChartType) => {
+    if (chartSwitching || !selectedKb || !visualization?.visualization_result_id) {
+      return;
+    }
+
+    setChartSwitching(true);
+    setPendingChartType(chartType);
+    setChartSwitchError(null);
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/visualization/switch`, {
+        method: "POST",
+        headers: getTurnAuthHeaders(),
+        body: JSON.stringify({
+          resultId: visualization.visualization_result_id,
+          chartType,
+        }),
+      });
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const errMsg =
+          data?.detail ||
+          (res.status === 404
+            ? "Chart switching session expired. Re-run the query to switch chart types."
+            : res.status === 503
+            ? "Chart cache is temporarily unavailable. Please try again later."
+            : "Failed to switch chart type.");
+        setChartSwitchError(errMsg);
+        if (res.status === 404) {
+          onUpdateVisualization(turn.id, visualization ? { ...visualization, visualization_result_id: null } : null);
+        }
+        toast.error(errMsg);
+        return;
+      }
+
+      onUpdateVisualization(turn.id, data as VisualizationResponse);
+    } catch {
+      const msg = "Network error while switching chart type.";
+      setChartSwitchError(msg);
+      toast.error(msg);
+    } finally {
+      setChartSwitching(false);
+      setPendingChartType(null);
+    }
+  };
+
+  const renderSourcePopover = (extraClassName = "") => {
+    if (!hasProvenance) return null;
+    const provContentHtml = provenanceHtml || parsedProvHtml;
+    const hasMarkdownProv = Boolean(rawProvenanceText || parsedRawProv);
+
+    return (
+      <Popover
+        trigger="click"
+        placement="bottomLeft"
+        overlayClassName="source-provenance-popover"
+        content={
+          <div style={{ maxWidth: 460, maxHeight: 360, overflowY: "auto" }} className="p-1">
+            <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-200 dark:border-gray-700">
+              <span className="font-semibold text-xs text-teal-600 dark:text-teal-400 flex items-center gap-1.5">
+                <DatabaseOutlined /> Data Source &amp; Provenance
+              </span>
+            </div>
+            {hasMarkdownProv ? (
+              <div
+                className="grounded-markdown-container text-xs text-[var(--app-text)] font-sans leading-relaxed"
+                dangerouslySetInnerHTML={{ __html: provContentHtml }}
+              />
+            ) : (
+              <div className="text-xs text-[var(--app-text)] space-y-2">
+                {selectedKb && (
+                  <div>
+                    <span className="font-semibold">Database:</span> {selectedKb.name} ({selectedKb.database_type})
+                  </div>
+                )}
+                {answer.source_columns && answer.source_columns.length > 0 && (
+                  <div>
+                    <span className="font-semibold">Columns:</span> {answer.source_columns.join(", ")}
+                  </div>
+                )}
+                {answer.generation_metadata?.sql && (
+                  <div>
+                    <span className="font-semibold">SQL:</span>
+                    <pre className="mt-1 p-2 rounded bg-slate-100 dark:bg-slate-800 text-[11px] overflow-x-auto whitespace-pre-wrap">
+                      {String(answer.generation_metadata.sql)}
+                    </pre>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        }
+      >
+        <button
+          type="button"
+          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-xs font-medium cursor-pointer transition-all shadow-sm align-middle ${extraClassName}`}
+          style={{
+            backgroundColor: "var(--app-surface, #ffffff)",
+            borderColor: "var(--app-border, #cbd5e1)",
+            color: "var(--app-text, #334155)",
+          }}
+          title="Click to view Data Source & Provenance"
+        >
+          <span
+            style={{
+              width: 14,
+              height: 14,
+              borderRadius: "50%",
+              backgroundColor: "#0d9488",
+              color: "#ffffff",
+              display: "inline-flex",
+              alignItems: "center",
+              justifyContent: "center",
+              fontSize: 8,
+              fontWeight: 700,
+            }}
+          >
+            <DatabaseOutlined style={{ fontSize: 7 }} />
+          </span>
+          <span>Source</span>
+          <DownOutlined style={{ fontSize: 9, opacity: 0.7 }} />
+        </button>
+      </Popover>
+    );
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* User Message Bubble (Always visible for every turn) */}
+      <div className="flex items-start justify-end gap-2.5 group/usermsg">
+        <div className="flex flex-col items-end gap-1 max-w-2xl min-w-0">
+          <div className="flex items-center gap-2 px-1">
+            {turn.time && <span className="text-[11px] text-slate-400">{turn.time}</span>}
+          </div>
+          <div className="bg-teal-600 text-white px-4 py-2.5 rounded-2xl rounded-tr-sm text-sm font-medium shadow-sm break-words whitespace-pre-wrap">
+            {turn.question}
+          </div>
+          <div className="flex items-center gap-1 opacity-0 group-hover/usermsg:opacity-100 transition-opacity px-1">
+            <Tooltip title={copiedQuestion ? "Copied!" : "Copy question"}>
+              <button
+                type="button"
+                onClick={handleCopyQuestion}
+                className="text-[11px] text-slate-400 hover:text-slate-700 px-1.5 py-0.5 rounded hover:bg-slate-100 cursor-pointer flex items-center gap-1"
+              >
+                <CopyOutlined style={{ fontSize: 11 }} />
+                <span>{copiedQuestion ? "Copied" : "Copy"}</span>
+              </button>
+            </Tooltip>
+            {onReRunQuery && (
+              <Tooltip title="Re-run this question">
+                <button
+                  type="button"
+                  onClick={() => onReRunQuery(turn.question)}
+                  className="text-[11px] text-slate-400 hover:text-teal-700 px-1.5 py-0.5 rounded hover:bg-teal-50 cursor-pointer flex items-center gap-1"
+                >
+                  <SyncOutlined style={{ fontSize: 11 }} />
+                  <span>Re-run</span>
+                </button>
+              </Tooltip>
+            )}
+          </div>
+        </div>
+        <div
+          className="w-8 h-8 rounded-full bg-gradient-to-br from-[#0fb5a1] to-[#0a8576] text-white font-bold text-xs flex items-center justify-center shrink-0 mt-4 shadow-sm"
+          title={userInitials}
+        >
+          {userInitials}
+        </div>
+      </div>
+
+      {/* Collapsible Pipeline Steps (only when live stream events exist for this turn and user toggled ✓ Processed) */}
+      {hasStreamEvents && showProcessedPipeline && (
+        <div className="pl-10">
+          <DatabasePipelineProgress
+            forceShow={true}
+            events={turn.streamEvents!}
+            isStreaming={false}
+            onCancel={() => {}}
+          />
+        </div>
+      )}
+
+      {/* Assistant Result Card */}
+      <div className="flex items-start gap-2.5">
+        <div className="w-8 h-8 rounded-full bg-teal-50 border border-teal-200 text-teal-700 font-bold text-xs flex items-center justify-center shrink-0 mt-4">
+          G
+        </div>
+        <div className="flex-1 min-w-0 flex flex-col gap-1">
+          {(turn.time || executionTimeMs !== null) && (
+            <div className="px-1 flex items-center gap-1.5 text-[11px] text-slate-400">
+              {turn.time && <span>{turn.time}</span>}
+              {turn.time && executionTimeMs !== null && <span>•</span>}
+              {executionTimeMs !== null && <span>Answered in {(Number(executionTimeMs) / 1000).toFixed(2)}s</span>}
+            </div>
+          )}
+
+          <Card
+            style={{
+              background: "var(--app-surface)",
+              borderColor: "var(--app-border)",
+              borderRadius: 16,
+              boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05)",
+            }}
+            styles={{ body: { padding: 20 } }}
+          >
+            {/* Executive Header: Status Badges & Action Toolbar */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--app-border)] pb-3.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <Tag
+                  color={(answer.grounding_status || "VERIFIED").includes("VERIFIED") ? "green" : "cyan"}
+                  icon={<CheckCircleOutlined />}
+                  style={{ padding: "3px 8px", borderRadius: 10, fontWeight: 600 }}
+                >
+                  {(answer.grounding_status || "VERIFIED").replace("GroundingStatus.", "").replace("_", " ")}
+                </Tag>
+                {(answer.row_count !== undefined || effectiveRows.length > 0) && (
+                  <Tag color="geekblue" style={{ padding: "3px 8px", borderRadius: 10 }}>
+                    {answer.row_count ?? effectiveRows.length}{" "}
+                    {(answer.row_count ?? effectiveRows.length) === 1 ? "Record" : "Records"}
+                  </Tag>
+                )}
+                {executionTimeMs !== null && executionTimeMs !== undefined && (
+                  <Tag color="default" style={{ padding: "3px 8px", borderRadius: 10 }}>
+                    ⚡ {Number(executionTimeMs).toFixed(1)} ms
+                  </Tag>
+                )}
+              </div>
+
+              <div className="shrink-0 flex items-center gap-2 flex-wrap">
+                {hasStreamEvents && (
+                  <Tooltip title="Click to show or hide pipeline steps">
+                    <Button
+                      size="small"
+                      onClick={() => setShowProcessedPipeline((prev) => !prev)}
+                      style={{
+                        borderRadius: 6,
+                        fontWeight: 600,
+                        color: showProcessedPipeline ? "#ffffff" : "#0f766e",
+                        borderColor: "#0d9488",
+                        backgroundColor: showProcessedPipeline ? "#0d9488" : "#f0fdfa",
+                      }}
+                    >
+                      ✓ Processed
+                    </Button>
+                  </Tooltip>
+                )}
+                <Tooltip title="Copy full response text to clipboard">
+                  <Button icon={<CopyOutlined />} onClick={handleCopyAnswer} size="small">
+                    {copiedAnswer ? "Copied!" : "Copy Answer"}
+                  </Button>
+                </Tooltip>
+                {effectiveRows.length > 0 && (
+                  <Tooltip title="Export records as CSV spreadsheet">
+                    <Button icon={<DownloadOutlined />} onClick={handleExportCSV} size="small">
+                      Export CSV
+                    </Button>
+                  </Tooltip>
+                )}
+                <Button icon={<EyeOutlined />} onClick={() => onInspectTrace(turn)} size="small">
+                  Inspect Trace
+                </Button>
+              </div>
+            </div>
+
+            {/* Query Execution Notices */}
+            {answer.warnings && answer.warnings.length > 0 && (
+              <div className="mt-4">
+                <Alert
+                  type="warning"
+                  showIcon
+                  title="Query Execution Notices"
+                  description={
+                    <ul className="list-disc pl-4 text-xs mt-1">
+                      {answer.warnings.map((w, i) => (
+                        <li key={i}>{w}</li>
+                      ))}
+                    </ul>
+                  }
+                />
+              </div>
+            )}
+
+            {/* Main Content Area */}
+            {(isTabularAnswer && effectiveRows.length > 0) || hasChartView || isVisualizationLoading ? (
+              <div className="mt-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-3">
+                  <div className="flex items-center gap-2">
+                    <Text strong style={{ fontSize: 15, color: "var(--app-text)" }}>
+                      Relational Result Set ({answer.row_count ?? effectiveRows.length}{" "}
+                      {(answer.row_count ?? effectiveRows.length) === 1 ? "Record" : "Records"})
+                    </Text>
+                    {answer.truncated && <Tag color="orange">Truncated to Safe Limit</Tag>}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    {effectiveAnswerViewMode === "formatted" && effectiveRows.length > 0 && (
+                      <Input
+                        size="small"
+                        prefix={<SearchOutlined style={{ color: "#8c8c8c" }} />}
+                        placeholder="Filter records..."
+                        value={tableFilter}
+                        onChange={(e) => setTableFilter(e.target.value)}
+                        allowClear
+                        style={{ width: 220 }}
+                      />
+                    )}
+                    <Radio.Group
+                      size="small"
+                      value={effectiveAnswerViewMode}
+                      onChange={(e) => setAnswerViewMode(e.target.value)}
+                    >
+                      {effectiveRows.length > 0 && <Radio.Button value="formatted">Table View</Radio.Button>}
+                      {hasChartView ? (
+                        <Radio.Button value="chart">
+                          <span className="inline-flex items-center gap-1">
+                            <BarChartOutlined /> Chart View
+                          </span>
+                        </Radio.Button>
+                      ) : isVisualizationLoading ? (
+                        <Radio.Button value="chart" disabled title="Preparing chart visualization...">
+                          <span className="inline-flex items-center gap-1.5 text-teal-600">
+                            <LoadingOutlined spin /> Chart View
+                          </span>
+                        </Radio.Button>
+                      ) : null}
+                      <Radio.Button value="raw">
+                        <span className="inline-flex items-center">Raw Markdown</span>
+                      </Radio.Button>
+                    </Radio.Group>
+                  </div>
+                </div>
+
+                {effectiveAnswerViewMode === "formatted" ? (
+                  <div className="space-y-4">
+                    <div className="w-full overflow-hidden rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)]">
+                      <Table
+                        className="database-evidence-table"
+                        size="small"
+                        bordered
+                        dataSource={filteredEvidenceRows.map((r, i) => ({ ...r, key: i }))}
+                        columns={disambiguatedColumns}
+                        pagination={{
+                          defaultPageSize: 10,
+                          pageSizeOptions: ["10", "25", "50", "100"],
+                          showSizeChanger: true,
+                          showTotal: (total, range) => `Showing ${range[0]}-${range[1]} of ${total} records`,
+                        }}
+                        scroll={{ x: "max-content", y: 460 }}
+                        style={{ background: "var(--app-surface)" }}
+                      />
+                    </div>
+                    {summaryMarkdownHtml && (
+                      <div className="p-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-sm text-[var(--app-text)] mt-3">
+                        <div
+                          className="grounded-markdown-container"
+                          dangerouslySetInnerHTML={{ __html: summaryMarkdownHtml }}
+                        />
+                      </div>
+                    )}
+                    {hasProvenance && <div className="mt-2">{renderSourcePopover()}</div>}
+                  </div>
+                ) : effectiveAnswerViewMode === "chart" ? (
+                  <div>
+                    <DatabaseChartView
+                      visualization={visualization}
+                      switching={chartSwitching}
+                      pendingChartType={pendingChartType}
+                      switchError={chartSwitchError}
+                      onDismissSwitchError={() => setChartSwitchError(null)}
+                      onSwitchChartType={handleSwitchChartType}
+                    />
+                    {hasProvenance && <div className="mt-3">{renderSourcePopover()}</div>}
+                  </div>
+                ) : (
+                  <div>
+                    <div
+                      className="text-sm text-slate-700 whitespace-pre-wrap leading-relaxed"
+                      dangerouslySetInnerHTML={{
+                        __html: (answer.answer_text || "")
+                          .replace(/###\s*📋\s*Data Source & Provenance[\s\S]*$/i, "")
+                          .trim()
+                          .replace(/&/g, "&amp;")
+                          .replace(/</g, "&lt;")
+                          .replace(/>/g, "&gt;")
+                          .replace(/^### (.*)$/gm, '<strong class="block text-slate-900 mt-3 mb-1">$1</strong>')
+                          .replace(/\*\*(.*?)\*\*/g, '<strong class="text-slate-900">$1</strong>')
+                          .replace(
+                            /`([^`]+)`/g,
+                            '<code class="px-1.5 py-0.5 rounded bg-slate-100 text-teal-800 text-xs">$1</code>'
+                          ),
+                      }}
+                    />
+                    {hasProvenance && <div className="mt-3">{renderSourcePopover()}</div>}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="mt-4 p-5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] overflow-x-auto max-w-full custom-scrollbar">
+                <div
+                  className="grounded-markdown-container max-w-full inline"
+                  dangerouslySetInnerHTML={{ __html: parsedCleanHtml }}
+                />
+                {renderSourcePopover("ml-2")}
+              </div>
+            )}
+          </Card>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface DatabaseChatSidebarProps {
+  groupedChatSessions: Array<{
+    bucket: "Today" | "Yesterday" | "Previous 7 Days" | "Older";
+    items: DBChatSession[];
+  }>;
+  totalSessionsCount: number;
+  activeChatSessionId: string | null;
+  editingSessionId: string | null;
+  editingSessionTitle: string;
+  renamingSessionId: string | null;
+  onStartNewChat: () => void;
+  onLoadSession: (sessionId: string) => void;
+  onStartRename: (session: DBChatSession) => void;
+  onChangeEditingTitle: (title: string) => void;
+  onSubmitRename: (sessionId: string, title: string) => void;
+  onCancelRename: () => void;
+  onDeleteSession: (e: React.MouseEvent, sessionId: string) => void;
+}
+
+const DatabaseChatSidebar: React.FC<DatabaseChatSidebarProps> = ({
+  groupedChatSessions,
+  totalSessionsCount,
+  activeChatSessionId,
+  editingSessionId,
+  editingSessionTitle,
+  renamingSessionId,
+  onStartNewChat,
+  onLoadSession,
+  onStartRename,
+  onChangeEditingTitle,
+  onSubmitRename,
+  onCancelRename,
+  onDeleteSession,
+}) => (
+  <div className="w-full h-full flex flex-col bg-white overflow-hidden p-3.5">
+    <button
+      type="button"
+      onClick={onStartNewChat}
+      style={{
+        width: "100%",
+        padding: "10px 14px",
+        borderRadius: 10,
+        border: "1px solid #0d9488",
+        background: "#ecfdf5",
+        color: "#0f766e",
+        fontSize: 13,
+        fontWeight: 600,
+        cursor: "pointer",
+        textAlign: "left",
+        marginBottom: 14,
+        display: "flex",
+        alignItems: "center",
+        gap: 8,
+      }}
+      className="hover:bg-teal-100 transition-colors shrink-0"
+    >
+      <EditOutlined />
+      <span>+ New Query</span>
+    </button>
+
+    <div className="px-2 py-1.5 flex items-center justify-between shrink-0">
+      <span className="text-[10px] font-extrabold uppercase tracking-widest text-slate-400">
+        Chats
+      </span>
+      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
+        {totalSessionsCount} {totalSessionsCount === 1 ? "session" : "sessions"}
+      </span>
+    </div>
+
+    <div className="flex-1 overflow-y-auto flex flex-col gap-3 pr-1 custom-scrollbar">
+      {totalSessionsCount === 0 ? (
+        <div className="py-10 text-center">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+            No saved chats yet
+          </div>
+          <div className="text-[11px] text-slate-400 mt-1">
+            Ask a question to start a session.
+          </div>
+        </div>
+      ) : (
+        groupedChatSessions.map(({ bucket, items }) => (
+          <div key={bucket} className="flex flex-col gap-1">
+            <div className="px-2 pt-1 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              {bucket}
+            </div>
+            {items.map((sess) => {
+              const isActive = activeChatSessionId === sess.id;
+              const isEditing = editingSessionId === sess.id;
+              const relTime = formatRelativeTime(
+                sess.last_message_at || sess.updated_at || sess.created_at
+              );
+              const msgCount = sess.message_count ?? 0;
+
+              return (
+                <div
+                  key={sess.id}
+                  onClick={() => {
+                    if (!isEditing) {
+                      onLoadSession(sess.id);
+                    }
+                  }}
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    border: isActive ? "1px solid #99f6e4" : "1px solid transparent",
+                    background: isActive ? "#f0fdfa" : "transparent",
+                    cursor: isEditing ? "default" : "pointer",
+                  }}
+                  className="hover:bg-slate-50 transition-colors group flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <MessageOutlined
+                      style={{
+                        fontSize: 13,
+                        marginTop: 3,
+                        color: isActive ? "#0d9488" : "#94a3b8",
+                        flexShrink: 0,
+                      }}
+                    />
+                    <div className="min-w-0 flex-1">
+                      {isEditing ? (
+                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                          <Input
+                            size="small"
+                            autoFocus
+                            value={editingSessionTitle}
+                            onChange={(e) => onChangeEditingTitle(e.target.value)}
+                            onPressEnter={() => onSubmitRename(sess.id, editingSessionTitle)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") {
+                                onCancelRename();
+                              }
+                            }}
+                            onBlur={() => onSubmitRename(sess.id, editingSessionTitle)}
+                            style={{ fontSize: 12 }}
+                          />
+                        </div>
+                      ) : (
+                        <>
+                          <div
+                            className={`text-xs truncate ${
+                              isActive ? "font-bold text-teal-900" : "font-medium text-slate-700"
+                            }`}
+                            title={sess.title}
+                          >
+                            {sess.title || "New Query"}
+                          </div>
+                          <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mt-0.5">
+                            <span>
+                              {msgCount} {msgCount === 1 ? "turn" : "turns"}
+                            </span>
+                            {relTime && (
+                              <>
+                                <span>•</span>
+                                <span>{relTime}</span>
+                              </>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {!isEditing && (
+                    <div className="flex items-center gap-0.5 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+                      <Tooltip title="Rename session">
+                        <button
+                          type="button"
+                          disabled={renamingSessionId === sess.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onStartRename(sess);
+                          }}
+                          className="p-1 rounded text-slate-400 hover:text-teal-600 hover:bg-teal-50 cursor-pointer border-0 bg-transparent"
+                        >
+                          <EditOutlined style={{ fontSize: 11 }} />
+                        </button>
+                      </Tooltip>
+                      <Tooltip title="Delete session">
+                        <button
+                          type="button"
+                          onClick={(e) => onDeleteSession(e, sess.id)}
+                          className="p-1 rounded text-slate-400 hover:text-red-500 hover:bg-red-50 cursor-pointer border-0 bg-transparent"
+                        >
+                          <DeleteOutlined style={{ fontSize: 11 }} />
+                        </button>
+                      </Tooltip>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ))
+      )}
+    </div>
+  </div>
+);
 
 interface OperationalMetrics {
   counts: {
@@ -431,7 +1600,370 @@ interface PipelineProgressState {
 export default function DatabaseKnowledgePage() {
   const [kbList, setKbList] = useState<DBKnowledgebase[]>([]);
   const [loading, setLoading] = useState(false);
+  const pathname = usePathname();
+  const router = useRouter();
+  const { data: session } = useSession();
+  const [userName, setUserName] = useState("User");
+
+  useEffect(() => {
+    const storedName = typeof window !== "undefined" ? localStorage.getItem("userName") : null;
+    if (storedName) {
+      setUserName(storedName);
+    } else if (session?.user?.name) {
+      setUserName(session.user.name);
+    }
+  }, [session]);
   const [selectedKb, setSelectedKb] = useState<DBKnowledgebase | null>(null);
+  const [workspaceOpen, setWorkspaceOpen] = useState<boolean>(() => Boolean(pathname?.endsWith("/chat")));
+  const [recentQueries, setRecentQueries] = useState<string[]>([]);
+  const [chatTurns, setChatTurns] = useState<DBChatTurn[]>([]);
+  const [activePendingQuery, setActivePendingQuery] = useState<string | null>(null);
+  const [activeTraceTurn, setActiveTraceTurn] = useState<DBChatTurn | null>(null);
+  const [chatSessions, setChatSessions] = useState<DBChatSession[]>([]);
+  const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(null);
+  const [sessionLoading, setSessionLoading] = useState(false);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingSessionTitle, setEditingSessionTitle] = useState("");
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+
+  // Query Agent State (declared above session lifecycle callbacks)
+  const [userQuery, setUserQuery] = useState("");
+  const [queryLoading, setQueryLoading] = useState(false);
+  const [isChartEnabled, setIsChartEnabled] = useState<boolean>(true);
+  const [visualizationLoading, setVisualizationLoading] = useState<boolean>(false);
+  const [detailModalData, setDetailModalData] = useState<{ title: string; content: string } | null>(null);
+  const [observabilityOpen, setObservabilityOpen] = useState(false);
+  const [streamEvents, setStreamEvents] = useState<DatabaseStreamEvent[]>([]);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [isCancelled, setIsCancelled] = useState<boolean>(false);
+  const [disambiguationData, setDisambiguationData] = useState<{
+    message: string;
+    options: any[];
+    entity_type?: string;
+    candidate_tables?: any[];
+    all_tables?: string[];
+    table_aliases?: Record<string, string[]>;
+    matched_term?: string;
+    disambiguation_context?: { original_term?: string; table?: string; column?: string };
+  } | null>(null);
+  const [selectedTablesForExecution, setSelectedTablesForExecution] = useState<string[]>([]);
+  const [activeSelectedTables, setActiveSelectedTables] = useState<string[]>([]);
+  const [activeExecutionStrategy, setActiveExecutionStrategy] = useState<"separate" | "union" | undefined>(undefined);
+  const [activeResolvedEntities, setActiveResolvedEntities] = useState<any[]>([]);
+  const [multiTableStrategy, setMultiTableStrategy] = useState<"separate" | "union">("separate");
+  const [tableSearchFilter, setTableSearchFilter] = useState<string>("");
+  const [allDbTablesList, setAllDbTablesList] = useState<string[]>([]);
+
+  interface RephraseOption {
+    id: number;
+    title: string;
+    tag: string;
+    rephrased_query: string;
+    description: string;
+  }
+  const [rephraseOptions, setRephraseOptions] = useState<RephraseOption[]>([]);
+  const [rephraseLoading, setRephraseLoading] = useState<boolean>(false);
+  const [selectedOptionId, setSelectedOptionId] = useState<number | null>(null);
+  const [editableRephrasedQuery, setEditableRephrasedQuery] = useState<string>("");
+  const [rephrasePanelOpen, setRephrasePanelOpen] = useState<boolean>(false);
+  const [isRephraseEnabled, setIsRephraseEnabled] = useState<boolean>(false);
+  const [inspectedTrace, setInspectedTrace] = useState<any>(null);
+
+  const activeChatSessionIdRef = useRef<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeRunTurnIdRef = useRef<string | null>(null);
+  const pendingVizRef = useRef<VisualizationResponse | null>(null);
+  const activeStreamEventsRef = useRef<DatabaseStreamEvent[]>([]);
+  const pendingSessionSaveRef = useRef<Promise<void> | null>(null);
+  const workspaceEpochRef = useRef<number>(0);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const chatScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isAtBottomRef = useRef<boolean>(true);
+
+  const userInitials = React.useMemo(() => {
+    const trimmed = (userName || "User").trim();
+    if (!trimmed) return "U";
+    return trimmed
+      .split(/\s+/)
+      .map((n) => n[0])
+      .join("")
+      .toUpperCase()
+      .slice(0, 2);
+  }, [userName]);
+
+  const handleChatScroll = () => {
+    if (!chatScrollContainerRef.current) return;
+    const { scrollTop, scrollHeight, clientHeight } = chatScrollContainerRef.current;
+    isAtBottomRef.current = scrollHeight - scrollTop - clientHeight <= 120;
+  };
+
+  useEffect(() => {
+    activeChatSessionIdRef.current = activeChatSessionId;
+  }, [activeChatSessionId]);
+
+  const fetchChatSessions = useCallback(async (kbId: string) => {
+    try {
+      const token = getCookie(AUTH_COOKIE_KEY);
+      const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${kbId}/chat-sessions?limit=50&offset=0`, {
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.success && Array.isArray(data.sessions)) {
+        setChatSessions(data.sessions);
+      }
+    } catch {
+      // Ignore transient chat history fetch errors
+    }
+  }, []);
+
+  const resetActiveChatWorkspace = useCallback(() => {
+    workspaceEpochRef.current += 1;
+    pendingSessionSaveRef.current = null;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    activeRunTurnIdRef.current = null;
+    pendingVizRef.current = null;
+    activeStreamEventsRef.current = [];
+    setActiveChatSessionId(null);
+    activeChatSessionIdRef.current = null;
+    setChatTurns([]);
+    setRecentQueries([]);
+    setUserQuery("");
+    setActivePendingQuery(null);
+    setQueryLoading(false);
+    setVisualizationLoading(false);
+    setStreamEvents([]);
+    setStreamError(null);
+    setIsCancelled(false);
+    setDisambiguationData(null);
+    setActiveTraceTurn(null);
+    setInspectedTrace(null);
+    setObservabilityOpen(false);
+    setRephrasePanelOpen(false);
+    setRephraseOptions([]);
+    setSelectedTablesForExecution([]);
+    setActiveSelectedTables([]);
+    setActiveExecutionStrategy(undefined);
+    setActiveResolvedEntities([]);
+    setTableSearchFilter("");
+    setEditingSessionId(null);
+    setEditingSessionTitle("");
+    isAtBottomRef.current = true;
+  }, []);
+
+  useEffect(() => {
+    resetActiveChatWorkspace();
+    if (selectedKb?.id) {
+      fetchChatSessions(selectedKb.id);
+    } else {
+      setChatSessions([]);
+    }
+  }, [selectedKb?.id, fetchChatSessions, resetActiveChatWorkspace]);
+
+  const handleStartNewChat = () => {
+    resetActiveChatWorkspace();
+    setMobileSidebarOpen(false);
+  };
+
+  const handleLoadChatSession = async (sessionId: string) => {
+    if (!selectedKb?.id) return;
+    workspaceEpochRef.current += 1;
+    pendingSessionSaveRef.current = null;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    activeRunTurnIdRef.current = null;
+    pendingVizRef.current = null;
+    activeStreamEventsRef.current = [];
+    setQueryLoading(false);
+    setVisualizationLoading(false);
+    setStreamEvents([]);
+    setStreamError(null);
+    setIsCancelled(false);
+    setDisambiguationData(null);
+    setActivePendingQuery(null);
+    setActiveTraceTurn(null);
+    setRephrasePanelOpen(false);
+    setMobileSidebarOpen(false);
+    isAtBottomRef.current = true;
+    setSessionLoading(true);
+
+    try {
+      const token = getCookie(AUTH_COOKIE_KEY);
+      const res = await fetch(
+        `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/chat-sessions/${sessionId}`,
+        { headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) } }
+      );
+      if (!res.ok) {
+        toast.error("Failed to load chat session");
+        return;
+      }
+      const data = await res.json();
+      const rawTurns = Array.isArray(data?.turns)
+        ? data.turns
+        : Array.isArray(data?.messages)
+        ? data.messages
+        : [];
+      setActiveChatSessionId(sessionId);
+      activeChatSessionIdRef.current = sessionId;
+      setUserQuery("");
+
+      const mappedTurns: DBChatTurn[] = rawTurns.map((m: any, idx: number) => {
+        let parsedRows = Array.isArray(m.rows) ? m.rows : [];
+        let parsedCols = Array.isArray(m.columns) ? m.columns : [];
+        if (parsedRows.length === 0 && m.answer_text) {
+          const parsed = parseMarkdownTable(m.answer_text);
+          if (parsed.rows.length > 0) {
+            parsedRows = parsed.rows;
+            parsedCols = parsed.columns;
+          }
+        }
+        const genMeta =
+          m.generation_metadata && typeof m.generation_metadata === "object"
+            ? { ...m.generation_metadata }
+            : {};
+        if (m.sql_query && !genMeta.sql) {
+          genMeta.sql = m.sql_query;
+        }
+        const execTimeMs =
+          m.execution_time_ms ??
+          m.pipeline_trace?.execution?.execution_time_ms ??
+          genMeta.execution_time_ms ??
+          genMeta.latency_ms ??
+          null;
+
+        return {
+          id: m.id || `${sessionId}-${idx}`,
+          session_id: m.session_id || sessionId,
+          position: m.position ?? idx,
+          question: m.question || "",
+          answer: {
+            query_id: m.pipeline_trace?.query_id || m.id || "",
+            database_knowledgebase_id: selectedKb.id,
+            schema_version: m.pipeline_trace?.schema_version || "",
+            answer_text: m.answer_text || "",
+            answer_type: m.pipeline_trace?.synthesis?.answer_type || "NARRATIVE",
+            grounding_status: m.grounding_status || m.pipeline_trace?.synthesis?.grounding_status || "VERIFIED",
+            verification_status:
+              m.verification_status || m.pipeline_trace?.synthesis?.verification_status || "PASSED",
+            source_columns: parsedCols,
+            row_count: m.row_count ?? parsedRows.length,
+            truncated: Boolean(m.pipeline_trace?.execution?.truncated),
+            warnings: Array.isArray(m.warnings) ? m.warnings : [],
+            generation_metadata: genMeta,
+            rows: parsedRows,
+            columns: parsedCols,
+            pipeline_trace: m.pipeline_trace || undefined,
+            visualization: m.visualization || null,
+            execution_time_ms: execTimeMs,
+          },
+          visualization: m.visualization || null,
+          created_at: m.created_at,
+          time: m.created_at
+            ? new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+            : undefined,
+        };
+      });
+
+      setChatTurns(mappedTurns);
+      setRecentQueries(mappedTurns.map((t) => t.question).filter(Boolean).reverse());
+    } catch {
+      toast.error("Failed to load chat session");
+    } finally {
+      setSessionLoading(false);
+    }
+  };
+
+  const handleRenameChatSession = async (sessionId: string, rawTitle: string) => {
+    const trimmed = rawTitle.trim();
+    const existing = chatSessions.find((s) => s.id === sessionId);
+    setEditingSessionId(null);
+    setEditingSessionTitle("");
+    if (!selectedKb?.id || !trimmed || (existing && existing.title === trimmed)) {
+      return;
+    }
+
+    setRenamingSessionId(sessionId);
+    try {
+      const token = getCookie(AUTH_COOKIE_KEY);
+      const res = await fetch(
+        `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/chat-sessions/${sessionId}`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ title: trimmed }),
+        }
+      );
+      if (!res.ok) {
+        toast.error("Failed to rename chat session");
+        return;
+      }
+      const data = await res.json().catch(() => null);
+      const updatedSession = data?.session;
+      setChatSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, ...(updatedSession || {}), title: trimmed } : s))
+      );
+      toast.success("Session renamed");
+    } catch {
+      toast.error("Failed to rename chat session");
+    } finally {
+      setRenamingSessionId(null);
+    }
+  };
+
+  const handleDeleteChatSession = async (e: React.MouseEvent, sessionId: string) => {
+    e.stopPropagation();
+    if (!selectedKb?.id) return;
+    try {
+      const token = getCookie(AUTH_COOKIE_KEY);
+      const res = await fetch(
+        `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/chat-sessions/${sessionId}`,
+        {
+          method: "DELETE",
+          headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        }
+      );
+      if (!res.ok) {
+        toast.error("Failed to delete chat session");
+        return;
+      }
+      setChatSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activeChatSessionId === sessionId) {
+        if (abortControllerRef.current) {
+          abortControllerRef.current.abort();
+          abortControllerRef.current = null;
+        }
+        setActiveChatSessionId(null);
+        activeChatSessionIdRef.current = null;
+        setChatTurns([]);
+        setRecentQueries([]);
+        setActivePendingQuery(null);
+        setQueryLoading(false);
+        setVisualizationLoading(false);
+        setStreamEvents([]);
+        setStreamError(null);
+        setIsCancelled(false);
+        setDisambiguationData(null);
+        setActiveTraceTurn(null);
+      }
+      toast.success("Session deleted");
+    } catch {
+      toast.error("Failed to delete chat session");
+    }
+  };
+
+  useEffect(() => {
+    setWorkspaceOpen(Boolean(pathname?.endsWith("/chat")));
+  }, [pathname]);
   const [pipelineProgressMap, setPipelineProgressMap] = useState<Record<string, PipelineProgressState>>({});
 
   const pollPipelineStatus = async (kbId: string) => {
@@ -1439,71 +2971,14 @@ export default function DatabaseKnowledgePage() {
     }
   };
 
-  // Query Agent State
-  const [userQuery, setUserQuery] = useState("");
-  const [queryLoading, setQueryLoading] = useState(false);
-  const [groundedAnswer, setGroundedAnswer] = useState<GroundedAnswer | null>(null);
-  const [isChartEnabled, setIsChartEnabled] = useState<boolean>(true);
-  const [visualization, setVisualization] = useState<VisualizationResponse | null>(null);
-  const [visualizationLoading, setVisualizationLoading] = useState<boolean>(false);
-
   const handleToggleChart = (checked: boolean) => {
     setIsChartEnabled(checked);
     if (!checked) {
-      if (answerViewMode === "chart") {
-        setAnswerViewMode("formatted");
-      }
       toast("Generate Charts turned OFF — queries will return table & text only.");
     } else {
       toast.success("Generate Charts turned ON — charts will be generated for queries.");
     }
   };
-  const [chartSwitching, setChartSwitching] = useState(false);
-  const [pendingChartType, setPendingChartType] = useState<ChartType | null>(null);
-  const [chartSwitchError, setChartSwitchError] = useState<string | null>(null);
-  const [tableFilter, setTableFilter] = useState("");
-  const [answerViewMode, setAnswerViewMode] = useState<"formatted" | "chart" | "raw">("formatted");
-  const [copiedAnswer, setCopiedAnswer] = useState(false);
-  const [provenanceModalOpen, setProvenanceModalOpen] = useState(false);
-  const [detailModalData, setDetailModalData] = useState<{ title: string; content: string } | null>(null);
-  const [expandedCellKeys, setExpandedCellKeys] = useState<Record<string, boolean>>({});
-  const [observabilityOpen, setObservabilityOpen] = useState(false);
-  const [streamEvents, setStreamEvents] = useState<DatabaseStreamEvent[]>([]);
-  const [streamError, setStreamError] = useState<string | null>(null);
-  const [isCancelled, setIsCancelled] = useState<boolean>(false);
-  const [abortController, setAbortController] = useState<AbortController | null>(null);
-  const [disambiguationData, setDisambiguationData] = useState<{
-    message: string;
-    options: any[];
-    entity_type?: string;
-    candidate_tables?: any[];
-    all_tables?: string[];
-    table_aliases?: Record<string, string[]>;
-    matched_term?: string;
-    disambiguation_context?: { original_term?: string; table?: string; column?: string };
-  } | null>(null);
-  const [selectedTablesForExecution, setSelectedTablesForExecution] = useState<string[]>([]);
-  const [activeSelectedTables, setActiveSelectedTables] = useState<string[]>([]);
-  const [activeExecutionStrategy, setActiveExecutionStrategy] = useState<"separate" | "union" | undefined>(undefined);
-  const [activeResolvedEntities, setActiveResolvedEntities] = useState<any[]>([]);
-  const [multiTableStrategy, setMultiTableStrategy] = useState<"separate" | "union">("separate");
-  const [tableSearchFilter, setTableSearchFilter] = useState<string>('');
-  const [allDbTablesList, setAllDbTablesList] = useState<string[]>([]);
-
-  // 3-Way Query Rephrasing Studio State
-  interface RephraseOption {
-    id: number;
-    title: string;
-    tag: string;
-    rephrased_query: string;
-    description: string;
-  }
-  const [rephraseOptions, setRephraseOptions] = useState<RephraseOption[]>([]);
-  const [rephraseLoading, setRephraseLoading] = useState<boolean>(false);
-  const [selectedOptionId, setSelectedOptionId] = useState<number | null>(null);
-  const [editableRephrasedQuery, setEditableRephrasedQuery] = useState<string>("");
-  const [rephrasePanelOpen, setRephrasePanelOpen] = useState<boolean>(false);
-  const [isRephraseEnabled, setIsRephraseEnabled] = useState<boolean>(false);
 
   const handleToggleRephrase = (checked: boolean, targetTables?: string[]) => {
     setIsRephraseEnabled(checked);
@@ -1524,7 +2999,7 @@ export default function DatabaseKnowledgePage() {
   };
 
   const handleFetchRephrasings = async (overrideTables?: string[]) => {
-    const q = userQuery.trim() || editableRephrasedQuery.trim();
+    const q = userQuery.trim() || editableRephrasedQuery.trim() || activePendingQuery || "";
     if (!q) {
       toast.error("Please enter a question to generate rephrasings.");
       return;
@@ -1589,7 +3064,7 @@ export default function DatabaseKnowledgePage() {
   };
 
   const handleExecuteRephrasedQuery = (overrideTables?: string[], overrideStrategy?: "separate" | "union") => {
-    const finalQuery = editableRephrasedQuery.trim() || userQuery.trim();
+    const finalQuery = editableRephrasedQuery.trim() || userQuery.trim() || activePendingQuery || "";
     if (!finalQuery) {
       toast.error("Query cannot be empty.");
       return;
@@ -1647,7 +3122,6 @@ export default function DatabaseKnowledgePage() {
   const [auditPage, setAuditPage] = useState(1);
   const [auditStatusFilter, setAuditStatusFilter] = useState<string>("ALL");
   const [auditLoading, setAuditLoading] = useState(false);
-  const [inspectedTrace, setInspectedTrace] = useState<any>(null);
 
   // DuckDB Agent-Isolated Table Knowledgebase State
   const [sourceTables, setSourceTables] = useState<SourceTableEntry[]>([]);
@@ -2038,8 +3512,10 @@ export default function DatabaseKnowledgePage() {
         const json = await res.json();
         const data = json.data || [];
         setKbList(data);
-        if (data.length > 0 && !selectedKb) {
-          setSelectedKb(data[0]);
+        if (data.length > 0) {
+          const savedId = typeof window !== "undefined" ? sessionStorage.getItem("selected_db_kb_id") : null;
+          const matched = savedId ? data.find((d: DBKnowledgebase) => d.id === savedId) : null;
+          setSelectedKb(matched || data[0]);
         }
       } else {
         toast.error("Failed to load database knowledgebases.");
@@ -2487,103 +3963,33 @@ export default function DatabaseKnowledgePage() {
     }
   };
 
-  const parseMarkdownTable = (text: string): { columns: string[]; rows: Record<string, any>[] } => {
-    if (!text) return { columns: [], rows: [] };
-    const lines = text
-      .trim()
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => l.startsWith("|") && l.endsWith("|"));
-
-    if (lines.length < 3) return { columns: [], rows: [] };
-
-    // 1. Header row
-    const rawHeaders = lines[0]
-      .slice(1, -1)
-      .split("|")
-      .map((h) => h.trim());
-
-    // 2. Divider row validation (| --- | --- |)
-    const isDivider = lines[1]
-      .slice(1, -1)
-      .split("|")
-      .every((cell) => /^[:\s-]+$/.test(cell.trim()));
-
-    if (!isDivider || rawHeaders.length === 0) return { columns: [], rows: [] };
-
-    const columns = rawHeaders;
-    const rows: Record<string, any>[] = [];
-
-    // 3. Parse data rows
-    for (let i = 2; i < lines.length; i++) {
-      const rawCells = lines[i].slice(1, -1).split("|").map((c) => c.trim());
-      const rowObj: Record<string, any> = {};
-      columns.forEach((col, idx) => {
-        const val = idx < rawCells.length ? rawCells[idx] : "";
-        const colLower = col.toLowerCase().replace(/\s+/g, "_");
-        // Disambiguated indexed key to prevent collision with duplicate column names
-        rowObj[`${colLower}_${idx}`] = val;
-        // Direct key
-        if (rowObj[col] === undefined) {
-          rowObj[col] = val;
-        }
-      });
-      rows.push(rowObj);
-    }
-
-    return { columns, rows };
-  };
-
-  const handleExportCSV = () => {
-    if (!groundedAnswer || effectiveRows.length === 0) {
-      toast.error("No tabular records available to export.");
-      return;
-    }
-
-    const cols = effectiveColumns.length > 0 ? effectiveColumns : Object.keys(effectiveRows[0]);
-    const headerRow = cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(",");
-    const dataRows = effectiveRows.map((r: any) =>
-      cols
-        .map((c: string, idx: number) => {
-          const colLower = c.toLowerCase().replace(/\s+/g, "_");
-          const fallbackKey = `${colLower}_${idx}`;
-          const val = r[c] !== undefined ? r[c] : (r[fallbackKey] !== undefined ? r[fallbackKey] : "");
-          if (val === null || val === undefined) return '""';
-          return `"${String(val).replace(/"/g, '""')}"`;
-        })
-        .join(",")
-    );
-
-    const csvContent = "\uFEFF" + [headerRow, ...dataRows].join("\n");
-    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `query_result_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "_")}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    toast.success(`Exported ${effectiveRows.length} records as CSV.`);
-  };
-
-  const handleCopyAnswer = () => {
-    if (!groundedAnswer) return;
-    navigator.clipboard.writeText(groundedAnswer.answer_text);
-    setCopiedAnswer(true);
-    toast.success("Answer copied to clipboard!");
-    setTimeout(() => setCopiedAnswer(false), 2000);
-  };
-
   const handleCancelQuery = () => {
-    if (abortController) {
-      abortController.abort();
-      setAbortController(null);
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
     }
     setIsCancelled(true);
     setQueryLoading(false);
+    setVisualizationLoading(false);
     toast("Query cancelled by user.", { icon: "🛑" });
   };
+
+  const handleUpdateTurnVisualization = useCallback((turnId: string, viz: VisualizationResponse | null) => {
+    setChatTurns((prev) =>
+      prev.map((t) =>
+        t.id === turnId ? { ...t, visualization: viz, answer: { ...t.answer, visualization: viz } } : t
+      )
+    );
+  }, []);
+
+  useEffect(() => {
+    if (queryLoading || disambiguationData) {
+      isAtBottomRef.current = true;
+    }
+    if (isAtBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: queryLoading ? "auto" : "smooth" });
+    }
+  }, [chatTurns, queryLoading, streamEvents.length, disambiguationData, streamError, isCancelled, activePendingQuery]);
 
   const handleSelectDisambiguation = (option: any) => {
     const mergeResolved = (newEnt: any) => {
@@ -2604,6 +4010,7 @@ export default function DatabaseKnowledgePage() {
     };
 
     const preservedTables = activeSelectedTables.length > 0 ? activeSelectedTables : undefined;
+    const activeQ = activePendingQuery || userQuery;
 
     if (disambiguationData?.entity_type === "column_value" || option.type === "column_value") {
       const ctx = disambiguationData?.disambiguation_context || {};
@@ -2622,7 +4029,7 @@ export default function DatabaseKnowledgePage() {
         save_to_knowledge: true,
       });
       setDisambiguationData(null);
-      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
+      handleRunQuery(activeQ, nextResolved, preservedTables, activeExecutionStrategy);
       return;
     }
 
@@ -2635,7 +4042,7 @@ export default function DatabaseKnowledgePage() {
         save_synonym: true,
       });
       setDisambiguationData(null);
-      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
+      handleRunQuery(activeQ, nextResolved, preservedTables, activeExecutionStrategy);
       return;
     }
 
@@ -2649,7 +4056,7 @@ export default function DatabaseKnowledgePage() {
         save_synonym: true,
       });
       setDisambiguationData(null);
-      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
+      handleRunQuery(activeQ, nextResolved, preservedTables, activeExecutionStrategy);
       return;
     }
 
@@ -2661,14 +4068,14 @@ export default function DatabaseKnowledgePage() {
     setDisambiguationData(null);
     if (isTable && tblName) {
       handleRunQuery(
-        userQuery,
+        activeQ,
         activeResolvedEntities.length > 0 ? activeResolvedEntities : undefined,
         [tblName],
         activeExecutionStrategy
       );
     } else {
       const nextResolved = mergeResolved(option);
-      handleRunQuery(userQuery, nextResolved, preservedTables, activeExecutionStrategy);
+      handleRunQuery(activeQ, nextResolved, preservedTables, activeExecutionStrategy);
     }
   };
 
@@ -2678,7 +4085,12 @@ export default function DatabaseKnowledgePage() {
     explicitSelectedTables?: string[],
     explicitStrategy?: "separate" | "union"
   ) => {
-    const q = queryText || userQuery;
+    const q =
+      queryText ||
+      userQuery ||
+      ((explicitResolvedEntities?.length || explicitSelectedTables?.length)
+        ? activePendingQuery || recentQueries[0] || ""
+        : "");
     if (!q.trim()) {
       toast.error("Please enter a question.");
       return;
@@ -2688,20 +4100,34 @@ export default function DatabaseKnowledgePage() {
       return;
     }
 
-    if (abortController) {
-      abortController.abort();
+    if (pendingSessionSaveRef.current) {
+      try {
+        await pendingSessionSaveRef.current;
+      } catch {
+        // Ignore previous save failure
+      }
+    }
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
     }
 
     const controller = new AbortController();
-    setAbortController(controller);
+    abortControllerRef.current = controller;
+
+    const trimmedQuery = q.trim();
+    const runTurnId = createTurnId();
+    const runEpoch = workspaceEpochRef.current;
+    activeRunTurnIdRef.current = runTurnId;
+    pendingVizRef.current = null;
+    activeStreamEventsRef.current = [];
+    isAtBottomRef.current = true;
+
+    setActivePendingQuery(trimmedQuery);
+    setRecentQueries((prev) => [trimmedQuery, ...prev.filter((item) => item !== trimmedQuery)]);
+    setUserQuery("");
     setQueryLoading(true);
-    setGroundedAnswer(null);
-    setVisualization(null);
     setVisualizationLoading(false);
-    setChartSwitching(false);
-    setPendingChartType(null);
-    setChartSwitchError(null);
-    setAnswerViewMode("formatted");
     setStreamEvents([]);
     setStreamError(null);
     setIsCancelled(false);
@@ -2721,14 +4147,25 @@ export default function DatabaseKnowledgePage() {
       }
     }
 
+    const conversationHistory = chatTurns.slice(-10).map((t) => ({
+      question: t.question,
+      sql_query:
+        t.answer?.generation_metadata?.sql ||
+        t.answer?.pipeline_trace?.sql_generation?.candidate_sql ||
+        null,
+      answer_text: t.answer?.answer_text || null,
+    }));
+
     const chartEnabledForRun = isChartEnabled;
     try {
-      const token = getCookie("AUTH_TOKEN");
+      const token = getCookie(AUTH_COOKIE_KEY);
       await DatabaseStreamClient.streamQuery({
         apiBaseUrl: API_BASE_URL,
         kbId: selectedKb.id,
-        query: q,
+        query: trimmedQuery,
         token: token || undefined,
+        sessionId: activeChatSessionIdRef.current,
+        conversationHistory: conversationHistory.length > 0 ? conversationHistory : undefined,
         useLlm: true,
         includeVisualization: chartEnabledForRun,
         resolvedEntities: explicitResolvedEntities,
@@ -2736,6 +4173,7 @@ export default function DatabaseKnowledgePage() {
         executionStrategy: explicitStrategy,
         abortSignal: controller.signal,
         onEvent: (event: DatabaseStreamEvent) => {
+          activeStreamEventsRef.current = [...activeStreamEventsRef.current, event];
           setStreamEvents((prev) => [...prev, event]);
         },
         onDisambiguationRequired: (data) => {
@@ -2743,18 +4181,39 @@ export default function DatabaseKnowledgePage() {
           setQueryLoading(false);
         },
         onAnswer: (answerData: any) => {
-          // Normalize answer structure
           const normEvidence = answerData.evidence || {};
           let parsedRows = answerData.rows || normEvidence.rows || [];
           let parsedCols = answerData.columns || normEvidence.columns || [];
 
-          // Robust fallback: if rows array is missing or empty, parse structured rows from markdown table
           if ((!parsedRows || parsedRows.length === 0) && answerData.answer_text) {
             const parsed = parseMarkdownTable(answerData.answer_text);
             if (parsed.rows.length > 0) {
               parsedRows = parsed.rows;
               parsedCols = parsed.columns;
             }
+          }
+
+          const resolvedViz =
+            (chartEnabledForRun && (answerData.visualization || pendingVizRef.current)) || null;
+          const executionTimeMs =
+            answerData.pipeline_trace?.execution?.execution_time_ms ??
+            answerData.execution_time_ms ??
+            answerData.generation_metadata?.execution_time_ms ??
+            answerData.generation_metadata?.latency_ms ??
+            null;
+
+          const rawGenMeta =
+            answerData.generation_metadata && typeof answerData.generation_metadata === "object"
+              ? { ...answerData.generation_metadata }
+              : {};
+          const resolvedSqlQuery =
+            rawGenMeta.sql ||
+            answerData.pipeline_trace?.sql_generation?.candidate_sql ||
+            answerData.sql_query ||
+            answerData.sql ||
+            null;
+          if (resolvedSqlQuery && !rawGenMeta.sql) {
+            rawGenMeta.sql = resolvedSqlQuery;
           }
 
           const ans: GroundedAnswer = {
@@ -2766,32 +4225,122 @@ export default function DatabaseKnowledgePage() {
             grounding_status: answerData.grounding_status || "VERIFIED",
             verification_status: answerData.verification_status || "PASSED",
             source_columns: answerData.source_columns || parsedCols || [],
-            row_count: answerData.row_count !== undefined ? answerData.row_count : (parsedRows.length || normEvidence.row_count || 0),
+            row_count:
+              answerData.row_count !== undefined
+                ? answerData.row_count
+                : parsedRows.length || normEvidence.row_count || 0,
             truncated: Boolean(answerData.truncated || normEvidence.truncated),
             warnings: answerData.warnings || [],
-            generation_metadata: answerData.generation_metadata || {},
+            generation_metadata: rawGenMeta,
             rows: parsedRows,
             columns: parsedCols,
             pipeline_trace: answerData.pipeline_trace,
-            visualization: answerData.visualization || null,
+            visualization: resolvedViz,
+            execution_time_ms: executionTimeMs,
           };
-          setGroundedAnswer(ans);
-          if (chartEnabledForRun && answerData.visualization) {
-            setVisualization(answerData.visualization);
+
+          const turnId = answerData.query_id || runTurnId;
+          activeRunTurnIdRef.current = turnId;
+          const nowIso = new Date().toISOString();
+          const completedTurn: DBChatTurn = {
+            id: turnId,
+            session_id: activeChatSessionIdRef.current,
+            position: chatTurns.length,
+            question: trimmedQuery,
+            answer: ans,
+            visualization: resolvedViz,
+            streamEvents: [...activeStreamEventsRef.current],
+            created_at: nowIso,
+            time: new Date(nowIso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          };
+
+          setChatTurns((prev) => [...prev, completedTurn]);
+          setActivePendingQuery(null);
+
+          if (chartEnabledForRun && resolvedViz) {
             setVisualizationLoading(false);
           } else if (chartEnabledForRun && parsedRows.length > 0) {
             setVisualizationLoading(true);
+          } else {
+            setVisualizationLoading(false);
           }
           setQueryLoading(false);
           toast.success("Grounded database answer synthesized!");
+
+          const savePromise = fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/chat-sessions`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              session_id: activeChatSessionIdRef.current,
+              question: trimmedQuery,
+              answer_text: ans.answer_text,
+              sql_query: resolvedSqlQuery,
+              columns: ans.columns,
+              rows: ans.rows,
+              row_count: ans.row_count,
+              visualization: resolvedViz,
+              grounding_status: ans.grounding_status,
+              verification_status: ans.verification_status,
+              execution_time_ms: executionTimeMs,
+              warnings: ans.warnings,
+              pipeline_trace: ans.pipeline_trace || null,
+              generation_metadata: ans.generation_metadata || {},
+            }),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((saved) => {
+              if (saved?.session?.id) {
+                setChatSessions((prev) => [
+                  saved.session,
+                  ...prev.filter((s) => s.id !== saved.session.id),
+                ]);
+                if (workspaceEpochRef.current === runEpoch) {
+                  setActiveChatSessionId(saved.session.id);
+                  activeChatSessionIdRef.current = saved.session.id;
+                  setChatTurns((prev) =>
+                    prev.map((t) =>
+                      t.id === turnId
+                        ? {
+                            ...t,
+                            id: saved.message?.id || t.id,
+                            session_id: saved.session.id,
+                          }
+                        : t
+                    )
+                  );
+                  if (saved.message?.id) {
+                    activeRunTurnIdRef.current = saved.message.id;
+                  }
+                }
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (pendingSessionSaveRef.current === savePromise) {
+                pendingSessionSaveRef.current = null;
+              }
+            });
+          pendingSessionSaveRef.current = savePromise;
         },
         onVisualization: (vizData: VisualizationResponse) => {
           setVisualizationLoading(false);
           if (!chartEnabledForRun) {
             return;
           }
-          setVisualization(vizData);
-          setChartSwitchError(null);
+          pendingVizRef.current = vizData;
+          const targetTurnId = activeRunTurnIdRef.current;
+          if (targetTurnId) {
+            setChatTurns((prev) =>
+              prev.map((t) =>
+                t.id === targetTurnId
+                  ? { ...t, visualization: vizData, answer: { ...t.answer, visualization: vizData } }
+                  : t
+              )
+            );
+          }
         },
         onError: (err: any) => {
           setStreamError(`${err.code}: ${err.message}`);
@@ -2799,7 +4348,7 @@ export default function DatabaseKnowledgePage() {
           setVisualizationLoading(false);
           toast.error(err.message || "Query execution failed.");
         },
-        onCancelled: (reason?: string) => {
+        onCancelled: () => {
           setIsCancelled(true);
           setQueryLoading(false);
           setVisualizationLoading(false);
@@ -2818,351 +4367,11 @@ export default function DatabaseKnowledgePage() {
       setVisualizationLoading(false);
     } finally {
       setVisualizationLoading(false);
-      setAbortController(null);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
     }
   };
-
-  const handleSwitchChartType = async (chartType: ChartType) => {
-    if (chartSwitching || !selectedKb || !visualization?.visualization_result_id) {
-      return;
-    }
-
-    setChartSwitching(true);
-    setPendingChartType(chartType);
-    setChartSwitchError(null);
-
-    try {
-      const res = await fetch(
-        `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/visualization/switch`,
-        {
-          method: "POST",
-          headers: getAuthHeaders(),
-          body: JSON.stringify({
-            resultId: visualization.visualization_result_id,
-            chartType,
-          }),
-        }
-      );
-
-      const data = await res.json().catch(() => null);
-      if (!res.ok) {
-        const errMsg =
-          data?.detail ||
-          (res.status === 404
-            ? "Chart switching session expired. Re-run the query to switch chart types."
-            : res.status === 503
-            ? "Chart cache is temporarily unavailable. Please try again later."
-            : "Failed to switch chart type.");
-        setChartSwitchError(errMsg);
-        if (res.status === 404) {
-          setVisualization((prev) =>
-            prev ? { ...prev, visualization_result_id: null } : prev
-          );
-        }
-        toast.error(errMsg);
-        return;
-      }
-
-      setVisualization(data as VisualizationResponse);
-    } catch {
-      const msg = "Network error while switching chart type.";
-      setChartSwitchError(msg);
-      toast.error(msg);
-    } finally {
-      setChartSwitching(false);
-      setPendingChartType(null);
-    }
-  };
-
-  const formatColumnTitle = (raw: string, count: number) => {
-    let title = raw
-      .replace(/_id_id$/, "_id")
-      .replace(/_/g, " ")
-      .replace(/\b\w/g, (c) => c.toUpperCase());
-    if (count > 1) {
-      title = `${title} (#${count})`;
-    }
-    return title;
-  };
-
-  // Extract effective structured rows and columns from groundedAnswer or fallback markdown table
-  const effectiveRows = React.useMemo(() => {
-    if (!groundedAnswer) return [];
-    if (groundedAnswer.rows && groundedAnswer.rows.length > 0) {
-      return groundedAnswer.rows;
-    }
-    if (groundedAnswer.answer_text) {
-      const parsed = parseMarkdownTable(groundedAnswer.answer_text);
-      return parsed.rows;
-    }
-    return [];
-  }, [groundedAnswer]);
-
-  const effectiveColumns = React.useMemo(() => {
-    if (!groundedAnswer) return [];
-    if (groundedAnswer.columns && groundedAnswer.columns.length > 0) {
-      return groundedAnswer.columns;
-    }
-    if (effectiveRows.length > 0) {
-      const parsed = parseMarkdownTable(groundedAnswer.answer_text || "");
-      if (parsed.columns.length > 0) return parsed.columns;
-      return Object.keys(effectiveRows[0]);
-    }
-    return [];
-  }, [groundedAnswer, effectiveRows]);
-
-  // Disambiguate duplicate column names from multi-table joins (e.g. Id, Id, Email, Email)
-  const disambiguatedColumns = React.useMemo(() => {
-    const rawCols = effectiveColumns.length > 0 ? effectiveColumns : (effectiveRows.length > 0 ? Object.keys(effectiveRows[0]) : []);
-    if (rawCols.length === 0) return [];
-
-    const counts: Record<string, number> = {};
-    return rawCols.map((col, idx) => {
-      counts[col] = (counts[col] || 0) + 1;
-      const displayTitle = formatColumnTitle(col, counts[col]);
-      const colLower = col.toLowerCase();
-      let colWidth = 150;
-      let align: "left" | "center" | "right" = "left";
-
-      if (colLower === "id" || colLower.endsWith("_id")) {
-        colWidth = 75;
-        align = "center";
-      } else if (colLower.includes("status") || colLower.includes("rating") || colLower.includes("gender")) {
-        colWidth = 110;
-        align = "center";
-      } else if (colLower.includes("date") || colLower.includes("time") || colLower.includes("dob")) {
-        colWidth = 120;
-        align = "center";
-      } else if (colLower.includes("salary") || colLower.includes("amount") || colLower.includes("expense") || colLower.includes("cost") || colLower.includes("budget") || colLower.includes("total")) {
-        colWidth = 125;
-        align = "right";
-      } else if (colLower.includes("email")) {
-        colWidth = 190;
-      } else if (colLower.includes("phone") || colLower.includes("mobile")) {
-        colWidth = 135;
-      } else if (colLower.includes("address") || colLower.includes("location") || colLower.includes("description") || colLower.includes("notes") || colLower.includes("comment") || colLower.includes("reason")) {
-        colWidth = 450;
-      } else if (colLower.includes("name") || colLower.includes("title") || colLower.includes("department") || colLower.includes("city")) {
-        colWidth = 160;
-      }
-
-      const fallbackKey = `${colLower.replace(/\s+/g, "_")}_${idx}`;
-      const directKey = col;
-      const isLongTextCol = colLower.includes("description") || colLower.includes("notes") || colLower.includes("comment") || colLower.includes("reason") || colLower.includes("address") || colLower.includes("body");
-
-      return {
-        title: displayTitle,
-        key: `${col}_${idx}`,
-        width: colWidth,
-        align,
-        ellipsis: !isLongTextCol,
-        sorter: (a: any, b: any) => {
-          const valA = a[fallbackKey] !== undefined ? a[fallbackKey] : (a[directKey] !== undefined ? a[directKey] : "");
-          const valB = b[fallbackKey] !== undefined ? b[fallbackKey] : (b[directKey] !== undefined ? b[directKey] : "");
-          if (typeof valA === "number" && typeof valB === "number") return valA - valB;
-          return String(valA ?? "").localeCompare(String(valB ?? ""));
-        },
-        render: (_: any, record: any) => {
-          const val = record[fallbackKey] !== undefined ? record[fallbackKey] : (record[directKey] !== undefined ? record[directKey] : null);
-          if (val === null || val === undefined || val === "" || val === "-") {
-            return <span className="text-gray-400 italic text-xs">NULL</span>;
-          }
-          const strVal = String(val);
-          const lower = strVal.toLowerCase();
-          if (lower === "approved" || lower === "active" || lower === "completed" || lower === "verified" || lower === "present") {
-            return <Tag color="green" style={{ borderRadius: 4, margin: 0, fontSize: 11 }}>{strVal.toUpperCase()}</Tag>;
-          }
-          if (lower === "rejected" || lower === "failed" || lower === "inactive" || lower === "cancelled" || lower === "absent" || lower === "expired") {
-            return <Tag color="red" style={{ borderRadius: 4, margin: 0, fontSize: 11 }}>{strVal.toUpperCase()}</Tag>;
-          }
-          if (lower === "pending" || lower === "in_progress" || lower === "configured" || lower === "half_day" || lower === "new") {
-            return <Tag color="orange" style={{ borderRadius: 4, margin: 0, fontSize: 11 }}>{strVal.toUpperCase()}</Tag>;
-          }
-          if (lower.includes("@") && lower.includes(".")) {
-            return (
-              <Tooltip title={strVal}>
-                <a href={`mailto:${strVal}`} className="text-teal-400 hover:underline truncate block font-mono text-xs">
-                  {strVal}
-                </a>
-              </Tooltip>
-            );
-          }
-
-          const cellKey = `${record.key ?? idx}_${col}`;
-          const isExpanded = !!expandedCellKeys[cellKey];
-          const isLongContent = strVal.length > 45 || strVal.includes("\n");
-
-          if (isLongTextCol || isLongContent) {
-            return (
-              <div className="text-xs font-sans leading-relaxed text-[var(--app-text)] py-1 group/cell">
-                <div
-                  className="custom-scrollbar"
-                  style={{
-                    display: isExpanded ? "block" : "-webkit-box",
-                    WebkitLineClamp: isExpanded ? "unset" : (isLongTextCol ? 3 : 2),
-                    WebkitBoxOrient: "vertical",
-                    overflowY: isExpanded ? "auto" : "hidden",
-                    textOverflow: isExpanded ? "unset" : "ellipsis",
-                    whiteSpace: isExpanded ? "pre-wrap" : "normal",
-                    wordBreak: "break-word",
-                    lineHeight: "1.55",
-                    maxHeight: isExpanded ? "260px" : (isLongTextCol ? "4.6em" : "3.2em"),
-                  }}
-                >
-                  {strVal}
-                </div>
-                {isLongContent && (
-                  <div className="flex items-center gap-2 mt-1.5 pt-1 border-t border-[var(--app-border)]/40">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandedCellKeys((prev) => ({ ...prev, [cellKey]: !prev[cellKey] }));
-                      }}
-                      className="text-[11px] font-medium text-teal-600 dark:text-teal-400 hover:underline flex items-center gap-1 cursor-pointer"
-                    >
-                      {isExpanded ? "Show Less" : "Expand"}
-                    </button>
-                    <span className="text-[10px] text-gray-400">•</span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setDetailModalData({
-                          title: `${displayTitle}: ${record.subject || record.title || record.name || ""}`,
-                          content: strVal,
-                        });
-                      }}
-                      className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline flex items-center gap-1 cursor-pointer"
-                    >
-                      <EyeOutlined style={{ fontSize: 10 }} />
-                      Full Modal
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          }
-
-          return (
-            <span
-              className="text-xs font-sans truncate block cursor-pointer hover:text-teal-500"
-              onClick={() => {
-                if (strVal.length > 25) {
-                  setDetailModalData({
-                    title: `${displayTitle}: ${record.subject || record.title || record.name || ""}`,
-                    content: strVal,
-                  });
-                }
-              }}
-              title={strVal.length > 25 ? "Click to view full text" : undefined}
-            >
-              {strVal}
-            </span>
-          );
-        },
-      };
-    });
-  }, [effectiveColumns, effectiveRows]);
-
-  const filteredEvidenceRows = React.useMemo(() => {
-    if (effectiveRows.length === 0) return [];
-    if (!tableFilter.trim()) return effectiveRows;
-    const q = tableFilter.toLowerCase();
-    return effectiveRows.filter((row: any) =>
-      Object.values(row).some((val) => String(val || "").toLowerCase().includes(q))
-    );
-  }, [effectiveRows, tableFilter]);
-
-  const { parsedCleanHtml, parsedProvHtml, parsedRawProv } = React.useMemo(() => {
-    if (!groundedAnswer || !groundedAnswer.answer_text) return { parsedCleanHtml: "", parsedProvHtml: "", parsedRawProv: "" };
-    const markedObj = marked as any;
-    const render = (t: string) => {
-      try {
-        return typeof markedObj === "function" ? markedObj(t) : markedObj.parse(t);
-      } catch (e) {
-        return t;
-      }
-    };
-    let txt = groundedAnswer.answer_text;
-    const provMarkerRegex = /(?:###?\s*📋?\s*Data Source & Provenance|📋\s*Data Source & Provenance)/i;
-    const match = txt.match(provMarkerRegex);
-    let prov = "";
-    if (match && match.index !== undefined) {
-      prov = txt.slice(match.index).trim();
-      txt = txt.slice(0, match.index).trim();
-    }
-    return {
-      parsedCleanHtml: render(txt),
-      parsedProvHtml: render(prov),
-      parsedRawProv: prov,
-    };
-  }, [groundedAnswer?.answer_text]);
-
-  // Separate core narrative answer from technical Data Source & Provenance
-  const { cleanIntroHtml, provenanceHtml, rawProvenanceText, summaryMarkdownHtml } = React.useMemo(() => {
-    if (!groundedAnswer || !groundedAnswer.answer_text) {
-      return { cleanIntroHtml: "", provenanceHtml: "", rawProvenanceText: "", summaryMarkdownHtml: "" };
-    }
-    const markedObj = marked as any;
-    const renderMd = (txt: string) => {
-      if (!txt.trim()) return "";
-      try {
-        return typeof markedObj === "function" ? markedObj(txt) : markedObj.parse(txt);
-      } catch (e) {
-        return txt;
-      }
-    };
-
-    let text = groundedAnswer.answer_text;
-    const lines = text.split("\n");
-    let tableStart = -1;
-    let tableEnd = -1;
-
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trim();
-      if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
-        if (tableStart === -1) tableStart = i;
-        tableEnd = i;
-      }
-    }
-
-    let intro = tableStart === -1 ? text.trim() : lines.slice(0, tableStart).join("\n").trim();
-    const summary = tableStart === -1 ? "" : lines.slice(tableEnd + 1).join("\n").trim();
-
-    // Check for Data Source & Provenance block inside intro or text
-    let provText = "";
-    const provMarkerRegex = /(?:###?\s*📋?\s*Data Source & Provenance|📋\s*Data Source & Provenance)/i;
-    const match = intro.match(provMarkerRegex);
-
-    if (match && match.index !== undefined) {
-      provText = intro.slice(match.index).trim();
-      intro = intro.slice(0, match.index).trim();
-    }
-
-    return {
-      cleanIntroHtml: renderMd(intro),
-      provenanceHtml: renderMd(provText),
-      rawProvenanceText: provText,
-      summaryMarkdownHtml: renderMd(summary),
-    };
-  }, [groundedAnswer?.answer_text]);
-
-  const isTabularAnswer = React.useMemo(() => {
-    if (!groundedAnswer) return false;
-    const text = groundedAnswer.answer_text.trim();
-    return (
-      effectiveRows.length > 0 ||
-      (text.startsWith("|") && text.includes("---"))
-    );
-  }, [groundedAnswer, effectiveRows]);
-
-  const hasChartView = Boolean(
-    visualization &&
-      (visualization.status === "ready" || visualization.visualization_kind === "KPI")
-  );
-  const effectiveAnswerViewMode: "formatted" | "chart" | "raw" =
-    answerViewMode === "chart" && !hasChartView ? "formatted" : answerViewMode;
 
   const allSchemaTables = React.useMemo(() => {
     if (!schemaData?.schemas?.public?.tables) return [];
@@ -3196,8 +4405,27 @@ export default function DatabaseKnowledgePage() {
     });
   }, [allSchemaTables, schemaSearchQuery, tableCustomNames, columnCustomNames]);
 
+  const groupedChatSessions = React.useMemo(() => {
+    return (["Today", "Yesterday", "Previous 7 Days", "Older"] as const)
+      .map((bucket) => ({
+        bucket,
+        items: chatSessions.filter(
+          (s) => getSessionDateBucket(s.last_message_at || s.updated_at || s.created_at) === bucket
+        ),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [chatSessions]);
+
   return (
-    <div className="database-knowledge-page p-6 md:p-8 pb-36 max-w-[1600px] mx-auto min-h-screen text-[var(--app-text)]">
+    <div
+      className={
+        workspaceOpen
+          ? "database-knowledge-page w-full h-[calc(100vh-96px)] overflow-hidden text-[var(--app-text)]"
+          : "database-knowledge-page p-6 md:p-8 pb-36 max-w-[1600px] mx-auto min-h-screen text-[var(--app-text)]"
+      }
+    >
+      {!workspaceOpen && (
+        <>
       {/* Header Banner */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-[var(--app-border)]">
         <div>
@@ -3237,99 +4465,48 @@ export default function DatabaseKnowledgePage() {
           </Button>
         </Space>
       </div>
-
-      {/* Workspace Section Header: Perfectly Aligned Headers Across Both Columns */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center mt-6 mb-3">
-        {/* Left Subheader: Connected Databases */}
-        <div className="lg:col-span-4 xl:col-span-4 2xl:col-span-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span style={{ fontSize: 14.5, fontWeight: 750, color: "#1e293b" }}>
-              Connected Databases
-            </span>
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 700,
-                backgroundColor: "#f0fdfa",
-                color: "#0f766e",
-                border: "1px solid #99f6e4",
-                padding: "1px 7px",
-                borderRadius: 9999,
-              }}
-            >
-              {kbList.length}
-            </span>
-          </div>
-          <Button
-            type="text"
-            size="small"
-            icon={<SyncOutlined spin={loading} style={{ fontSize: 11 }} />}
-            onClick={fetchKnowledgebases}
-            style={{ fontSize: 12, color: "#64748b", borderRadius: 6 }}
-            className="hover:text-teal-600 hover:bg-teal-50"
+          {/* Connected Databases Section Header */}
+      <div className="flex items-center justify-between mt-6 mb-3">
+        <div className="flex items-center gap-2">
+          <span style={{ fontSize: 14.5, fontWeight: 750, color: "#1e293b" }}>
+            Connected Databases
+          </span>
+          <span
+            style={{
+              fontSize: 11,
+              fontWeight: 700,
+              backgroundColor: "#f0fdfa",
+              color: "#0f766e",
+              border: "1px solid #99f6e4",
+              padding: "1px 7px",
+              borderRadius: 9999,
+            }}
           >
-            Refresh
-          </Button>
-        </div>
-
-        {/* Right Subheader: Active Database Workspace */}
-        <div className="lg:col-span-8 xl:col-span-8 2xl:col-span-9 hidden lg:flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span style={{ fontSize: 14.5, fontWeight: 750, color: "#1e293b" }}>
-              Active Database Workspace
-            </span>
-            <span
-              style={{
-                fontSize: 11,
-                fontWeight: 700,
-                backgroundColor: "#f0fdfa",
-                color: "#0f766e",
-                border: "1px solid #99f6e4",
-                padding: "1px 7px",
-                borderRadius: 9999,
-              }}
-            >
-              ACTIVE
-            </span>
-          </div>
-          <span style={{ fontSize: 12, color: "#64748b", fontWeight: 500 }}>
-            {selectedKb?.database_type ? `${selectedKb.database_type.toUpperCase()} Engine` : "Knowledge Base"}
+            {kbList.length}
           </span>
         </div>
+        <Button
+          type="text"
+          size="small"
+          icon={<SyncOutlined spin={loading} style={{ fontSize: 11 }} />}
+          onClick={fetchKnowledgebases}
+          style={{ fontSize: 12, color: "#64748b", borderRadius: 6 }}
+          className="hover:text-teal-600 hover:bg-teal-50"
+        >
+          Refresh
+        </Button>
       </div>
 
-      {/* Main Workspace Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Left Column: Configured Databases */}
-        <div className="lg:col-span-4 xl:col-span-4 2xl:col-span-3 flex flex-col gap-3.5">
+      {/* Connected Databases Horizontal Card Grid (Agent Creation Style) */}
+      <div className="mb-8">
+        <div>
           {loading && kbList.length === 0 ? (
             <div className="py-12 text-center">
               <Spin size="large" />
               <Paragraph style={{ marginTop: 16, color: "#8c8c8c" }}>Loading databases...</Paragraph>
             </div>
-          ) : kbList.length === 0 ? (
-            <Card
-              style={{
-                textAlign: "center",
-                padding: "32px 16px",
-                background: "var(--app-surface)",
-                borderColor: "var(--app-border)",
-                borderRadius: 16,
-              }}
-            >
-              <BsDatabaseFillGear style={{ fontSize: 36, color: "#bfbfbf", marginBottom: 12 }} />
-              <Paragraph style={{ color: "#8c8c8c" }}>No relational databases connected yet.</Paragraph>
-              <Button
-                type="primary"
-                icon={<PlusOutlined />}
-                onClick={() => setModalOpen(true)}
-                style={{ backgroundColor: "var(--app-primary)", borderRadius: 8 }}
-              >
-                Connect Database
-              </Button>
-            </Card>
           ) : (
-            <div className="flex flex-col gap-3.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {kbList.map((kb) => {
                 const isSelected = selectedKb?.id === kb.id;
                 const isReady = kb.status === "introspected" || kb.status === "indexed";
@@ -3346,7 +4523,11 @@ export default function DatabaseKnowledgePage() {
                       boxShadow: isSelected
                         ? "0 8px 24px -4px rgba(13, 148, 136, 0.16), 0 0 0 1px rgba(13, 148, 136, 0.25)"
                         : "0 2px 8px -2px rgba(0, 0, 0, 0.04)",
-                      padding: "16px",
+                      padding: "22px 24px",
+                      minHeight: 220,
+                      display: "flex",
+                      flexDirection: "column",
+                      justifyContent: "space-between",
                       cursor: "pointer",
                       transition: "all 0.2s ease",
                       position: "relative",
@@ -3492,6 +4673,30 @@ export default function DatabaseKnowledgePage() {
                           </span>
                         )}
 
+                        {!pipelineProgressMap[kb.id]?.is_active && (
+                          <Button
+                            size="small"
+                            icon={<SyncOutlined style={{ fontSize: 10 }} />}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSyncSchema(kb.id);
+                            }}
+                            style={{
+                              borderRadius: 9999,
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              borderColor: "#cbd5e1",
+                              backgroundColor: "#ffffff",
+                              color: "#334155",
+                              height: 22,
+                              padding: "0 8px",
+                            }}
+                            className="hover:border-teal-500 hover:text-teal-600"
+                          >
+                            Sync Now
+                          </Button>
+                        )}
+
                         <Tooltip title="Delete Database">
                           <Button
                             danger
@@ -3575,37 +4780,8 @@ export default function DatabaseKnowledgePage() {
                       )}
                     </div>
 
-                    {/* Action Buttons: Sync Schema & Explore Schema */}
+                    {/* Action Buttons: Explore Schema & Chat */}
                     <div style={{ marginTop: 12, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                      <Button
-                        size="small"
-                        icon={
-                          pipelineProgressMap[kb.id]?.is_active ? (
-                            <LoadingOutlined spin style={{ fontSize: 11, color: "#0d9488" }} />
-                          ) : (
-                            <SyncOutlined style={{ fontSize: 11 }} />
-                          )
-                        }
-                        disabled={pipelineProgressMap[kb.id]?.is_active}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleSyncSchema(kb.id);
-                        }}
-                        style={{
-                          borderRadius: 8,
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          borderColor: pipelineProgressMap[kb.id]?.is_active ? "#99f6e4" : "#cbd5e1",
-                          backgroundColor: pipelineProgressMap[kb.id]?.is_active ? "#f0fdfa" : "#ffffff",
-                          color: pipelineProgressMap[kb.id]?.is_active ? "#0f766e" : "#334155",
-                          height: 30,
-                        }}
-                        className="hover:border-teal-500 hover:text-teal-600"
-                      >
-                        {pipelineProgressMap[kb.id]?.is_active
-                          ? `Syncing (${pipelineProgressMap[kb.id]?.progress_percent || 0}%)`
-                          : "Sync Schema"}
-                      </Button>
                       <Button
                         size="small"
                         icon={<TableOutlined style={{ fontSize: 11 }} />}
@@ -3626,252 +4802,116 @@ export default function DatabaseKnowledgePage() {
                       >
                         Explore Schema
                       </Button>
+                      <Button
+                        type="primary"
+                        size="small"
+                        icon={
+                          <svg
+                            width="12"
+                            height="12"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                          </svg>
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (typeof window !== "undefined") {
+                            sessionStorage.setItem("selected_db_kb_id", kb.id);
+                          }
+                          setSelectedKb(kb);
+                          setWorkspaceOpen(true);
+                          router.push("/dashboard/database-knowledge/chat");
+                        }}
+                        style={{
+                          borderRadius: 8,
+                          fontSize: 11.5,
+                          fontWeight: 700,
+                          backgroundColor: "#0d9488",
+                          borderColor: "#0d9488",
+                          color: "#ffffff",
+                          height: 30,
+                        }}
+                        className="hover:bg-teal-700"
+                      >
+                        Chat
+                      </Button>
                     </div>
                   </div>
                 );
               })}
+
+              {/* Dashed "+ Connect Database" Card (Agent Creation Style) */}
+              <div
+                onClick={() => setModalOpen(true)}
+                style={{
+                  borderRadius: 16,
+                  border: "1.5px dashed #cbd5e1",
+                  background: "rgba(255, 255, 255, 0.55)",
+                  minHeight: 220,
+                  display: "flex",
+                  flexDirection: "column",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 10,
+                  cursor: "pointer",
+                  transition: "all 0.2s ease",
+                }}
+                className="hover:border-teal-500 hover:bg-teal-50/40 group"
+              >
+                <div
+                  style={{
+                    width: 42,
+                    height: 42,
+                    borderRadius: "50%",
+                    border: "1px solid #e2e8f0",
+                    background: "#ffffff",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    color: "#64748b",
+                  }}
+                  className="group-hover:border-teal-400 group-hover:text-teal-600"
+                >
+                  <PlusOutlined style={{ fontSize: 16 }} />
+                </div>
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    letterSpacing: "0.08em",
+                    color: "#334155",
+                    textTransform: "uppercase",
+                  }}
+                >
+                  Connect Database
+                </span>
+              </div>
             </div>
           )}
         </div>
+      </div>
+        </>
+      )}
 
-        {/* Right Column: Query & Grounded Answer Agent */}
-        <div className="lg:col-span-8 xl:col-span-8 2xl:col-span-9 flex flex-col gap-6">
+      {workspaceOpen && (
+        <>
+
+      {/* Active Database Workspace (Full Width) */}
+      <div className="w-full">
+        {/* Query & Grounded Answer Agent */}
+        <div className="flex flex-col gap-6">
           {selectedKb ? (
             <>
-              {/* Selected DB Header */}
-              <div
-                style={{
-                  backgroundColor: "#ffffff",
-                  border: "1px solid #e2e8f0",
-                  borderRadius: 16,
-                  padding: "18px 22px",
-                  boxShadow: "0 2px 10px rgba(0, 0, 0, 0.03)",
-                }}
-              >
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                  {/* Left Info: Avatar + Title + Status + Copyable ID */}
-                  <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                    <div
-                      style={{
-                        width: 46,
-                        height: 46,
-                        borderRadius: 12,
-                        background: "linear-gradient(135deg, #0d9488 0%, #0f766e 50%, #115e59 100%)",
-                        color: "#ffffff",
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        flexShrink: 0,
-                        boxShadow: "0 6px 14px -2px rgba(13, 148, 136, 0.35)",
-                      }}
-                    >
-                      <DatabaseOutlined style={{ fontSize: 22 }} />
-                    </div>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2.5 flex-wrap">
-                        <h2
-                          style={{
-                            margin: 0,
-                            fontSize: 18,
-                            fontWeight: 800,
-                            color: "#0f172a",
-                            letterSpacing: "-0.3px",
-                          }}
-                          title={selectedKb.name}
-                        >
-                          {selectedKb.name}
-                        </h2>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 700,
-                            padding: "3px 9px",
-                            borderRadius: 9999,
-                            backgroundColor: "#f0fdfa",
-                            color: "#0f766e",
-                            border: "1px solid #99f6e4",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 5,
-                          }}
-                        >
-                          <span
-                            style={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: "50%",
-                              backgroundColor: "#0d9488",
-                            }}
-                          />
-                          Active Query Agent
-                        </span>
-                      </div>
-
-                      {/* Database ID with copy button */}
-                      <div className="flex items-center gap-2 mt-1.5 flex-wrap">
-                        <span style={{ color: "#64748b", fontSize: 12, fontWeight: 500 }}>Database ID:</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard.writeText(selectedKb.id);
-                            toast.success("Database ID copied to clipboard!");
-                          }}
-                          title="Click to copy full Database ID"
-                          style={{
-                            fontFamily: "ui-monospace, monospace",
-                            fontSize: 11.5,
-                            color: "#334155",
-                            backgroundColor: "#f8fafc",
-                            border: "1px solid #cbd5e1",
-                            borderRadius: 6,
-                            padding: "2px 8px",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 6,
-                            cursor: "pointer",
-                          }}
-                          className="hover:bg-slate-100 hover:border-slate-400 transition-colors"
-                        >
-                          <span>{selectedKb.id}</span>
-                          <CopyOutlined style={{ fontSize: 11, color: "#64748b" }} />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Right Action Buttons */}
-                  <div className="shrink-0 flex items-center gap-2.5 flex-wrap">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[11px] font-semibold text-slate-500">Agent:</span>
-                      <Select
-                        allowClear
-                        placeholder="Bind AI Agent"
-                        value={selectedKb.agent_id || undefined}
-                        loading={agentBindSaving}
-                        onChange={(val) => handleBindAgentToKb(selectedKb.id, val || null)}
-                        style={{ width: 175 }}
-                        size="middle"
-                        options={agentsList.map((a) => ({ label: a.name, value: a.id }))}
-                      />
-                    </div>
-                    <Button
-                      type="primary"
-                      icon={<TableOutlined />}
-                      onClick={() => handleViewSchema(selectedKb.id)}
-                      style={{
-                        backgroundColor: "#0d6e65",
-                        borderColor: "#0d6e65",
-                        borderRadius: 10,
-                        fontWeight: 700,
-                        fontSize: 13,
-                        height: 38,
-                        padding: "0 16px",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        boxShadow: "0 2px 8px rgba(13, 110, 101, 0.35)",
-                      }}
-                    >
-                      Browse Schema
-                    </Button>
-                    {selectedKb && pipelineProgressMap[selectedKb.id]?.is_active && (
-                      <Tooltip title={pipelineProgressMap[selectedKb.id]?.current_stage_label}>
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            gap: 8,
-                            padding: "3px 10px 3px 6px",
-                            borderRadius: 10,
-                            backgroundColor: "#f0fdfa",
-                            border: "1.5px solid #99f6e4",
-                            boxShadow: "0 2px 8px rgba(13, 148, 136, 0.12)",
-                          }}
-                        >
-                          <Progress
-                            type="circle"
-                            percent={pipelineProgressMap[selectedKb.id]?.progress_percent || 0}
-                            size={26}
-                            strokeColor={{ "0%": "#14b8a6", "100%": "#0d9488" }}
-                            trailColor="#cbd5e1"
-                            strokeWidth={14}
-                            format={(pct) => (
-                              <span style={{ fontSize: 9, fontWeight: 800, color: "#0f766e" }}>
-                                {pct}%
-                              </span>
-                            )}
-                          />
-                          <div style={{ display: "flex", flexDirection: "column", textAlign: "left" }}>
-                            <span style={{ fontSize: 11, fontWeight: 700, color: "#0f766e", lineHeight: 1.2 }}>
-                              Phase 2 Syncing ({pipelineProgressMap[selectedKb.id]?.progress_percent || 0}%)
-                            </span>
-                            <span
-                              style={{
-                                fontSize: 9.5,
-                                color: "#64748b",
-                                maxWidth: 160,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                marginTop: 1,
-                              }}
-                            >
-                              {pipelineProgressMap[selectedKb.id]?.current_stage_label || "Processing stages..."}
-                            </span>
-                          </div>
-                        </div>
-                      </Tooltip>
-                    )}
-                    <Button
-                      icon={<SyncOutlined spin={Boolean(selectedKb && pipelineProgressMap[selectedKb.id]?.is_active)} />}
-                      disabled={Boolean(selectedKb && pipelineProgressMap[selectedKb.id]?.is_active)}
-                      onClick={() => handleSyncSchema(selectedKb.id)}
-                      style={{
-                        borderRadius: 10,
-                        borderColor: Boolean(selectedKb && pipelineProgressMap[selectedKb.id]?.is_active) ? "#99f6e4" : "#cbd5e1",
-                        backgroundColor: Boolean(selectedKb && pipelineProgressMap[selectedKb.id]?.is_active) ? "#f0fdfa" : "#ffffff",
-                        color: Boolean(selectedKb && pipelineProgressMap[selectedKb.id]?.is_active) ? "#0f766e" : "#334155",
-                        fontWeight: 600,
-                        fontSize: 13,
-                        height: 38,
-                        padding: "0 14px",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      {selectedKb && pipelineProgressMap[selectedKb.id]?.is_active
-                        ? `Re-Syncing (${pipelineProgressMap[selectedKb.id]?.progress_percent || 0}%)`
-                        : "Re-Sync"}
-                    </Button>
-                    <Button
-                      danger
-                      icon={<DeleteOutlined />}
-                      onClick={() => confirmDeleteDatabase(selectedKb)}
-                      style={{
-                        borderRadius: 10,
-                        borderColor: "#fecdd3",
-                        backgroundColor: "#fff1f2",
-                        color: "#e11d48",
-                        fontWeight: 600,
-                        fontSize: 13,
-                        height: 38,
-                        padding: "0 14px",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      Delete
-                    </Button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Phase 3B Navigation Tabs */}
               <Tabs
                 activeKey={activeTab}
+                renderTabBar={() => <></>}
+                style={{ margin: 0 }}
                 onChange={(key) => {
                   setActiveTab(key);
                   if (key === "telemetry" && selectedKb) {
@@ -3884,7 +4924,6 @@ export default function DatabaseKnowledgePage() {
                     fetchSourceTablesAndDuckDB(selectedKb.id);
                   }
                 }}
-                style={{ marginTop: 4 }}
                 items={[
                   {
                     key: "query",
@@ -3895,269 +4934,357 @@ export default function DatabaseKnowledgePage() {
                       </span>
                     ),
                     children: (
-                      <div className="flex flex-col gap-4">
-                        {/* Query Input Box */}
-                        <div
-                          style={{
-                            backgroundColor: "#ffffff",
-                            border: "1.5px solid #e2e8f0",
-                            borderRadius: 16,
-                            padding: "16px 20px",
-                            boxShadow: "0 4px 16px -2px rgba(0, 0, 0, 0.05)",
-                            transition: "border 0.2s ease, box-shadow 0.2s ease",
-                          }}
-                          className="hover:border-slate-300 focus-within:border-teal-500 focus-within:ring-2 focus-within:ring-teal-500/20"
+                      <div className="flex flex-col lg:flex-row h-[calc(100vh-96px)] overflow-hidden">
+                        {/* Desktop Collapsible Sidebar */}
+                        <aside
+                          className={`hidden lg:flex flex-col shrink-0 border-r border-slate-200 bg-white transition-all duration-200 overflow-hidden ${
+                            desktopSidebarOpen ? "w-[272px]" : "w-0 border-r-0"
+                          }`}
                         >
-                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full">
-                            <div className="relative flex-1 flex items-center">
-                              <SearchOutlined
-                                style={{
-                                  position: "absolute",
-                                  left: 14,
-                                  fontSize: 16,
-                                  color: "#94a3b8",
-                                  pointerEvents: "none",
-                                }}
-                              />
-                              <input
+                          {desktopSidebarOpen && (
+                            <DatabaseChatSidebar
+                              groupedChatSessions={groupedChatSessions}
+                              totalSessionsCount={chatSessions.length}
+                              activeChatSessionId={activeChatSessionId}
+                              editingSessionId={editingSessionId}
+                              editingSessionTitle={editingSessionTitle}
+                              renamingSessionId={renamingSessionId}
+                              onStartNewChat={handleStartNewChat}
+                              onLoadSession={handleLoadChatSession}
+                              onStartRename={(sess) => {
+                                setEditingSessionId(sess.id);
+                                setEditingSessionTitle(sess.title || "");
+                              }}
+                              onChangeEditingTitle={setEditingSessionTitle}
+                              onSubmitRename={handleRenameChatSession}
+                              onCancelRename={() => {
+                                setEditingSessionId(null);
+                                setEditingSessionTitle("");
+                              }}
+                              onDeleteSession={handleDeleteChatSession}
+                            />
+                          )}
+                        </aside>
+
+                        {/* Mobile Session History Drawer */}
+                        <Drawer
+                          zIndex={10000}
+                          placement="left"
+                          open={mobileSidebarOpen}
+                          onClose={() => setMobileSidebarOpen(false)}
+                          size={280}
+                          closeIcon={null}
+                          styles={{ body: { padding: 0, height: "100%" } }}
+                        >
+                          <DatabaseChatSidebar
+                            groupedChatSessions={groupedChatSessions}
+                            totalSessionsCount={chatSessions.length}
+                            activeChatSessionId={activeChatSessionId}
+                            editingSessionId={editingSessionId}
+                            editingSessionTitle={editingSessionTitle}
+                            renamingSessionId={renamingSessionId}
+                            onStartNewChat={handleStartNewChat}
+                            onLoadSession={handleLoadChatSession}
+                            onStartRename={(sess) => {
+                              setEditingSessionId(sess.id);
+                              setEditingSessionTitle(sess.title || "");
+                            }}
+                            onChangeEditingTitle={setEditingSessionTitle}
+                            onSubmitRename={handleRenameChatSession}
+                            onCancelRename={() => {
+                              setEditingSessionId(null);
+                              setEditingSessionTitle("");
+                            }}
+                            onDeleteSession={handleDeleteChatSession}
+                          />
+                        </Drawer>
+
+                        {/* Right Main Area: Header + Scrollable Results + Pinned Bottom Chat Box */}
+                        <div
+                          className="flex-1 flex flex-col min-w-0 overflow-hidden"
+                          style={{
+                            backgroundImage: "radial-gradient(#cbd5e1 1px, transparent 1px)",
+                            backgroundSize: "24px 24px",
+                          }}
+                        >
+                          {/* Top Chat Bar (Sidebar toggle + active KB + Mobile New Query) */}
+                          <div className="w-full px-4 md:px-6 py-2.5 border-b border-slate-200/80 bg-white/85 backdrop-blur-md flex items-center justify-between gap-2 shrink-0 z-10">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Button
                                 type="text"
-                                placeholder="Ask any natural-language question about this database..."
+                                icon={<MenuOutlined />}
+                                onClick={() => {
+                                  if (typeof window !== "undefined" && window.innerWidth >= 1024) {
+                                    setDesktopSidebarOpen((prev) => !prev);
+                                  } else {
+                                    setMobileSidebarOpen((prev) => !prev);
+                                  }
+                                }}
+                                className="hover:bg-slate-100 rounded-lg"
+                                title="Toggle chat history"
+                              />
+                              <span className="font-bold text-sm text-slate-800 truncate">
+                                Database Chat
+                              </span>
+                              <span className="hidden sm:inline-block text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200 truncate max-w-[220px]">
+                                {selectedKb.name} • {selectedKb.database_type?.toUpperCase() || "DB"}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              {activeChatSessionId && (
+                                <span className="hidden md:inline-block text-[11px] text-slate-500 font-medium truncate max-w-[200px]">
+                                  {chatSessions.find((s) => s.id === activeChatSessionId)?.title || "Active Session"}
+                                </span>
+                              )}
+                              <Button
+                                size="small"
+                                onClick={handleStartNewChat}
+                                className="lg:hidden"
+                                style={{
+                                  borderRadius: 8,
+                                  borderColor: "#0d9488",
+                                  color: "#0f766e",
+                                  backgroundColor: "#ecfdf5",
+                                  fontWeight: 600,
+                                  fontSize: 12,
+                                }}
+                              >
+                                + New Query
+                              </Button>
+                            </div>
+                          </div>
+
+                          <div className="flex-1 flex flex-col justify-between gap-3 min-w-0 p-4 md:p-5 overflow-hidden">
+                          {/* Bottom-Center Chat Box (Full Width, pinned at bottom via order-2) */}
+                          <div className="w-full shrink-0 order-2">
+                            <div
+                              style={{
+                                backgroundColor: "#ffffff",
+                                border: "1px solid #d1e7e2",
+                                borderRadius: 18,
+                                padding: "14px 18px",
+                                boxShadow: "0 10px 30px rgba(13, 148, 136, 0.08)",
+                              }}
+                            >
+                              <div className="flex items-center justify-between mb-2">
+                                <span style={{ fontSize: 12, fontWeight: 600, color: "#64748b" }}>
+                                  Natural Language Query Agent
+                                </span>
+                                <span
+                                  style={{
+                                    backgroundColor: "#ecfdf5",
+                                    color: "#0d9488",
+                                    padding: "2px 10px",
+                                    borderRadius: 9999,
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    border: "1px solid #a7f3d0",
+                                  }}
+                                >
+                                  {selectedKb.name} • {selectedKb.database_type?.toUpperCase() || "DB"}
+                                </span>
+                              </div>
+
+                              {/* Lite / Subtle Quick Templates inside the chat box */}
+                              <div className="flex flex-wrap gap-1.5 mb-2.5">
+                                {[
+                                  { label: "📈 Monthly sales trend", text: "Show monthly sales trend for the last 6 months" },
+                                  { label: "🏆 Top 5 categories", text: "Top 5 product categories by total revenue" },
+                                  { label: "👥 Top 5 departments", text: "Show top 5 departments by headcount" },
+                                  { label: "📋 Active employees", text: "List all active employees and their roles" },
+                                ].map((tpl, pIdx) => (
+                                  <button
+                                    key={pIdx}
+                                    type="button"
+                                    onClick={() => setUserQuery(tpl.text)}
+                                    style={{
+                                      fontSize: 12,
+                                      padding: "4px 10px",
+                                      borderRadius: 9999,
+                                      border: "1px dashed rgba(13, 148, 136, 0.22)",
+                                      backgroundColor: "rgba(13, 148, 136, 0.03)",
+                                      color: "rgba(15, 23, 42, 0.5)",
+                                      cursor: "pointer",
+                                      transition: "all 0.18s ease",
+                                    }}
+                                    className="hover:bg-teal-50 hover:border-teal-400 hover:text-teal-700"
+                                  >
+                                    {tpl.label}
+                                  </button>
+                                ))}
+                              </div>
+
+                              <textarea
+                                placeholder={`Ask any natural-language question about ${selectedKb.name}...`}
                                 value={userQuery}
                                 onChange={(e) => setUserQuery(e.target.value)}
                                 onKeyDown={(e) => {
-                                  if (e.key === "Enter" && !queryLoading) {
+                                  if (e.key === "Enter" && !e.shiftKey && !queryLoading) {
+                                    e.preventDefault();
                                     handleRunQuery();
                                   }
                                 }}
                                 disabled={queryLoading}
+                                rows={2}
                                 style={{
                                   width: "100%",
-                                  paddingLeft: 42,
-                                  paddingRight: 14,
-                                  paddingTop: 10,
-                                  paddingBottom: 10,
-                                  borderRadius: 10,
-                                  border: "1px solid #cbd5e1",
-                                  backgroundColor: "#faf9f6",
-                                  color: "#1e293b",
-                                  fontSize: 14,
-                                  fontWeight: 500,
+                                  border: "none",
                                   outline: "none",
+                                  resize: "none",
+                                  fontSize: 14,
+                                  lineHeight: 1.5,
+                                  color: "#0f172a",
+                                  backgroundColor: "transparent",
                                 }}
-                                className="focus:border-teal-500 focus:bg-white transition-all placeholder:text-slate-400"
+                                className="placeholder:text-slate-400"
                               />
-                            </div>
-                            <Button
-                              type="primary"
-                              size="large"
-                              loading={queryLoading}
-                              onClick={() => handleRunQuery()}
-                              style={{
-                                backgroundColor: "#0d6e65",
-                                borderColor: "#0d6e65",
-                                borderRadius: 10,
-                                fontWeight: 700,
-                                fontSize: 13,
-                                height: 42,
-                                paddingLeft: 22,
-                                paddingRight: 22,
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                boxShadow: "0 2px 10px rgba(13, 110, 101, 0.35)",
-                              }}
-                              className="shrink-0"
-                            >
-                              Ask Database
-                            </Button>
-                            <Button
-                              size="large"
-                              loading={rephraseLoading}
-                              onClick={() => {
-                                if (!isRephraseEnabled) {
-                                  handleToggleRephrase(true);
-                                } else {
-                                  handleFetchRephrasings();
-                                }
-                              }}
-                              style={{
-                                backgroundColor: rephrasePanelOpen ? "#fef3c7" : "#ffffff",
-                                borderColor: rephrasePanelOpen ? "#f59e0b" : "#cbd5e1",
-                                color: rephrasePanelOpen ? "#92400e" : "#334155",
-                                borderRadius: 10,
-                                fontWeight: 600,
-                                fontSize: 13,
-                                height: 42,
-                                paddingLeft: 16,
-                                paddingRight: 16,
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                boxShadow: "0 1px 3px rgba(0,0,0,0.05)",
-                              }}
-                              className="shrink-0 hover:border-amber-400 hover:text-amber-700 transition-all"
-                              title="Generate 3 schema-aligned query interpretations you can choose & edit"
-                            >
-                              <span style={{ fontSize: 16 }}>✨</span> 3 Ways Rephrase
-                            </Button>
-                          </div>
 
-                          {/* Quick Suggested Queries & Feature Toggles Row */}
-                          <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
-                            {/* Left: Suggested queries (2 concise chips for clean single-row alignment) */}
-                            <div className="flex items-center gap-2 flex-wrap flex-1 min-w-0">
-                              <span style={{ fontSize: 11, fontWeight: 700, color: "#94a3b8", textTransform: "uppercase", letterSpacing: "0.5px" }} className="shrink-0">
-                                Suggested:
-                              </span>
-                              {[
-                                "Show top 5 departments by headcount",
-                                "List all active employees and their roles",
-                              ].map((promptText, pIdx) => (
-                                <button
-                                  key={pIdx}
-                                  type="button"
-                                  onClick={() => setUserQuery(promptText)}
-                                  style={{
-                                    fontSize: 11.5,
-                                    fontWeight: 500,
-                                    color: "#475569",
-                                    backgroundColor: "#f8fafc",
-                                    border: "1px solid #e2e8f0",
-                                    borderRadius: 6,
-                                    padding: "3px 10px",
-                                    cursor: "pointer",
-                                    transition: "all 0.15s ease",
-                                  }}
-                                  className="hover:bg-teal-50 hover:text-teal-700 hover:border-teal-200 whitespace-nowrap"
-                                >
-                                  {promptText}
-                                </button>
-                              ))}
-                            </div>
-
-                            {/* Right: Auto Charts & Rephrasing Toggle Buttons */}
-                            <div className="shrink-0 flex items-center gap-2 flex-wrap">
-                              <div
-                                onClick={() => handleToggleChart(!isChartEnabled)}
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 8,
-                                  padding: "5px 12px",
-                                  borderRadius: 8,
-                                  cursor: "pointer",
-                                  backgroundColor: isChartEnabled ? "#f0fdfa" : "#f8fafc",
-                                  border: isChartEnabled ? "1.5px solid #0d9488" : "1.5px solid #cbd5e1",
-                                  boxShadow: isChartEnabled
-                                    ? "0 2px 8px rgba(13, 148, 136, 0.2)"
-                                    : "0 1px 2px rgba(0, 0, 0, 0.04)",
-                                  transition: "all 0.2s ease",
-                                }}
-                                className="hover:border-teal-500 select-none"
-                                title="Turn ON to generate automatic Apache ECharts visualizations, or turn OFF for table/text results only"
-                              >
-                                <Switch
-                                  size="small"
-                                  checked={isChartEnabled}
-                                  onChange={(checked, e) => {
-                                    e?.stopPropagation();
-                                    handleToggleChart(checked);
-                                  }}
-                                  style={{
-                                    backgroundColor: isChartEnabled ? "#0d9488" : undefined,
-                                  }}
-                                />
-                                <div className="flex items-center gap-1.5">
-                                  <BarChartOutlined
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 mt-1.5 border-t border-slate-100">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleChart(!isChartEnabled)}
                                     style={{
-                                      fontSize: 13,
-                                      color: isChartEnabled ? "#0f766e" : "#64748b",
-                                    }}
-                                  />
-                                  <span
-                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 6,
+                                      padding: "5px 11px",
+                                      borderRadius: 9999,
                                       fontSize: 12,
-                                      fontWeight: 700,
+                                      fontWeight: 500,
+                                      border: isChartEnabled ? "1px solid #14b8a6" : "1px solid #e2e8f0",
+                                      backgroundColor: isChartEnabled ? "#ecfdf5" : "#f8fafc",
                                       color: isChartEnabled ? "#0f766e" : "#475569",
+                                      cursor: "pointer",
                                     }}
                                   >
-                                    Generate Charts
-                                  </span>
-                                  <span
+                                    📊 Generate Charts: {isChartEnabled ? "ON" : "OFF"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleRephrase(!isRephraseEnabled)}
                                     style={{
-                                      fontSize: 10,
-                                      fontWeight: 800,
-                                      padding: "1px 6px",
-                                      borderRadius: 4,
-                                      textTransform: "uppercase",
-                                      letterSpacing: "0.5px",
-                                      backgroundColor: isChartEnabled ? "#ccfbf1" : "#e2e8f0",
-                                      color: isChartEnabled ? "#0f766e" : "#64748b",
-                                    }}
-                                  >
-                                    {isChartEnabled ? "ON" : "OFF"}
-                                  </span>
-                                </div>
-                              </div>
-                              <div
-                                onClick={() => handleToggleRephrase(!isRephraseEnabled)}
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  gap: 8,
-                                  padding: "5px 12px",
-                                  borderRadius: 8,
-                                  cursor: "pointer",
-                                  backgroundColor: isRephraseEnabled ? "#f0fdfa" : "#f8fafc",
-                                  border: isRephraseEnabled ? "1.5px solid #0d9488" : "1.5px solid #cbd5e1",
-                                  boxShadow: isRephraseEnabled
-                                    ? "0 2px 8px rgba(13, 148, 136, 0.2)"
-                                    : "0 1px 2px rgba(0, 0, 0, 0.04)",
-                                  transition: "all 0.2s ease",
-                                }}
-                                className="hover:border-teal-500 select-none"
-                                title="Click to toggle AI Query Rephrasing mode"
-                              >
-                                <Switch
-                                  size="small"
-                                  checked={isRephraseEnabled}
-                                  onChange={(checked, e) => {
-                                    e?.stopPropagation();
-                                    handleToggleRephrase(checked);
-                                  }}
-                                  style={{
-                                    backgroundColor: isRephraseEnabled ? "#0d9488" : undefined,
-                                  }}
-                                />
-                                <div className="flex items-center gap-1.5">
-                                  <span
-                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 6,
+                                      padding: "5px 11px",
+                                      borderRadius: 9999,
                                       fontSize: 12,
-                                      fontWeight: 700,
+                                      fontWeight: 500,
+                                      border: isRephraseEnabled ? "1px solid #14b8a6" : "1px solid #e2e8f0",
+                                      backgroundColor: isRephraseEnabled ? "#ecfdf5" : "#f8fafc",
                                       color: isRephraseEnabled ? "#0f766e" : "#475569",
+                                      cursor: "pointer",
                                     }}
                                   >
-                                    {isRephraseEnabled ? "Activate Rephrasing !!" : "Query Rephrasing"}
-                                  </span>
-                                  <span
+                                    ✨ Query Rephrasing: {isRephraseEnabled ? "ON" : "OFF"}
+                                  </button>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <Button
+                                    size="small"
+                                    loading={rephraseLoading}
+                                    onClick={() => {
+                                      if (!isRephraseEnabled) {
+                                        handleToggleRephrase(true);
+                                      } else {
+                                        handleFetchRephrasings();
+                                      }
+                                    }}
                                     style={{
-                                      fontSize: 10,
-                                      fontWeight: 800,
-                                      padding: "1px 6px",
-                                      borderRadius: 4,
-                                      textTransform: "uppercase",
-                                      letterSpacing: "0.5px",
-                                      backgroundColor: isRephraseEnabled ? "#ccfbf1" : "#e2e8f0",
-                                      color: isRephraseEnabled ? "#0f766e" : "#64748b",
+                                      backgroundColor: rephrasePanelOpen ? "#fef3c7" : "#ffffff",
+                                      borderColor: rephrasePanelOpen ? "#f59e0b" : "#e2e8f0",
+                                      color: rephrasePanelOpen ? "#92400e" : "#334155",
+                                      borderRadius: 10,
+                                      fontWeight: 600,
+                                      fontSize: 12,
+                                      height: 34,
+                                      paddingLeft: 12,
+                                      paddingRight: 12,
                                     }}
                                   >
-                                    {isRephraseEnabled ? "ON" : "OFF"}
-                                  </span>
+                                    ✨ 3 Ways Rephrase
+                                  </Button>
+                                  <Button
+                                    type="primary"
+                                    size="small"
+                                    loading={queryLoading}
+                                    onClick={() => handleRunQuery()}
+                                    style={{
+                                      backgroundColor: "#0d9488",
+                                      borderColor: "#0d9488",
+                                      borderRadius: 10,
+                                      fontWeight: 600,
+                                      fontSize: 12,
+                                      height: 34,
+                                      paddingLeft: 16,
+                                      paddingRight: 16,
+                                    }}
+                                  >
+                                    Ask Database
+                                  </Button>
                                 </div>
                               </div>
                             </div>
                           </div>
-                        </div>
+
+                          {/* Scrollable Results & Pipeline Area (order-1, above chat box) */}
+                          <div
+                            ref={chatScrollContainerRef}
+                            onScroll={handleChatScroll}
+                            className="flex-1 overflow-y-auto flex flex-col gap-5 order-1 pr-1 custom-scrollbar"
+                          >
+                            {sessionLoading ? (
+                              <div className="flex-1 flex flex-col items-center justify-center py-12 gap-3">
+                                <Spin size="large" />
+                                <span className="text-xs font-medium text-slate-500">
+                                  Loading conversation turns...
+                                </span>
+                              </div>
+                            ) : (
+                              <>
+                                {chatTurns.map((turn, idx) => (
+                                  <DatabaseTurnItem
+                                    key={turn.id}
+                                    turn={turn}
+                                    userInitials={userInitials}
+                                    selectedKb={selectedKb}
+                                    isVisualizationLoading={
+                                      idx === chatTurns.length - 1 && visualizationLoading
+                                    }
+                                    onInspectTrace={(selectedTurn) => {
+                                      setInspectedTrace(null);
+                                      setActiveTraceTurn(selectedTurn);
+                                      setObservabilityOpen(true);
+                                    }}
+                                    onOpenDetailModal={(modalData) => setDetailModalData(modalData)}
+                                    onUpdateVisualization={handleUpdateTurnVisualization}
+                                    onReRunQuery={(qText) => handleRunQuery(qText)}
+                                  />
+                                ))}
+
+                                {!queryLoading &&
+                                  chatTurns.length === 0 &&
+                                  !activePendingQuery &&
+                                  !disambiguationData &&
+                                  !streamError &&
+                                  !isCancelled && (
+                                    <div className="flex-1 flex flex-col items-center justify-center py-6 text-center">
+                                      <Title
+                                        level={2}
+                                        style={{ color: "#0f172a", marginBottom: 8, fontWeight: 700, fontSize: 30 }}
+                                      >
+                                        Hello {userName}! What can I do for you?
+                                      </Title>
+                                      <Paragraph style={{ color: "#64748b", margin: 0, fontSize: 15 }}>
+                                        Your query results, SQL, and charts will appear here.
+                                      </Paragraph>
+                                    </div>
+                                  )}
+                              </>
+                            )}
 
                         {/* Standalone 3-Way Rephrasing Studio under search box when Rephrase is ON */}
                         {isRephraseEnabled && (rephrasePanelOpen || rephraseOptions.length > 0) && !disambiguationData && !queryLoading && (
@@ -4279,7 +5406,7 @@ export default function DatabaseKnowledgePage() {
                                               lineHeight: 1.35,
                                             }}
                                           >
-                                            "{opt.rephrased_query}"
+                                            &quot;{opt.rephrased_query}&quot;
                                           </div>
                                         </div>
                                         <div style={{ fontSize: 10.5, color: "#64748b", lineHeight: 1.3 }}>
@@ -4347,7 +5474,7 @@ export default function DatabaseKnowledgePage() {
                                       handleRunQuery(userQuery);
                                     }}
                                   >
-                                    Execute Original Query ("{userQuery.length > 25 ? userQuery.slice(0, 25) + '...' : userQuery}")
+                                    Execute Original Query (&quot;{userQuery.length > 25 ? userQuery.slice(0, 25) + '...' : userQuery}&quot;)
                                   </Button>
                                   <Button
                                     type="text"
@@ -4495,7 +5622,7 @@ export default function DatabaseKnowledgePage() {
                                         return aliasMap[tbl] || aliasMap[tbl.toLowerCase()] || [];
                                       };
 
-                                      let displayTables: { name: string; isCandidate: boolean; score?: number; isBackup?: boolean }[] = [];
+                                      const displayTables: { name: string; isCandidate: boolean; score?: number; isBackup?: boolean }[] = [];
                                       const seenNames = new Set<string>();
 
                                       rawCandidates.forEach((c: any) => {
@@ -4821,7 +5948,7 @@ export default function DatabaseKnowledgePage() {
                                                                 lineHeight: 1.35,
                                                               }}
                                                             >
-                                                              "{opt.rephrased_query}"
+                                                              &quot;{opt.rephrased_query}&quot;
                                                             </div>
                                                           </div>
                                                           <div style={{ fontSize: 10.5, color: "#64748b", lineHeight: 1.3 }}>
@@ -4902,13 +6029,14 @@ export default function DatabaseKnowledgePage() {
                                                   onClick={() => {
                                                     const sel = [...selectedTablesForExecution];
                                                     const strat = sel.length > 1 ? multiTableStrategy : undefined;
+                                                    const origQ = activePendingQuery || userQuery;
                                                     setDisambiguationData(null);
                                                     setSelectedTablesForExecution([]);
                                                     setTableSearchFilter("");
-                                                    handleRunQuery(userQuery, undefined, sel, strat);
+                                                    handleRunQuery(origQ, undefined, sel, strat);
                                                   }}
                                                 >
-                                                  Execute Original Query ("{userQuery.length > 25 ? userQuery.slice(0, 25) + '...' : userQuery}")
+                                                  Execute Original Query (&quot;{(activePendingQuery || userQuery).length > 25 ? (activePendingQuery || userQuery).slice(0, 25) + "..." : (activePendingQuery || userQuery)}&quot;)
                                                 </Button>
                                               </>
                                             ) : (
@@ -4925,10 +6053,11 @@ export default function DatabaseKnowledgePage() {
                                                 onClick={() => {
                                                   const sel = [...selectedTablesForExecution];
                                                   const strat = sel.length > 1 ? multiTableStrategy : undefined;
+                                                  const origQ = activePendingQuery || userQuery;
                                                   setDisambiguationData(null);
                                                   setSelectedTablesForExecution([]);
                                                   setTableSearchFilter("");
-                                                  handleRunQuery(userQuery, undefined, sel, strat);
+                                                  handleRunQuery(origQ, undefined, sel, strat);
                                                 }}
                                               >
                                                 Execute on {selectedTablesForExecution.length} Selected Table{selectedTablesForExecution.length === 1 ? "" : "s"}
@@ -4942,6 +6071,8 @@ export default function DatabaseKnowledgePage() {
                                               size="small"
                                               onClick={() => {
                                                 setDisambiguationData(null);
+                                                setActivePendingQuery(null);
+                                                setStreamEvents([]);
                                                 setSelectedTablesForExecution([]);
                                                 setActiveSelectedTables([]);
                                                 setActiveExecutionStrategy(undefined);
@@ -5008,6 +6139,8 @@ export default function DatabaseKnowledgePage() {
                                         size="small"
                                         onClick={() => {
                                           setDisambiguationData(null);
+                                          setActivePendingQuery(null);
+                                          setStreamEvents([]);
                                           setActiveSelectedTables([]);
                                           setActiveExecutionStrategy(undefined);
                                           setActiveResolvedEntities([]);
@@ -5023,356 +6156,66 @@ export default function DatabaseKnowledgePage() {
                           </div>
                         )}
 
-                        {/* Real-Time Pipeline Progress Stepper (Phase 3E) */}
-                        {(queryLoading || streamEvents.length > 0 || streamError || isCancelled) && (
-                          <div className="mt-2">
-                            <DatabasePipelineProgress
-                              events={streamEvents}
-                              isStreaming={queryLoading}
-                              onCancel={handleCancelQuery}
-                              error={streamError}
-                              cancelled={isCancelled}
-                            />
+                        {/* Active Pending Turn: Always show user bubble above pipeline progress during streaming / error / cancel / disambiguation */}
+                        {(queryLoading || streamError || isCancelled || (disambiguationData && activePendingQuery)) && (
+                          <div className="flex flex-col gap-3 mt-1">
+                            {activePendingQuery && (
+                              <div className="flex items-start justify-end gap-2.5">
+                                <div className="flex flex-col items-end gap-1 max-w-2xl">
+                                  <div className="bg-teal-600 text-white px-4 py-2.5 rounded-2xl rounded-tr-sm text-sm font-medium shadow-sm break-words whitespace-pre-wrap">
+                                    {activePendingQuery}
+                                  </div>
+                                </div>
+                                <div className="w-8 h-8 rounded-full bg-gradient-to-br from-[#0fb5a1] to-[#0a8576] text-white font-bold text-xs flex items-center justify-center shrink-0 mt-1 shadow-sm">
+                                  {userInitials}
+                                </div>
+                              </div>
+                            )}
+
+                            {(queryLoading || streamError || isCancelled) && (
+                              <div className="pl-0 md:pl-10">
+                                <DatabasePipelineProgress
+                                  forceShow={false}
+                                  events={streamEvents}
+                                  isStreaming={queryLoading}
+                                  onCancel={handleCancelQuery}
+                                  error={streamError}
+                                  cancelled={isCancelled}
+                                />
+                              </div>
+                            )}
                           </div>
                         )}
 
-                        {groundedAnswer && !queryLoading && (
-                          <Card
-                            style={{
-                              background: "var(--app-surface)",
-                              borderColor: "var(--app-border)",
-                              borderRadius: 16,
-                              boxShadow: "0 4px 20px rgba(0, 0, 0, 0.05)",
-                              marginBottom: "2.5rem",
-                            }}
-                            styles={{ body: { padding: 24 } }}
-                          >
-                            {/* Executive Header: Status Badges & Action Toolbar */}
-                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[var(--app-border)] pb-4">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <Tag
-                                  color={groundedAnswer.grounding_status.includes("VERIFIED") ? "green" : "cyan"}
-                                  icon={<CheckCircleOutlined />}
-                                  style={{ padding: "3px 8px", borderRadius: 10, fontWeight: 600 }}
-                                >
-                                  {groundedAnswer.grounding_status.replace("GroundingStatus.", "").replace("_", " ")}
-                                </Tag>
-                                <Tag
-                                  color={groundedAnswer.verification_status === "PASSED" ? "blue" : "orange"}
-                                  icon={<SafetyCertificateOutlined />}
-                                  style={{ padding: "3px 8px", borderRadius: 10 }}
-                                >
-                                  VERIFICATION: {groundedAnswer.verification_status}
-                                </Tag>
-                                <Tag
-                                  color="purple"
-                                  style={{ padding: "3px 8px", borderRadius: 10 }}
-                                >
-                                  {groundedAnswer.answer_type.toUpperCase()}
-                                </Tag>
-                                {(groundedAnswer.row_count !== undefined || effectiveRows.length > 0) && (
-                                  <Tag color="geekblue" style={{ padding: "3px 8px", borderRadius: 10 }}>
-                                    {groundedAnswer.row_count || effectiveRows.length} {(groundedAnswer.row_count || effectiveRows.length) === 1 ? "Record" : "Records"}
-                                  </Tag>
-                                )}
-                                {groundedAnswer.pipeline_trace?.execution?.execution_time_ms && (
-                                  <Tag color="default" style={{ padding: "3px 8px", borderRadius: 10 }}>
-                                    ⚡ {groundedAnswer.pipeline_trace.execution.execution_time_ms.toFixed(1)} ms
-                                  </Tag>
-                                )}
-                              </div>
+                        <div ref={bottomRef} />
+                          </div>
+                          </div>
+                        </div>
 
-                              <div className="shrink-0 flex items-center gap-2">
-                                <Tooltip title="Copy full response text to clipboard">
-                                  <Button
-                                    icon={<CopyOutlined />}
-                                    onClick={handleCopyAnswer}
-                                    size="small"
-                                  >
-                                    {copiedAnswer ? "Copied!" : "Copy Answer"}
-                                  </Button>
-                                </Tooltip>
-                                {effectiveRows.length > 0 && (
-                                  <Tooltip title="Export records as CSV spreadsheet">
-                                    <Button
-                                      icon={<DownloadOutlined />}
-                                      onClick={handleExportCSV}
-                                      size="small"
-                                    >
-                                      Export CSV
-                                    </Button>
-                                  </Tooltip>
-                                )}
-                                <Button
-                                  icon={<EyeOutlined />}
-                                  onClick={() => {
-                                    setInspectedTrace(null);
-                                    setObservabilityOpen(true);
-                                  }}
-                                  size="small"
-                                >
-                                  Inspect Trace
-                                </Button>
-                              </div>
+                        {/* Shared Full Cell Detail Modal */}
+                        <Modal
+                          open={!!detailModalData}
+                          onCancel={() => setDetailModalData(null)}
+                          footer={[
+                            <Button key="close" type="primary" onClick={() => setDetailModalData(null)}>
+                              Close
+                            </Button>,
+                          ]}
+                          title={
+                            <div className="flex items-center gap-2">
+                              <FileTextOutlined className="text-teal-500" />
+                              <span className="text-sm font-semibold text-[var(--app-text)]">
+                                {detailModalData?.title || "Field Content"}
+                              </span>
                             </div>
-
-                            {/* Query Execution Notices */}
-                            {groundedAnswer.warnings && groundedAnswer.warnings.length > 0 && (
-                              <div className="mt-4">
-                                <Alert
-                                  type="warning"
-                                  showIcon
-                                  title="Query Execution Notices"
-                                  description={
-                                    <ul className="list-disc pl-4 text-xs mt-1">
-                                      {groundedAnswer.warnings.map((w, i) => (
-                                        <li key={i}>{w}</li>
-                                      ))}
-                                    </ul>
-                                  }
-                                />
-                              </div>
-                            )}
-
-                            {/* Main Content Area */}
-                            {(isTabularAnswer && effectiveRows.length > 0) || hasChartView ? (
-                              <div className="mt-5">
-                                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-3">
-                                  <div className="flex items-center gap-2">
-                                    <Text strong style={{ fontSize: 15, color: "var(--app-text)" }}>
-                                      Relational Result Set ({groundedAnswer.row_count || effectiveRows.length} {(groundedAnswer.row_count || effectiveRows.length) === 1 ? "Record" : "Records"})
-                                    </Text>
-                                    {groundedAnswer.truncated && (
-                                      <Tag color="orange">Truncated to Safe Limit</Tag>
-                                    )}
-                                  </div>
-
-                                  <div className="flex flex-wrap items-center gap-3">
-                                    {effectiveAnswerViewMode === "formatted" && effectiveRows.length > 0 && (
-                                      <Input
-                                        size="small"
-                                        prefix={<SearchOutlined style={{ color: "#8c8c8c" }} />}
-                                        placeholder="Filter records..."
-                                        value={tableFilter}
-                                        onChange={(e) => setTableFilter(e.target.value)}
-                                        allowClear
-                                        style={{ width: 220 }}
-                                      />
-                                    )}
-                                    <Radio.Group
-                                      size="small"
-                                      value={effectiveAnswerViewMode}
-                                      onChange={(e) => setAnswerViewMode(e.target.value)}
-                                    >
-                                      <Radio.Button value="formatted">Table View</Radio.Button>
-                                      {hasChartView ? (
-                                        <Radio.Button value="chart">
-                                          <span className="inline-flex items-center gap-1">
-                                            <BarChartOutlined /> Chart View
-                                          </span>
-                                        </Radio.Button>
-                                      ) : visualizationLoading ? (
-                                        <Radio.Button value="chart" disabled title="Preparing chart visualization...">
-                                          <span className="inline-flex items-center gap-1.5 text-teal-600">
-                                            <LoadingOutlined spin /> Chart View
-                                          </span>
-                                        </Radio.Button>
-                                      ) : null}
-                                      <Radio.Button value="raw">Raw Markdown</Radio.Button>
-                                    </Radio.Group>
-                                  </div>
-                                </div>
-
-                                {effectiveAnswerViewMode === "formatted" ? (
-                                  <div className="space-y-4">
-                                    {cleanIntroHtml && (
-                                      <div className="relative mb-3">
-                                        <div
-                                          className="grounded-markdown-container text-sm text-[var(--app-text)] inline"
-                                          dangerouslySetInnerHTML={{ __html: cleanIntroHtml }}
-                                        />
-                                        {rawProvenanceText && (
-                                          <Popover
-                                            trigger="click"
-                                            placement="bottomLeft"
-                                            overlayClassName="source-provenance-popover"
-                                            content={
-                                              <div style={{ maxWidth: 460, maxHeight: 360, overflowY: "auto" }} className="p-1">
-                                                <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-200 dark:border-gray-700">
-                                                  <span className="font-semibold text-xs text-teal-600 dark:text-teal-400 flex items-center gap-1.5">
-                                                    <DatabaseOutlined /> Data Source & Provenance
-                                                  </span>
-                                                </div>
-                                                <div
-                                                  className="grounded-markdown-container text-xs text-[var(--app-text)] font-sans leading-relaxed"
-                                                  dangerouslySetInnerHTML={{ __html: provenanceHtml }}
-                                                />
-                                              </div>
-                                            }
-                                          >
-                                            <button
-                                              type="button"
-                                              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 ml-2 rounded-full border text-xs font-medium cursor-pointer transition-all shadow-sm align-middle"
-                                              style={{
-                                                backgroundColor: "var(--app-surface-muted, #f1f5f9)",
-                                                borderColor: "var(--app-border, #cbd5e1)",
-                                                color: "var(--app-text, #334155)",
-                                              }}
-                                              title="Click to view Data Source & Provenance"
-                                            >
-                                              <span
-                                                style={{
-                                                  width: 14,
-                                                  height: 14,
-                                                  borderRadius: "50%",
-                                                  backgroundColor: "#0d9488",
-                                                  color: "#ffffff",
-                                                  display: "inline-flex",
-                                                  alignItems: "center",
-                                                  justifyContent: "center",
-                                                  fontSize: 8,
-                                                  fontWeight: 700,
-                                                }}
-                                              >
-                                                <DatabaseOutlined style={{ fontSize: 7 }} />
-                                              </span>
-                                              <span>Source</span>
-                                              <DownOutlined style={{ fontSize: 9, opacity: 0.7 }} />
-                                            </button>
-                                          </Popover>
-                                        )}
-                                      </div>
-                                    )}
-                                    <div className="w-full overflow-hidden rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)]">
-                                      <Table
-                                        className="database-evidence-table"
-                                        size="small"
-                                        bordered
-                                        dataSource={filteredEvidenceRows.map((r, i) => ({ ...r, key: i }))}
-                                        columns={disambiguatedColumns}
-                                        pagination={{
-                                          defaultPageSize: 10,
-                                          pageSizeOptions: ["10", "25", "50", "100"],
-                                          showSizeChanger: true,
-                                          showTotal: (total, range) => `Showing ${range[0]}-${range[1]} of ${total} records`,
-                                        }}
-                                        scroll={{ x: "max-content", y: 460 }}
-                                        style={{
-                                          background: "var(--app-surface)",
-                                        }}
-                                      />
-                                    </div>
-
-                                    {/* Full Cell Detail Modal */}
-                                    <Modal
-                                      open={!!detailModalData}
-                                      onCancel={() => setDetailModalData(null)}
-                                      footer={[
-                                        <Button key="close" type="primary" onClick={() => setDetailModalData(null)}>
-                                          Close
-                                        </Button>
-                                      ]}
-                                      title={
-                                        <div className="flex items-center gap-2">
-                                          <FileTextOutlined className="text-teal-500" />
-                                          <span className="text-sm font-semibold text-[var(--app-text)]">
-                                            {detailModalData?.title || "Field Content"}
-                                          </span>
-                                        </div>
-                                      }
-                                      width={680}
-                                      centered
-                                    >
-                                      <div
-                                        className="max-h-[60vh] overflow-y-auto p-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] font-sans text-xs leading-relaxed text-[var(--app-text)] whitespace-pre-wrap select-text custom-scrollbar mt-3"
-                                      >
-                                        {detailModalData?.content}
-                                      </div>
-                                    </Modal>
-                                    {summaryMarkdownHtml && (
-                                      <div className="p-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-sm text-[var(--app-text)] mt-3">
-                                        <div
-                                          className="grounded-markdown-container"
-                                          dangerouslySetInnerHTML={{ __html: summaryMarkdownHtml }}
-                                        />
-                                      </div>
-                                    )}
-                                  </div>
-                                ) : effectiveAnswerViewMode === "chart" ? (
-                                  <DatabaseChartView
-                                    visualization={visualization}
-                                    switching={chartSwitching}
-                                    pendingChartType={pendingChartType}
-                                    switchError={chartSwitchError}
-                                    onDismissSwitchError={() => setChartSwitchError(null)}
-                                    onSwitchChartType={handleSwitchChartType}
-                                  />
-                                ) : (
-                                  <div className="p-4 rounded-xl bg-gray-900 border border-gray-800 text-gray-200 font-mono text-xs overflow-x-auto whitespace-pre">
-                                    {groundedAnswer.answer_text}
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <div className="mt-4 p-5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] overflow-x-auto max-w-full custom-scrollbar">
-                                <div
-                                  className="grounded-markdown-container max-w-full inline"
-                                  dangerouslySetInnerHTML={{ __html: parsedCleanHtml }}
-                                />
-                                {parsedRawProv && (
-                                  <Popover
-                                    trigger="click"
-                                    placement="bottomLeft"
-                                    overlayClassName="source-provenance-popover"
-                                    content={
-                                      <div style={{ maxWidth: 460, maxHeight: 360, overflowY: "auto" }} className="p-1">
-                                        <div className="flex items-center justify-between pb-2 mb-2 border-b border-gray-200 dark:border-gray-700">
-                                          <span className="font-semibold text-xs text-teal-600 dark:text-teal-400 flex items-center gap-1.5">
-                                            <DatabaseOutlined /> Data Source & Provenance
-                                          </span>
-                                        </div>
-                                        <div
-                                          className="grounded-markdown-container text-xs text-[var(--app-text)] font-sans leading-relaxed"
-                                          dangerouslySetInnerHTML={{ __html: parsedProvHtml }}
-                                        />
-                                      </div>
-                                    }
-                                  >
-                                    <button
-                                      type="button"
-                                      className="inline-flex items-center gap-1.5 px-2.5 py-0.5 ml-2 rounded-full border text-xs font-medium cursor-pointer transition-all shadow-sm align-middle"
-                                      style={{
-                                        backgroundColor: "var(--app-surface, #ffffff)",
-                                        borderColor: "var(--app-border, #cbd5e1)",
-                                        color: "var(--app-text, #334155)",
-                                      }}
-                                      title="Click to view Data Source & Provenance"
-                                    >
-                                      <span
-                                        style={{
-                                          width: 14,
-                                          height: 14,
-                                          borderRadius: "50%",
-                                          backgroundColor: "#0d9488",
-                                          color: "#ffffff",
-                                          display: "inline-flex",
-                                          alignItems: "center",
-                                          justifyContent: "center",
-                                          fontSize: 8,
-                                          fontWeight: 700,
-                                        }}
-                                      >
-                                        <DatabaseOutlined style={{ fontSize: 7 }} />
-                                      </span>
-                                      <span>Source</span>
-                                      <DownOutlined style={{ fontSize: 9, opacity: 0.7 }} />
-                                    </button>
-                                  </Popover>
-                                )}
-                              </div>
-                            )}
-                          </Card>
-                        )}
+                          }
+                          width={680}
+                          centered
+                        >
+                          <div className="max-h-[60vh] overflow-y-auto p-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] font-sans text-xs leading-relaxed text-[var(--app-text)] whitespace-pre-wrap select-text custom-scrollbar mt-3">
+                            {detailModalData?.content}
+                          </div>
+                        </Modal>
                       </div>
                     ),
                   },
@@ -6885,6 +7728,8 @@ export default function DatabaseKnowledgePage() {
           )}
         </div>
       </div>
+        </>
+      )}
 
       {/* Connect Database Modal */}
       <Modal
@@ -7128,21 +7973,6 @@ export default function DatabaseKnowledgePage() {
                       label: "Data Dictionary",
                       value: "list",
                       icon: <TableOutlined />,
-                    },
-                    {
-                      label: `Metrics (${semanticMetrics.length})`,
-                      value: "metrics",
-                      icon: <FunctionOutlined />,
-                    },
-                    {
-                      label: `Approved Joins (${approvedJoins.filter((j) => j.status === "approved" && j.is_active).length})`,
-                      value: "joins",
-                      icon: <LinkOutlined />,
-                    },
-                    {
-                      label: unmatchedTerms.length > 0 ? `Review Queue (${unmatchedTerms.length})` : "Review Queue",
-                      value: "unmatched",
-                      icon: <QuestionCircleOutlined />,
                     },
                   ]}
                   className="bg-slate-100 dark:bg-slate-800 font-semibold text-xs"
@@ -7454,15 +8284,6 @@ export default function DatabaseKnowledgePage() {
                     />
                     <Button
                       size="small"
-                      icon={<SyncOutlined spin={profilingLoading} />}
-                      loading={profilingLoading}
-                      onClick={() => handleProfileTables()}
-                      style={{ borderRadius: 8, fontWeight: 600, fontSize: 12 }}
-                    >
-                      Profile Tables
-                    </Button>
-                    <Button
-                      size="small"
                       icon={<ThunderboltOutlined />}
                       loading={draftingTable === "__ALL__"}
                       onClick={() => handleDraftWithAI()}
@@ -7560,57 +8381,6 @@ export default function DatabaseKnowledgePage() {
                       Showing <strong className="text-teal-600">{filteredSchemaTables.length}</strong> of {allSchemaTables.length} tables
                     </span>
                   </div>
-                </div>
-
-                {/* Global Test a phrase bar across all tables */}
-                <div className="flex items-center gap-2.5 pt-2 border-t border-slate-100 flex-wrap">
-                  <span className="text-xs font-semibold text-slate-500">Test a phrase:</span>
-                  <Input
-                    size="small"
-                    placeholder="e.g. customer contact, claim value, status..."
-                    value={phraseTestInput["__global__"] || ""}
-                    onChange={(e) => setPhraseTestInput((prev) => ({ ...prev, __global__: e.target.value }))}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        handleTestPhrase("__global__");
-                      }
-                    }}
-                    style={{ width: 260, borderRadius: 6, fontSize: 12 }}
-                  />
-                  <Button
-                    size="small"
-                    loading={phraseTestingKey === "__global__"}
-                    onClick={() => handleTestPhrase("__global__")}
-                    style={{ borderRadius: 6, fontSize: 11, fontWeight: 600 }}
-                  >
-                    Test
-                  </Button>
-                  {phraseTestResult["__global__"] && (
-                    <div className="flex items-center gap-2 text-xs flex-wrap">
-                      <span>→</span>
-                      {phraseTestResult["__global__"].below_threshold || !phraseTestResult["__global__"].matches?.length ? (
-                        <Tag color="red" style={{ margin: 0 }}>
-                          No match above {phraseTestResult["__global__"].threshold_pct || 28}% threshold (data not available)
-                        </Tag>
-                      ) : (
-                        <>
-                          <Tag color="green" style={{ margin: 0, fontFamily: "monospace", fontWeight: 700 }}>
-                            {phraseTestResult["__global__"].matches[0].table_name}.{phraseTestResult["__global__"].matches[0].column_name}
-                          </Tag>
-                          <span className="text-emerald-700 font-bold">
-                            {phraseTestResult["__global__"].matches[0].match_pct}% match
-                          </span>
-                          {phraseTestResult["__global__"].matches[1] && (
-                            <span className="text-slate-400">
-                              next: {phraseTestResult["__global__"].matches[1].table_name}.{phraseTestResult["__global__"].matches[1].column_name}{" "}
-                              {phraseTestResult["__global__"].matches[1].match_pct}%
-                            </span>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  )}
                 </div>
               </div>
             )}
@@ -7716,15 +8486,6 @@ export default function DatabaseKnowledgePage() {
                               </div>
                             </div>
                             <div className="flex items-center gap-2 flex-wrap">
-                              <Button
-                                size="small"
-                                icon={<SyncOutlined spin={profilingLoading} />}
-                                loading={profilingLoading}
-                                onClick={() => handleProfileTables(tblName)}
-                                style={{ borderRadius: 8, fontSize: 12 }}
-                              >
-                                Profile
-                              </Button>
                               <Button
                                 size="small"
                                 icon={<ThunderboltOutlined />}
@@ -8057,77 +8818,6 @@ export default function DatabaseKnowledgePage() {
                             pagination={false}
                             className="border border-[#e2e8f0] rounded-lg overflow-hidden bg-white dark:bg-slate-900"
                           />
-
-                          {/* Screen 1 Footer: Test a phrase */}
-                          <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center gap-2.5">
-                            <span className="text-xs font-semibold text-slate-600 shrink-0">Test a phrase</span>
-                            <div className="flex items-center gap-2">
-                              <Input
-                                size="small"
-                                placeholder="e.g. customer contact"
-                                value={phraseTestInput[tblName] || ""}
-                                onChange={(e) =>
-                                  setPhraseTestInput((prev) => ({ ...prev, [tblName]: e.target.value }))
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") {
-                                    e.preventDefault();
-                                    handleTestPhrase(tblName, tblName);
-                                  }
-                                }}
-                                style={{ width: 220, borderRadius: 6, fontSize: 12 }}
-                              />
-                              <Button
-                                size="small"
-                                loading={phraseTestingKey === tblName}
-                                onClick={() => handleTestPhrase(tblName, tblName)}
-                                style={{ borderRadius: 6, fontSize: 11 }}
-                              >
-                                Test
-                              </Button>
-                            </div>
-                            {tblPhraseResult && (
-                              <div className="flex items-center gap-2 text-xs flex-wrap">
-                                <span className="text-slate-400">→</span>
-                                {tblPhraseResult.below_threshold || !tblPhraseResult.matches?.length ? (
-                                  <span className="text-rose-600 font-medium">
-                                    No match above {tblPhraseResult.threshold_pct || 28}% threshold
-                                  </span>
-                                ) : (
-                                  <>
-                                    <span className="font-mono font-semibold bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-slate-800">
-                                      {tblPhraseResult.matches[0].column_name}
-                                    </span>
-                                    <span className="text-emerald-700 font-bold">
-                                      {tblPhraseResult.matches[0].match_pct}% match
-                                    </span>
-                                    {tblPhraseResult.matches[1] && (
-                                      <span className="text-slate-400">
-                                        next: {tblPhraseResult.matches[1].column_name} {tblPhraseResult.matches[1].match_pct}%
-                                      </span>
-                                    )}
-                                  </>
-                                )}
-                              </div>
-                            )}
-                          </div>
-
-                          {tbl.foreign_keys && tbl.foreign_keys.length > 0 && (
-                            <div className="mt-3 p-2.5 rounded-lg bg-[var(--app-surface-muted)] border border-[var(--app-border)]">
-                              <Text strong style={{ fontSize: 11, color: "var(--app-text)" }}>
-                                Foreign Key Outgoing Links:
-                              </Text>
-                              <div className="flex flex-col gap-1 mt-1">
-                                {tbl.foreign_keys.map((fk: any, idx: number) => (
-                                  <Text key={idx} className="text-[11px] text-gray-500 font-mono">
-                                    ↳ ({(fk.constrained_columns || []).join(", ")}) references{" "}
-                                    <Text strong className="text-[var(--app-primary)]">{fk.referred_table}</Text>
-                                    ({(fk.referred_columns || []).join(", ")})
-                                  </Text>
-                                ))}
-                              </div>
-                            </div>
-                          )}
                         </div>
                       );
                     },
@@ -8595,6 +9285,7 @@ export default function DatabaseKnowledgePage() {
         onClose={() => {
           setObservabilityOpen(false);
           setInspectedTrace(null);
+          setActiveTraceTurn(null);
         }}
       >
         {inspectedTrace ? (
@@ -8700,22 +9391,24 @@ export default function DatabaseKnowledgePage() {
               </div>
             </Card>
           </div>
-        ) : groundedAnswer?.pipeline_trace ? (
+        ) : activeTraceTurn?.answer?.pipeline_trace ? (() => {
+          const trace = activeTraceTurn.answer.pipeline_trace!;
+          return (
           <div className="flex flex-col gap-6">
             {/* Total Latency Header */}
             <div className="flex items-center justify-between p-3 rounded-lg bg-teal-500/10 border border-teal-500/30">
               <div>
                 <Text strong style={{ color: "var(--app-text)" }}>Total Query Latency:</Text>
                 <div className="text-2xl font-bold text-teal-400">
-                  {groundedAnswer.pipeline_trace.total_latency_ms} ms
+                  {trace.total_latency_ms} ms
                 </div>
               </div>
               <Space direction="vertical" orientation="vertical" align="end">
-                <Tag color={groundedAnswer.pipeline_trace.success ? "green" : "red"}>
-                  {groundedAnswer.pipeline_trace.success ? "PIPELINE SUCCESS" : "PIPELINE FAILED"}
+                <Tag color={trace.success ? "green" : "red"}>
+                  {trace.success ? "PIPELINE SUCCESS" : "PIPELINE FAILED"}
                 </Tag>
                 <span className="text-xs font-mono text-gray-400">
-                  ID: {groundedAnswer.pipeline_trace.query_id.substring(0, 13)}...
+                  ID: {trace.query_id?.substring(0, 13)}...
                 </span>
               </Space>
             </div>
@@ -8726,23 +9419,23 @@ export default function DatabaseKnowledgePage() {
               title={
                 <div className="flex items-center justify-between">
                   <span>1. Phase 2A: Semantic Schema Retrieval</span>
-                  <Tag color="cyan">{groundedAnswer.pipeline_trace.retrieval.latency_ms} ms</Tag>
+                  <Tag color="cyan">{trace.retrieval.latency_ms} ms</Tag>
                 </div>
               }
             >
               <div className="flex flex-col gap-2 text-xs">
                 <div>
-                  <Text strong>Selected Tables ({groundedAnswer.pipeline_trace.retrieval.retrieved_tables.length}): </Text>
-                  {groundedAnswer.pipeline_trace.retrieval.retrieved_tables.map((t) => (
+                  <Text strong>Selected Tables ({trace.retrieval.retrieved_tables.length}): </Text>
+                  {trace.retrieval.retrieved_tables.map((t) => (
                     <Tag key={t} color="blue">{t}</Tag>
                   ))}
                 </div>
 
-                {Object.keys(groundedAnswer.pipeline_trace.retrieval.table_scores).length > 0 && (
+                {Object.keys(trace.retrieval.table_scores || {}).length > 0 && (
                   <div>
                     <Text strong>Relevance Scores: </Text>
                     <div className="font-mono text-gray-300 mt-1">
-                      {Object.entries(groundedAnswer.pipeline_trace.retrieval.table_scores).map(([tbl, sc]: [string, any]) => (
+                      {Object.entries(trace.retrieval.table_scores).map(([tbl, sc]: [string, any]) => (
                         <span key={tbl} className="mr-3">
                           {tbl}: <b>
                             {typeof sc === "object"
@@ -8755,11 +9448,11 @@ export default function DatabaseKnowledgePage() {
                   </div>
                 )}
 
-                {groundedAnswer.pipeline_trace.retrieval.selected_relationships.length > 0 && (
+                {(trace.retrieval.selected_relationships || []).length > 0 && (
                   <div>
                     <Text strong>Selected Foreign Key Paths: </Text>
                     <ul className="list-disc pl-4 font-mono text-gray-300">
-                      {groundedAnswer.pipeline_trace.retrieval.selected_relationships.map((rel, i) => (
+                      {trace.retrieval.selected_relationships.map((rel, i) => (
                         <li key={i}>{rel}</li>
                       ))}
                     </ul>
@@ -8774,42 +9467,42 @@ export default function DatabaseKnowledgePage() {
               title={
                 <div className="flex items-center justify-between">
                   <span>2. Phase 2B: Query Planning (QueryPlanIR)</span>
-                  <Tag color="cyan">{groundedAnswer.pipeline_trace.planning.latency_ms} ms</Tag>
+                  <Tag color="cyan">{trace.planning.latency_ms} ms</Tag>
                 </div>
               }
             >
               <div className="flex flex-col gap-2 text-xs">
                 <div>
                   <Text strong>Classified Intent: </Text>
-                  <Tag color="purple">{groundedAnswer.pipeline_trace.planning.intent}</Tag>
+                  <Tag color="purple">{trace.planning.intent}</Tag>
                 </div>
                 <div>
                   <Text strong>Target Tables: </Text>
-                  {groundedAnswer.pipeline_trace.planning.tables.join(", ")}
+                  {(trace.planning.tables || []).join(", ")}
                 </div>
-                {groundedAnswer.pipeline_trace.planning.joins.length > 0 && (
+                {(trace.planning.joins || []).length > 0 && (
                   <div>
                     <Text strong>Join Conditions: </Text>
                     <ul className="list-disc pl-4 font-mono text-gray-300">
-                      {groundedAnswer.pipeline_trace.planning.joins.map((j, i) => (
+                      {trace.planning.joins.map((j, i) => (
                         <li key={i}>{j}</li>
                       ))}
                     </ul>
                   </div>
                 )}
-                {groundedAnswer.pipeline_trace.planning.filters.length > 0 && (
+                {(trace.planning.filters || []).length > 0 && (
                   <div>
                     <Text strong>Filters: </Text>
                     <span className="font-mono text-gray-300">
-                      {groundedAnswer.pipeline_trace.planning.filters.join(" AND ")}
+                      {trace.planning.filters.join(" AND ")}
                     </span>
                   </div>
                 )}
-                {groundedAnswer.pipeline_trace.planning.aggregations.length > 0 && (
+                {(trace.planning.aggregations || []).length > 0 && (
                   <div>
                     <Text strong>Aggregations: </Text>
                     <span className="font-mono text-gray-300">
-                      {groundedAnswer.pipeline_trace.planning.aggregations.join(", ")}
+                      {trace.planning.aggregations.join(", ")}
                     </span>
                   </div>
                 )}
@@ -8822,7 +9515,7 @@ export default function DatabaseKnowledgePage() {
               title={
                 <div className="flex items-center justify-between">
                   <span>3. Phase 2B: SQL Generation & AST Security</span>
-                  <Tag color="cyan">{groundedAnswer.pipeline_trace.sql_generation.latency_ms} ms</Tag>
+                  <Tag color="cyan">{trace.sql_generation.latency_ms} ms</Tag>
                 </div>
               }
             >
@@ -8830,28 +9523,28 @@ export default function DatabaseKnowledgePage() {
                 <div className="flex items-center justify-between">
                   <div>
                     <Text strong>AST Validation: </Text>
-                    <Tag color={groundedAnswer.pipeline_trace.sql_generation.ast_valid ? "green" : "red"}>
-                      {groundedAnswer.pipeline_trace.sql_generation.ast_valid ? "AST PASSED" : "AST REJECTED"}
+                    <Tag color={trace.sql_generation.ast_valid ? "green" : "red"}>
+                      {trace.sql_generation.ast_valid ? "AST PASSED" : "AST REJECTED"}
                     </Tag>
                   </div>
                   <div>
                     <Text strong>Repair Loops: </Text>
-                    <span>{groundedAnswer.pipeline_trace.sql_generation.repair_attempts}</span>
+                    <span>{trace.sql_generation.repair_attempts}</span>
                   </div>
                 </div>
 
                 <div>
                   <Text strong>Parameterized Candidate SQL: </Text>
                   <pre className="p-3 bg-gray-900 text-teal-300 rounded font-mono text-xs overflow-x-auto mt-1">
-                    {groundedAnswer.pipeline_trace.sql_generation.candidate_sql}
+                    {trace.sql_generation.candidate_sql}
                   </pre>
                 </div>
 
-                {Object.keys(groundedAnswer.pipeline_trace.sql_generation.parameters).length > 0 && (
+                {Object.keys(trace.sql_generation.parameters || {}).length > 0 && (
                   <div>
                     <Text strong>Parameters: </Text>
                     <pre className="p-2 bg-gray-900 text-gray-300 rounded font-mono text-xs mt-1">
-                      {JSON.stringify(groundedAnswer.pipeline_trace.sql_generation.parameters, null, 2)}
+                      {JSON.stringify(trace.sql_generation.parameters, null, 2)}
                     </pre>
                   </div>
                 )}
@@ -8864,23 +9557,23 @@ export default function DatabaseKnowledgePage() {
               title={
                 <div className="flex items-center justify-between">
                   <span>4. Phase 2C: Read-Only Driver Execution</span>
-                  <Tag color="cyan">{groundedAnswer.pipeline_trace.execution.execution_time_ms} ms</Tag>
+                  <Tag color="cyan">{trace.execution.execution_time_ms} ms</Tag>
                 </div>
               }
             >
               <div className="grid grid-cols-3 gap-2 text-xs text-center">
                 <div className="p-2 bg-gray-900 rounded">
                   <Text type="secondary">Rows Returned</Text>
-                  <div className="font-bold text-base">{groundedAnswer.pipeline_trace.execution.row_count}</div>
+                  <div className="font-bold text-base">{trace.execution.row_count}</div>
                 </div>
                 <div className="p-2 bg-gray-900 rounded">
                   <Text type="secondary">Columns</Text>
-                  <div className="font-bold text-base">{groundedAnswer.pipeline_trace.execution.column_count}</div>
+                  <div className="font-bold text-base">{trace.execution.column_count}</div>
                 </div>
                 <div className="p-2 bg-gray-900 rounded">
                   <Text type="secondary">Truncated</Text>
                   <div className="font-bold text-base">
-                    {groundedAnswer.pipeline_trace.execution.truncated ? "YES" : "NO"}
+                    {trace.execution.truncated ? "YES" : "NO"}
                   </div>
                 </div>
               </div>
@@ -8892,19 +9585,51 @@ export default function DatabaseKnowledgePage() {
               title={
                 <div className="flex items-center justify-between">
                   <span>5. Phase 2D: Grounded Synthesis & Verification</span>
-                  <Tag color="cyan">{groundedAnswer.pipeline_trace.synthesis.latency_ms} ms</Tag>
+                  <Tag color="cyan">{trace.synthesis.latency_ms} ms</Tag>
                 </div>
               }
             >
               <div className="flex flex-col gap-2 text-xs">
                 <div className="flex items-center justify-between">
-                  <span>Path: <b>{groundedAnswer.pipeline_trace.synthesis.deterministic ? "Deterministic Fast-Path (Zero LLM)" : "LLM Synthesized"}</b></span>
-                  <Tag color="green">{groundedAnswer.pipeline_trace.synthesis.grounding_status}</Tag>
+                  <span>Path: <b>{trace.synthesis.deterministic ? "Deterministic Fast-Path (Zero LLM)" : "LLM Synthesized"}</b></span>
+                  <Tag color="green">{trace.synthesis.grounding_status}</Tag>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span>Verifier Gate: <b>{groundedAnswer.pipeline_trace.synthesis.verification_status}</b></span>
-                  <span>Repair Attempts: <b>{groundedAnswer.pipeline_trace.synthesis.repair_attempts}</b></span>
+                  <span>Verifier Gate: <b>{trace.synthesis.verification_status}</b></span>
+                  <span>Repair Attempts: <b>{trace.synthesis.repair_attempts}</b></span>
                 </div>
+              </div>
+            </Card>
+          </div>
+          );
+        })() : activeTraceTurn ? (
+          <div className="flex flex-col gap-4">
+            <Alert
+              title="Detailed stage-by-stage pipeline trace telemetry was not stored for this saved turn."
+              type="info"
+              showIcon
+            />
+            <Card size="small" title="Turn Summary">
+              <div className="flex flex-col gap-3 text-xs">
+                <div>
+                  <Text strong>Question: </Text>
+                  <span>{activeTraceTurn.question}</span>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Tag color="green">{activeTraceTurn.answer.grounding_status}</Tag>
+                  <Tag color="blue">{activeTraceTurn.answer.verification_status}</Tag>
+                  {activeTraceTurn.answer.execution_time_ms != null && (
+                    <Tag color="cyan">⚡ {Number(activeTraceTurn.answer.execution_time_ms).toFixed(1)} ms</Tag>
+                  )}
+                </div>
+                {activeTraceTurn.answer.generation_metadata?.sql && (
+                  <div>
+                    <Text strong>Executed SQL:</Text>
+                    <pre className="p-3 bg-gray-900 text-teal-300 rounded font-mono text-xs overflow-x-auto mt-1">
+                      {String(activeTraceTurn.answer.generation_metadata.sql)}
+                    </pre>
+                  </div>
+                )}
               </div>
             </Card>
           </div>
