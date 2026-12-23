@@ -10,6 +10,8 @@ class ChannelAdapter(Protocol):
 
 
 class DashboardAdapter:
+    channel = "dashboard"
+
     async def receive(self, websocket: WebSocket) -> dict:
         text = await websocket.receive_text()
         try:
@@ -27,6 +29,10 @@ class DashboardAdapter:
             payload = {"type": "metadata", "sources": event.sources}
             if event.escalation_detected is not None:
                 payload["escalation_detected"] = event.escalation_detected
+            if event.source_origin:
+                payload["source_origin"] = event.source_origin
+            if event.attached_filenames:
+                payload["attached_filenames"] = event.attached_filenames
             await websocket.send_text(json.dumps(payload))
         elif event.type == "done":
             payload = {"type": "done"}
@@ -41,6 +47,8 @@ class DashboardAdapter:
 
 
 class EmbedAdapter:
+    channel = "embed"
+
     async def receive(self, websocket: WebSocket) -> dict:
         return await websocket.receive_json()
 
@@ -59,6 +67,10 @@ class EmbedAdapter:
             payload = {"type": "sources", "sources": event.sources}
             if event.escalation_detected is not None:
                 payload["escalation_detected"] = event.escalation_detected
+            if event.source_origin:
+                payload["source_origin"] = event.source_origin
+            if event.attached_filenames:
+                payload["attached_filenames"] = event.attached_filenames
             await websocket.send_json(payload)
         elif event.type == "done":
             payload = {"type": "done"}

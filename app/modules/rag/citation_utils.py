@@ -19,10 +19,24 @@ _HEADER_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 _LIST_PREFIX_RE = re.compile(r'^\s*(?:\d{1,3}[.)]|[-*•])\s+')
+_ABBREV_DOT_RE = re.compile(
+    r'\b(Rs|No|Nos|Dr|Mr|Mrs|Ms|St|Sr|Jr|Prof|vs|etc|approx|fig|rev|ref|inc|ltd|corp|dept|p\.m|a\.m|e\.g|i\.e)\.\s+',
+    re.IGNORECASE,
+)
+_STANDALONE_NUM_RE = re.compile(r'(?<![a-zA-Z])\d+(?:[.,]\d+)?(?![a-zA-Z])')
+
+
+def _split_sentences(text: str, min_len: int = 1) -> List[str]:
+    """Split text into sentences without breaking common abbreviations such as Rs. or No."""
+    if not text:
+        return []
+    masked = _ABBREV_DOT_RE.sub(lambda m: f"{m.group(1)}\x00 ", text)
+    parts = re.split(r'(?<=[.!?])\s+', masked)
+    return [p.replace('\x00', '.').strip() for p in parts if len(p.strip()) >= min_len]
 
 
 def _clean_unit_text(text: str) -> str:
-    """Strip chunk metadata headers, markdown emphasis, and list prefixes."""
+    """Strip chunk metadata headers, markdown emphasis, table pipes, and list prefixes."""
     if not text:
         return ""
     cleaned_lines = []
@@ -30,6 +44,14 @@ def _clean_unit_text(text: str) -> str:
         s = raw_line.strip()
         if not s or s == "---" or _HEADER_LINE_RE.match(s):
             continue
+        # Skip markdown table divider rows such as |---|---|
+        if "|" in s and all(c in "|-: " for c in s):
+            continue
+        if s.startswith("|") or s.endswith("|") or "|" in s:
+            cells = [c.strip() for c in s.strip("|").split("|") if c.strip()]
+            s = " ".join(cells)
+            if not s:
+                continue
         cleaned_lines.append(s)
     joined = " ".join(cleaned_lines).strip()
     joined = re.sub(r'\*\*([^*]+)\*\*', r'\1', joined)
@@ -65,7 +87,7 @@ def _split_answer_units(answer: str) -> List[str]:
         cleaned = _clean_unit_text(raw_line)
         if len(cleaned) < 4:
             continue
-        sents = [s.strip() for s in re.split(r'(?<=[.!?])\s+', cleaned) if len(s.strip()) >= 6]
+        sents = _split_sentences(cleaned, min_len=6)
         if sents:
             units.extend(sents)
         else:
@@ -103,8 +125,15 @@ def _is_refusal_answer(answer: str) -> bool:
     markers = (
         "couldn't find",
         "could not find",
+        "don't have information",
+        "do not have information",
+        "don't have enough",
+        "do not have enough",
+        "in my current knowledge base",
+        "not in my current knowledge base",
         "not mentioned in the provided",
         "no relevant information",
+        "no information about",
         "not available in the provided",
         "unable to find",
     )
@@ -167,6 +196,7 @@ def extract_citation_evidence(
     ref_token_set = set(ref_tokens_list)
     ref_bigrams = _extract_bigrams(ref_tokens_list)
     ref_norm_substr = _normalize_for_substring(reference_text)
+    ref_num_set = set(_STANDALONE_NUM_RE.findall(reference_text))
 
     # Build candidate units across ALL non-header paragraphs in the chunk
     candidate_units: List[Dict[str, Any]] = []
@@ -176,18 +206,25 @@ def extract_citation_evidence(
             continue
 
         para_lines = [l.strip() for l in para.splitlines() if l.strip() and not _HEADER_LINE_RE.match(l.strip()) and l.strip() != "---"]
+        is_table_para = any("|" in l for l in para_lines)
         is_list_or_structured = (
-            len(para_lines) > 1
-            and (
-                any(_LIST_PREFIX_RE.match(l) for l in para_lines)
-                or (any(':' in l for l in para_lines) and para_clean.count('.') <= 2)
+            is_table_para
+            or (
+                len(para_lines) > 1
+                and (
+                    any(_LIST_PREFIX_RE.match(l) for l in para_lines)
+                    or (any(':' in l for l in para_lines) and para_clean.count('.') <= 2)
+                )
             )
         )
 
         if is_list_or_structured:
-            raw_units = para_lines
+            raw_units = [
+                l for l in para_lines
+                if not ("|" in l and all(ch in "|-: " for ch in l))
+            ]
         else:
-            raw_units = [s.strip() for s in re.split(r'(?<=[.!?])\s+', para_clean) if len(s.strip()) > 8]
+            raw_units = _split_sentences(para_clean, min_len=9)
             if not raw_units:
                 raw_units = [para_clean]
 
@@ -212,6 +249,15 @@ def extract_citation_evidence(
                     or (len(overlap_tokens) >= 3 and token_recall >= 0.40)
                     or (len(u_set) <= 3 and len(overlap_tokens) >= 1 and token_recall >= 0.65)
                 )
+                # Enforce numeric consistency on structured table rows / numeric units
+                # so distinct rows sharing grade/label tokens (e.g. Rs. 240/360 vs Rs. 150/225) do not cross-match.
+                if is_matched and not exact_match and ("|" in u_raw or is_table_para) and ref_num_set:
+                    u_nums = set(_STANDALONE_NUM_RE.findall(u_clean))
+                    if u_nums:
+                        matched_nums = len(u_nums & ref_num_set)
+                        required_nums = 2 if len(u_nums) >= 2 else 1
+                        if matched_nums < required_nums or (matched_nums / len(u_nums)) < 0.5:
+                            is_matched = False
             else:
                 is_matched = len(overlap_tokens) >= 1
 

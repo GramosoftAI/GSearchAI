@@ -49,6 +49,7 @@ class AgentRepository(BaseRepository):
         website_url: Optional[str] = None,
         fallback_message_enabled: bool = True,
         brand_persona: Optional[str] = None,
+        enable_file_attachments: bool = False,
     ) -> Agent:
         """
         Create a new agent.
@@ -82,6 +83,7 @@ class AgentRepository(BaseRepository):
             website_url=website_url,
             fallback_message_enabled=fallback_message_enabled,
             brand_persona=brand_persona,
+            enable_file_attachments=bool(enable_file_attachments),
         )
 
         self.db.add(agent)

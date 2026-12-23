@@ -13,6 +13,7 @@ from .schema_doc import (
 from .user_mapping import KBUserMapping
 from .table_alias import KBTableAlias
 from .column_alias import KBColumnAlias
+from .semantic_catalog import KBSemanticMetric, KBUnmatchedTerm
 from .value_alias import KBValueAlias
 from .structured_sync import (
     DBSyncCheckpoint,
@@ -37,6 +38,8 @@ __all__ = [
     "KBUserMapping",
     "KBTableAlias",
     "KBColumnAlias",
+    "KBSemanticMetric",
+    "KBUnmatchedTerm",
     "KBValueAlias",
     "DBSyncCheckpoint",
     "DBSyncRun",

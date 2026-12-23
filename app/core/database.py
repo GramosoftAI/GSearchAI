@@ -378,8 +378,13 @@ async def init_rls_policies():
         "db_duckdb_tables",
         "db_kb_chat_sessions",
         "db_kb_chat_messages",
+        "k2b_semantic_metrics",
+        "k2b_unmatched_terms",
         "k2b_value_aliases",
         "user_profiles",
+        "website_plugin_services",
+        "website_plugin_sessions",
+        "website_plugin_audit_logs",
     ]
 
 
@@ -647,8 +652,13 @@ async def verify_rls_enabled():
         "db_duckdb_tables",
         "db_kb_chat_sessions",
         "db_kb_chat_messages",
+        "k2b_semantic_metrics",
+        "k2b_unmatched_terms",
         "k2b_value_aliases",
         "user_profiles",
+        "website_plugin_services",
+        "website_plugin_sessions",
+        "website_plugin_audit_logs",
     ]
 
 
@@ -785,12 +795,24 @@ async def init_db():
 
         from ..modules.connectors.google.models import GmailMessage, GmailSyncState
         from ..modules.jobs.models import ProcessingJob
-        from ..modules.Embed.models import WidgetCustomization
+        from ..modules.Embed.models import (
+            WidgetCustomization,
+            WidgetEmbedConfig,
+            WidgetEmbedConfigHistory,
+            WebsitePluginService,
+            WebsitePluginSession,
+            WebsitePluginAuditLog,
+        )
         from ..modules.analytics.models import AnalyticsSummary, AnalyticsQueryLog as ChatAnalyticsQueryLog, AppErrorLog, LLMStageUsageLog
         from ..modules.database_knowledgebase.models import (
             DatabaseKnowledgebase,
             DatabaseSchemaSnapshot,
             DatabaseSchemaEmbedding,
+            KBUserMapping,
+            KBTableAlias,
+            KBColumnAlias,
+            KBSemanticMetric,
+            KBUnmatchedTerm,
             DBSyncCheckpoint,
             DBSyncRun,
             DBReconcileStage,
@@ -972,6 +994,37 @@ async def init_db():
             await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS generation_metadata JSONB"))
             await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS position INTEGER DEFAULT 0 NOT NULL"))
 
+            # Auto-migrate k2b_column_aliases & k2b_user_mapping for Column Mapping & Approved Joins
+            target_vec_type = f"vector({settings.embedding_dimension})"
+            col_alias_migrations = [
+                ("business_name", "VARCHAR(255)"),
+                ("status", "VARCHAR(30) DEFAULT 'needs_review' NOT NULL"),
+                ("data_type", "VARCHAR(100)"),
+                ("is_nullable", "BOOLEAN DEFAULT TRUE"),
+                ("is_primary_key", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("is_foreign_key", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("null_rate", "DOUBLE PRECISION"),
+                ("distinct_count", "INTEGER"),
+                ("sample_values", "JSONB DEFAULT '[]'::jsonb NOT NULL"),
+                ("is_sensitive", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("verified_by", "UUID"),
+                ("verified_at", "TIMESTAMPTZ"),
+                ("tsv", "TSVECTOR"),
+                ("embedding", target_vec_type),
+            ]
+            for col_n, col_t in col_alias_migrations:
+                await conn.execute(text(f"ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS {col_n} {col_t}"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_k2b_column_aliases_tsv ON k2b_column_aliases USING gin(tsv)"))
+            await conn.execute(text("ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS value_matching_method VARCHAR(30) DEFAULT 'auto' NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS auto_apply_threshold DOUBLE PRECISION DEFAULT 0.85 NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_column_aliases ADD COLUMN IF NOT EXISTS ask_user_min_threshold DOUBLE PRECISION DEFAULT 0.50 NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_user_mapping ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'approved' NOT NULL"))
+            await conn.execute(text("ALTER TABLE k2b_user_mapping ADD COLUMN IF NOT EXISTS source VARCHAR(30) DEFAULT 'user' NOT NULL"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS meaning TEXT"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS synonyms JSONB DEFAULT '[]'::jsonb NOT NULL"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS is_new BOOLEAN DEFAULT FALSE NOT NULL"))
+            await conn.execute(text("ALTER TABLE kb2_entity_values ADD COLUMN IF NOT EXISTS status VARCHAR(30) DEFAULT 'new' NOT NULL"))
+
         # Ensure HNSW index exists (created by Alembic migration)
         async with engine.begin() as conn:
             check_idx = await conn.execute(text(
@@ -982,12 +1035,17 @@ async def init_db():
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_chunks_embedding_bge_hnsw ON document_chunks USING hnsw (embedding_bge vector_cosine_ops) WITH (m = 32, ef_construction = 128);"))
 
         async with engine.begin() as conn:
-            # Auto-migrate users columns
+            # Auto-migrate users columns (preferences + OAuth/SSO)
             user_cols = [
                 ("preferred_llm_model", "VARCHAR(255)"),
+                ("auth_provider", "VARCHAR(50) DEFAULT 'local' NOT NULL"),
+                ("google_id", "VARCHAR(255)"),
+                ("picture", "VARCHAR(1024)"),
             ]
             for col_n, col_t in user_cols:
                 await conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col_n} {col_t}"))
+            await conn.execute(text("ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL"))
+            await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_id ON users (google_id)"))
 
             # Auto-migrate schema columns for document_ingestion_runs and analytics_query_logs
             dir_cols = [
@@ -1046,6 +1104,50 @@ async def init_db():
             ]
             for col_n, col_t in aql_cols:
                 await conn.execute(text(f"ALTER TABLE analytics_query_logs ADD COLUMN IF NOT EXISTS {col_n} {col_t}"))
+
+            # Auto-migrate widget_embed_configs columns (e.g., upgraded from earlier stage schema)
+            embed_cfg_cols = [
+                ("version", "INTEGER DEFAULT 1 NOT NULL"),
+                ("config_schema_version", "INTEGER DEFAULT 1 NOT NULL"),
+                ("theme_color", "VARCHAR(20) DEFAULT '#0fb5a1' NOT NULL"),
+                ("theme_text_color", "VARCHAR(20) DEFAULT '#ffffff' NOT NULL"),
+                ("btn_bg_color", "VARCHAR(20) DEFAULT '#0fb5a1' NOT NULL"),
+                ("btn_border_color", "VARCHAR(20) DEFAULT '#0fb5a1' NOT NULL"),
+                ("header_logo", "TEXT"),
+                ("header_align", "VARCHAR(10) DEFAULT 'center' NOT NULL"),
+                ("header_name", "VARCHAR(200) DEFAULT 'Gsearch AI' NOT NULL"),
+                ("header_subtext", "VARCHAR(300) DEFAULT 'The team can also help'"),
+                ("agent_label", "VARCHAR(100) DEFAULT 'Agent' NOT NULL"),
+                ("bot_avatar", "VARCHAR(200) DEFAULT 'chat' NOT NULL"),
+                ("chat_type", "VARCHAR(20) DEFAULT 'icon' NOT NULL"),
+                ("position", "VARCHAR(20) DEFAULT 'right' NOT NULL"),
+                ("placeholder_text", "VARCHAR(300)"),
+                ("button_icon", "VARCHAR(200) DEFAULT 'chat' NOT NULL"),
+                ("button_align", "VARCHAR(10) DEFAULT 'right' NOT NULL"),
+                ("show_button_text", "BOOLEAN DEFAULT TRUE NOT NULL"),
+                ("button_text", "VARCHAR(100) DEFAULT 'Help' NOT NULL"),
+                ("search_mobile_icon", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("initial_message", "TEXT DEFAULT 'Hi! I''m your AI Support Agent. How can I help you today?'"),
+                ("display_sources", "BOOLEAN DEFAULT TRUE NOT NULL"),
+                ("allow_downloads", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("display_copy", "BOOLEAN DEFAULT TRUE NOT NULL"),
+                ("display_feedback", "BOOLEAN DEFAULT TRUE NOT NULL"),
+                ("link_safety", "BOOLEAN DEFAULT TRUE NOT NULL"),
+                ("lead_collection", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("lead_fields", "JSONB DEFAULT '[\"name\",\"email\"]'::jsonb NOT NULL"),
+                ("lead_timing", "VARCHAR(20) DEFAULT 'pre-chat' NOT NULL"),
+                ("escalation_enabled", "BOOLEAN DEFAULT FALSE NOT NULL"),
+                ("escalation_link", "VARCHAR(500) DEFAULT ''"),
+                ("show_in_header", "BOOLEAN DEFAULT TRUE NOT NULL"),
+                ("show_in_chat", "BOOLEAN DEFAULT TRUE NOT NULL"),
+                ("show_in_embed", "BOOLEAN DEFAULT FALSE NOT NULL"),
+            ]
+            for col_n, col_t in embed_cfg_cols:
+                await conn.execute(text(f"ALTER TABLE widget_embed_configs ADD COLUMN IF NOT EXISTS {col_n} {col_t}"))
+
+            await conn.execute(text("ALTER TABLE website_plugin_services ADD COLUMN IF NOT EXISTS embed_source VARCHAR(64)"))
+            await conn.execute(text("ALTER TABLE website_plugin_services ADD COLUMN IF NOT EXISTS registered_website_url VARCHAR(500)"))
+            await conn.execute(text("ALTER TABLE agents ADD COLUMN IF NOT EXISTS enable_file_attachments BOOLEAN DEFAULT FALSE NOT NULL"))
 
         logger.info(
 

@@ -1,8 +1,11 @@
+import io
 import os
 import logging
 import urllib.parse
-from fastapi import APIRouter, Request, HTTPException, status
+from typing import List, Optional
+from fastapi import APIRouter, Body, Request, HTTPException, status
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from app.core.database import AsyncSessionLocal
 from app.core.s3 import S3StorageService
@@ -115,6 +118,40 @@ async def preview_file(request: Request, file_id: str):
             media_type=content_type,
             headers=headers
         )
+
+
+@router.post("/files/{file_id}/highlighted-preview")
+@router.post("/api/v1/files/{file_id}/highlighted-preview", include_in_schema=False)
+async def highlighted_preview_file(
+    request: Request,
+    file_id: str,
+    snippets: List[str] = Body(default=[]),
+    pages: List[int] = Body(default=[]),
+):
+    """Return a copy of the original S3 PDF with matching evidence lines highlighted."""
+    resp = await preview_file(request, file_id)
+    if not isinstance(resp, StreamingResponse):
+        return resp
+    if resp.media_type != "application/pdf":
+        return resp
+
+    chunks = []
+    async for chunk in resp.body_iterator:
+        chunks.append(chunk)
+    pdf_bytes = b"".join(chunks)
+
+    from app.modules.instant_pdf.highlighter import highlight_pdf_lines
+
+    highlighted = highlight_pdf_lines(
+        pdf_bytes,
+        snippets=snippets,
+        target_pages=pages or None,
+    )
+    return StreamingResponse(
+        io.BytesIO(highlighted),
+        media_type="application/pdf",
+        headers={"Content-Disposition": resp.headers.get("Content-Disposition", 'inline; filename="highlighted.pdf"')},
+    )
 
 
 @router.get("/files/{file_id}/content")

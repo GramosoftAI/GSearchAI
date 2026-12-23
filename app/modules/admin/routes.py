@@ -4,12 +4,22 @@ import logging
 from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core.database import get_db
+from app.core.disposable_email import purge_disposable_and_duplicate_emails
 from app.modules.auth.models import User
+from app.modules.Embed.plugin_service_manager import (
+    ACTIVE_SESSION_WINDOW_MINUTES,
+    AgentNotFoundInTenantError,
+    DEFAULT_UNAVAILABLE_MESSAGE,
+    PLUGIN_STATUS_ACTIVE,
+    PLUGIN_STATUS_STOPPED,
+    ServiceVersionConflictError,
+    WebsitePluginServiceManager,
+)
 from .schemas import (
     AdminOverviewResponse,
     SystemHealthDetails,
@@ -17,6 +27,14 @@ from .schemas import (
     AnnouncementCreate,
     AnnouncementUpdate,
     AnnouncementResponse,
+    DisposableEmailCleanupResponse,
+    WebsitePluginActionResponse,
+    WebsitePluginAttachmentSettingRequest,
+    WebsitePluginAttachmentSettingResponse,
+    WebsitePluginAuditListResponse,
+    WebsitePluginListResponse,
+    WebsitePluginServiceActionRequest,
+    WebsitePluginUsageResponse,
 )
 from .services import (
     get_admin_overview_metrics,
@@ -26,6 +44,7 @@ from .services import (
     create_announcement,
     update_announcement,
     delete_announcement,
+    invalidate_overview_cache,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,6 +108,49 @@ async def _verify_admin_access(request: Request, db: AsyncSession) -> User:
         )
 
     return user
+
+
+async def _verify_tenant_admin_access(
+    request: Request, db: AsyncSession
+) -> tuple[User, UUID]:
+    """Enforce admin privilege AND strict same-tenant isolation for plugin management."""
+    user = await _verify_admin_access(request, db)
+    if not getattr(user, "is_active", True):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Administrator account is inactive",
+        )
+
+    caller_tenant_id = _get_caller_tenant_id(request)
+    if not caller_tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant context is required for administrator actions",
+        )
+
+    if str(user.tenant_id) != str(caller_tenant_id):
+        logger.warning(
+            "Blocked cross-tenant admin action attempt: user=%s user_tenant=%s request_tenant=%s",
+            user.id,
+            user.tenant_id,
+            caller_tenant_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-tenant administrative access denied",
+        )
+
+    try:
+        bind = db.get_bind()
+        is_sqlite = bind is not None and getattr(bind.dialect, "name", "") == "sqlite"
+    except Exception:
+        is_sqlite = False
+    if not is_sqlite:
+        await db.execute(
+            text("SELECT set_config('app.current_tenant', :tenant_id, false)"),
+            {"tenant_id": str(caller_tenant_id)},
+        )
+    return user, caller_tenant_id
 
 
 # ============================================================================
@@ -277,4 +339,259 @@ async def remove_announcement(
             detail="Announcement not found",
         )
     return {"success": True, "message": "Announcement deleted successfully"}
+
+
+@router.post(
+    "/disposable-emails/cleanup",
+    response_model=DisposableEmailCleanupResponse,
+    summary="Audit or remove disposable/bot and duplicate email records from the database",
+)
+async def cleanup_disposable_emails(
+    request: Request,
+    dry_run: bool = Query(False, description="If true, report matching records without deleting them"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Scan users and registration_otps tables for disposable/bot email domains and
+    case-duplicate accounts, removing them when dry_run=False and refreshing
+    Admin Overview metrics.
+    """
+    await _verify_admin_access(request, db)
+    summary = await purge_disposable_and_duplicate_emails(db, dry_run=dry_run)
+    if not dry_run:
+        invalidate_overview_cache()
+    return DisposableEmailCleanupResponse(**summary)
+
+
+# ============================================================================
+# WEBSITE PLUGIN SERVICE MANAGEMENT ENDPOINTS
+# ============================================================================
+
+
+@router.get(
+    "/website-plugins",
+    response_model=WebsitePluginListResponse,
+    summary="List website plugins and visitor usage for the admin's tenant",
+)
+async def list_website_plugins(
+    request: Request,
+    search: Optional[str] = Query(None, description="Filter by plugin name, agent name, or URL"),
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter by ACTIVE or STOPPED"),
+    db: AsyncSession = Depends(get_db),
+):
+    """List website plugins belonging strictly to the authenticated admin's tenant."""
+    _, tenant_id = await _verify_tenant_admin_access(request, db)
+    plugins = await WebsitePluginServiceManager.list_tenant_website_plugins(
+        db=db,
+        tenant_id=tenant_id,
+        search=search,
+        status_filter=status_filter,
+    )
+    active_count = sum(1 for p in plugins if p["service_status"] == PLUGIN_STATUS_ACTIVE)
+    stopped_count = sum(1 for p in plugins if p["service_status"] == PLUGIN_STATUS_STOPPED)
+    return WebsitePluginListResponse(
+        success=True,
+        plugins=plugins,
+        total=len(plugins),
+        active_count=active_count,
+        stopped_count=stopped_count,
+    )
+
+
+@router.get(
+    "/website-plugins/{agent_id}/usage",
+    response_model=WebsitePluginUsageResponse,
+    summary="Inspect live visitor sessions and ongoing requests before disabling",
+)
+async def get_website_plugin_usage(
+    agent_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Return pre-shutdown visitor usage separately from assigned agent users."""
+    _, tenant_id = await _verify_tenant_admin_access(request, db)
+    try:
+        usage = await WebsitePluginServiceManager.get_plugin_usage_stats(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+        )
+    except AgentNotFoundInTenantError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Website plugin agent not found in your authorized tenant",
+        )
+    return WebsitePluginUsageResponse(
+        success=True,
+        usage=usage,
+        default_unavailable_message=DEFAULT_UNAVAILABLE_MESSAGE,
+    )
+
+
+@router.post(
+    "/website-plugins/{agent_id}/stop",
+    response_model=WebsitePluginActionResponse,
+    summary="Immediately stop serving a website plugin while letting in-flight turns finish safely",
+)
+async def stop_website_plugin_service(
+    agent_id: UUID,
+    request: Request,
+    body: Optional[WebsitePluginServiceActionRequest] = Body(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist STOPPED state under row-level lock and record audit entry."""
+    user, tenant_id = await _verify_tenant_admin_access(request, db)
+    try:
+        result = await WebsitePluginServiceManager.stop_service(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            actor_user=user,
+            reason=body.reason if body else None,
+            expected_version=body.expected_version if body else None,
+        )
+    except AgentNotFoundInTenantError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Website plugin agent not found in your authorized tenant",
+        )
+    except ServiceVersionConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+
+    changed = bool(result.pop("changed", False))
+    previous_status = result.pop("previous_status", PLUGIN_STATUS_ACTIVE)
+    return WebsitePluginActionResponse(
+        success=True,
+        changed=changed,
+        previous_status=previous_status,
+        plugin=result,
+        message=(
+            "Website plugin service stopped successfully."
+            if changed
+            else "Website plugin service is already stopped."
+        ),
+    )
+
+
+@router.post(
+    "/website-plugins/{agent_id}/start",
+    response_model=WebsitePluginActionResponse,
+    summary="Restart a stopped website plugin service",
+)
+async def start_website_plugin_service(
+    agent_id: UUID,
+    request: Request,
+    body: Optional[WebsitePluginServiceActionRequest] = Body(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist ACTIVE state under row-level lock and restore request serving."""
+    user, tenant_id = await _verify_tenant_admin_access(request, db)
+    try:
+        result = await WebsitePluginServiceManager.start_service(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            actor_user=user,
+            reason=body.reason if body else None,
+            expected_version=body.expected_version if body else None,
+        )
+    except AgentNotFoundInTenantError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Website plugin agent not found in your authorized tenant",
+        )
+    except ServiceVersionConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+
+    changed = bool(result.pop("changed", False))
+    previous_status = result.pop("previous_status", PLUGIN_STATUS_STOPPED)
+    return WebsitePluginActionResponse(
+        success=True,
+        changed=changed,
+        previous_status=previous_status,
+        plugin=result,
+        message=(
+            "Website plugin service started successfully."
+            if changed
+            else "Website plugin service is already active."
+        ),
+    )
+
+
+@router.get(
+    "/website-plugins/{agent_id}/audit-logs",
+    response_model=WebsitePluginAuditListResponse,
+    summary="View administrator Start/Stop audit log history for a website plugin",
+)
+async def list_website_plugin_audit_logs(
+    agent_id: UUID,
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return audit history strictly scoped to the admin's tenant."""
+    _, tenant_id = await _verify_tenant_admin_access(request, db)
+    try:
+        logs = await WebsitePluginServiceManager.list_audit_logs(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            limit=limit,
+        )
+    except AgentNotFoundInTenantError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Website plugin agent not found in your authorized tenant",
+        )
+    return WebsitePluginAuditListResponse(
+        success=True,
+        logs=logs,
+        total=len(logs),
+    )
+
+
+@router.patch(
+    "/website-plugins/{agent_id}/attachments",
+    response_model=WebsitePluginAttachmentSettingResponse,
+    summary="Enable or disable file attachments for an embedded agent (Admin only)",
+)
+async def update_website_plugin_file_attachments(
+    agent_id: UUID,
+    request: Request,
+    body: WebsitePluginAttachmentSettingRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist per-agent embedded file attachment setting for authorized tenant admins."""
+    user, tenant_id = await _verify_tenant_admin_access(request, db)
+    try:
+        result = await WebsitePluginServiceManager.update_file_attachments_setting(
+            db=db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            enabled=body.enable_file_attachments,
+            actor_user=user,
+        )
+    except AgentNotFoundInTenantError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Website plugin agent not found in your authorized tenant",
+        )
+
+    enabled_state = bool(result["enable_file_attachments"])
+    return WebsitePluginAttachmentSettingResponse(
+        success=True,
+        agent_id=result["agent_id"],
+        enable_file_attachments=enabled_state,
+        message=(
+            "File attachments enabled for embedded agent."
+            if enabled_state
+            else "File attachments disabled for embedded agent."
+        ),
+    )
 

@@ -2080,6 +2080,8 @@ class RAGService:
                 agent_id=agent_id,
                 has_doc_kbs=bool(doc_kbs or excel_kbs),
                 has_db_kbs=True,
+                doc_kbs=doc_kbs + excel_kbs,
+                use_llm=True,
             )
             if "STRUCTURED_DB" in hybrid_routing_plan.sources:
                 structured_result = await hybrid_svc.retrieve_structured_for_plan(
@@ -2422,10 +2424,21 @@ RESPONSE FORMAT
                 logger.error(f"Failed to log cached query: {e}")
             return cached_response
 
-        # Step 3: Retrieve unstructured context (skip if DB-only or router excluded DOCUMENT_KB)
+        # Step 3: Retrieve unstructured context (skip if DB-only yielded evidence, rescue to docs if DB yielded nothing)
         context = None
+        structured_has_hits = bool(
+            structured_result
+            and (
+                structured_result.ticket_evidence
+                or structured_result.duckdb_context_text
+                or (structured_result.analytical_sql and structured_result.analytical_sql.executed)
+            )
+        )
         should_query_docs = bool(doc_kbs) and (
-            hybrid_routing_plan is None or "DOCUMENT_KB" in hybrid_routing_plan.sources
+            hybrid_routing_plan is None
+            or "DOCUMENT_KB" in hybrid_routing_plan.sources
+            or hybrid_routing_plan.confidence < 0.75
+            or not structured_has_hits
         )
         if should_query_docs:
             try:
@@ -2499,25 +2512,45 @@ RESPONSE FORMAT
         if context:
             self._filter_relevant_chunks(context)
 
-        # Low-evidence secondary rescue: if doc retrieval yielded 0 chunks on a hybrid agent, query DB
+        # Low-evidence secondary rescue: if doc retrieval yielded 0 chunks or low relevance on a hybrid agent, query Live DB + DuckDB
+        top_rest_doc_score = (
+            max((float(getattr(c, "hybrid_score", 0.0) or 0.0) for c in context.chunks), default=0.0)
+            if context and context.chunks
+            else 0.0
+        )
         if (
-            db_kbs
+            _has_structured_sources
             and structured_result is None
-            and (not context or not context.chunks)
             and not hybrid_merge_context
+            and (not context or not context.chunks or top_rest_doc_score < 0.55)
         ):
             from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                ExtractedEntities,
                 GroundedPromptAndCitationContract,
+                RoutingPlan,
                 UnifiedHybridExecutionService,
             )
             rescue_svc = UnifiedHybridExecutionService(db=self.db, tenant_id=self.tenant_id)
-            structured_result = await rescue_svc.structured_service.retrieve(
-                query=hybrid_routing_plan.resolved_query if hybrid_routing_plan else query,
+            rescue_plan = RoutingPlan(
+                resolved_query=hybrid_routing_plan.resolved_query if hybrid_routing_plan else query,
+                intent="ISSUE_INVESTIGATION",
+                sources=["STRUCTURED_DB"],
+                entities=ExtractedEntities(issue_summary=query),
+                operations=["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"],
+                confidence=0.75,
+                safety_override_applied="low_evidence_secondary_rescue",
+            )
+            structured_result = await rescue_svc.retrieve_structured_for_plan(
+                plan=rescue_plan,
                 agent_id=agent_id,
                 user_id=user_id,
                 top_k=min(top_k, 5),
             )
-            if structured_result and (structured_result.ticket_evidence or structured_result.freshness_warnings):
+            if structured_result and (
+                structured_result.ticket_evidence
+                or structured_result.duckdb_context_text
+                or structured_result.freshness_warnings
+            ):
                 st_block = GroundedPromptAndCitationContract.format_structured_context(structured_result)
                 if st_block:
                     hybrid_merge_context = st_block
@@ -2687,10 +2720,21 @@ RESPONSE FORMAT
             query=query
         )
         if structured_result is not None:
+            import re as _re_cit
             from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
                 GroundedPromptAndCitationContract,
             )
-            sources = GroundedPromptAndCitationContract.merge_citations(sources, structured_result)
+            _plan_intent = getattr(hybrid_routing_plan, "intent", None) if hybrid_routing_plan else None
+            _ans_cites_ticket = bool(
+                _re_cit.search(r"\b(?:INC|SR|CHG|PRB)-\d+\b", answer or "", _re_cit.IGNORECASE)
+            ) or ("reference ticket:" in (answer or "").lower())
+            _doc_answered_only = (
+                bool(sources)
+                and not _ans_cites_ticket
+                and _plan_intent != "ANALYTICAL_SQL"
+            )
+            if not _doc_answered_only:
+                sources = GroundedPromptAndCitationContract.merge_citations(sources, structured_result)
 
         nodes_used = len(doc_chunks) + (len(context.entity_mentions) if context else 0) + (len(structured_result.ticket_evidence) if structured_result else 0)
         confidence = (

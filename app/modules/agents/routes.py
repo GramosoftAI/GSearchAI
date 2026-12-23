@@ -456,31 +456,23 @@ async def create_agent(
 
         async with AsyncSessionLocal() as db:
 
+            caller_user = await db.get(User, uuid.UUID(user_id)) if user_id else None
 
+            is_admin = bool(caller_user and (caller_user.is_admin or getattr(caller_user, "role", "") == "admin"))
 
             service = AgentService(db, tenant_id)
 
-
-
-            result = await service.create_agent(user_id, agent_request)
-
-
-
-
-
-
+            result = await service.create_agent(user_id, agent_request, is_admin=is_admin)
 
             if not result.get("success"):
 
-
-
                 error_msg = result.get("error", "Unknown error")
 
-
-
-                status_code = result.get("status_code", 400)
-
-
+                status_code = (
+                    result.get("status_code")
+                    or (result.get("meta") or {}).get("status_code")
+                    or 400
+                )
 
                 raise HTTPException(status_code=status_code, detail=error_msg)
 
@@ -1586,15 +1578,13 @@ async def update_agent(
 
             if not result.get("success"):
 
-
-
-                status_code = result.get("status_code", 400)
-
-
+                status_code = (
+                    result.get("status_code")
+                    or (result.get("meta") or {}).get("status_code")
+                    or 400
+                )
 
                 error_msg = result.get("error", "Failed to update agent")
-
-
 
                 raise HTTPException(status_code=status_code, detail=error_msg)
 

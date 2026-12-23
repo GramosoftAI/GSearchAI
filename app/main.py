@@ -177,6 +177,18 @@ async def lifespan(app: FastAPI):
 
         logger.info("[STARTUP] PostgreSQL initialized successfully (RLS ENFORCED)")
 
+        # Purge any pre-existing disposable/bot or duplicate email records from DB
+        try:
+            from app.core.database import AsyncSessionLocal
+            from app.core.disposable_email import purge_disposable_and_duplicate_emails
+
+            async with AsyncSessionLocal() as cleanup_db:
+                cleanup_summary = await purge_disposable_and_duplicate_emails(cleanup_db, dry_run=False)
+                if cleanup_summary["removed_users_count"] or cleanup_summary["removed_otps_count"]:
+                    logger.info(f"[STARTUP] Disposable email cleanup summary: {cleanup_summary}")
+        except Exception as e:
+            logger.warning(f"[STARTUP] Disposable email cleanup skipped/failed: {e}")
+
 
 
         # Initialize Neo4j graph database
@@ -364,6 +376,19 @@ async def lifespan(app: FastAPI):
 
 
 
+    # Instant PDF Intelligence: sweep abandoned temp dirs & start TTL reaper
+    _instant_pdf_reaper = None
+    try:
+        from app.modules.instant_pdf.cleanup import CleanupManager, TTLReaper
+        from app.modules.instant_pdf.context import get_context_manager
+
+        CleanupManager.sweep_abandoned_temp_dirs()
+        _instant_pdf_reaper = TTLReaper(get_context_manager())
+        _instant_pdf_reaper.start()
+        logger.info("[STARTUP] Instant PDF Intelligence TTL reaper started.")
+    except Exception as e:
+        logger.warning(f"[STARTUP] Instant PDF reaper initialization skipped: {e}")
+
     yield  # Application is running
 
 
@@ -371,6 +396,20 @@ async def lifespan(app: FastAPI):
     # ============= SHUTDOWN =============
 
     logger.info("Shutting down application...")
+
+    try:
+        if _instant_pdf_reaper is not None:
+            await _instant_pdf_reaper.stop()
+        from app.modules.instant_pdf.cleanup import CleanupManager
+        from app.modules.instant_pdf.context import get_context_manager
+        from app.modules.instant_pdf.processing import get_processing_manager
+
+        await get_processing_manager().shutdown()
+        if not get_context_manager().config.enable_ephemeral_disk_cache:
+            await get_context_manager().purge_all()
+        CleanupManager.purge_all_temp_dirs()
+    except Exception as e:
+        logger.warning(f"Instant PDF shutdown cleanup warning: {e}")
 
     try:
 

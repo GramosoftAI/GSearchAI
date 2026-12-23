@@ -104,6 +104,10 @@ class WidgetEmbedConfigCreate(BaseModel):
     display_copy: bool = Field(True)
     display_feedback: bool = Field(True)
     link_safety: bool = Field(True)
+    enable_file_attachments: Optional[bool] = Field(
+        None,
+        description="Admin-only toggle for file attachments in embedded agent",
+    )
 
     # Lead Capture
     lead_collection: bool = Field(False)
@@ -245,6 +249,7 @@ class WidgetEmbedConfigResponse(BaseModel):
     display_copy: bool
     display_feedback: bool
     link_safety: bool
+    enable_file_attachments: bool = False
 
     # Lead
     lead_collection: bool
@@ -301,6 +306,7 @@ class WidgetEmbedConfigPublicResponse(BaseModel):
     display_copy: bool
     display_feedback: bool
     link_safety: bool
+    enable_file_attachments: bool = False
     lead_collection: bool
     lead_fields: List[Any]
     lead_timing: str

@@ -284,6 +284,254 @@ class AsyncPGSourceAdapter(SourceDatabaseAdapter):
         finally:
             await conn.close()
 
+    async def discover_schema_metadata(self) -> List[Dict[str, Any]]:
+        """Discover tables, columns, types, PK/FK relationships, and estimated row counts directly from PostgreSQL."""
+        tables_sql = """
+            SELECT
+                t.table_schema,
+                t.table_name,
+                GREATEST(COALESCE(c.reltuples, 0)::bigint, 0) AS estimated_rows
+            FROM information_schema.tables t
+            LEFT JOIN pg_namespace n ON n.nspname = t.table_schema
+            LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.table_name
+            WHERE t.table_type IN ('BASE TABLE', 'VIEW')
+              AND t.table_schema NOT IN ('pg_catalog', 'information_schema')
+            ORDER BY estimated_rows DESC, t.table_schema, t.table_name
+            LIMIT 100
+        """
+        cols_sql = """
+            SELECT
+                table_schema,
+                table_name,
+                column_name,
+                data_type,
+                udt_name,
+                ordinal_position
+            FROM information_schema.columns
+            WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+            ORDER BY table_schema, table_name, ordinal_position
+        """
+        constraints_sql = """
+            SELECT
+                tc.table_schema,
+                tc.table_name,
+                tc.constraint_type,
+                kcu.column_name,
+                ccu.table_schema AS ref_schema,
+                ccu.table_name AS ref_table,
+                ccu.column_name AS ref_column
+            FROM information_schema.table_constraints tc
+            JOIN information_schema.key_column_usage kcu
+              ON tc.constraint_name = kcu.constraint_name
+             AND tc.table_schema = kcu.table_schema
+            LEFT JOIN information_schema.constraint_column_usage ccu
+              ON tc.constraint_name = ccu.constraint_name
+             AND tc.table_schema = ccu.table_schema
+             AND tc.constraint_type = 'FOREIGN KEY'
+            WHERE tc.table_schema NOT IN ('pg_catalog', 'information_schema')
+              AND tc.constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
+        """
+        conn = await self._connect()
+        try:
+            async with conn.transaction(readonly=True):
+                await conn.execute(f"SET LOCAL statement_timeout = '{int(self.statement_timeout_ms)}';")
+                t_rows = await conn.fetch(tables_sql)
+                c_rows = await conn.fetch(cols_sql)
+                k_rows = await conn.fetch(constraints_sql)
+        finally:
+            await conn.close()
+
+        pk_map: Dict[Tuple[str, str], List[str]] = {}
+        fk_map: Dict[Tuple[str, str], Dict[str, str]] = {}
+        for kr in k_rows:
+            key = (kr["table_schema"], kr["table_name"])
+            if kr["constraint_type"] == "PRIMARY KEY":
+                pk_map.setdefault(key, [])
+                if kr["column_name"] not in pk_map[key]:
+                    pk_map[key].append(kr["column_name"])
+            elif kr["constraint_type"] == "FOREIGN KEY" and kr["ref_table"]:
+                fk_map.setdefault(key, {})[kr["column_name"]] = (
+                    f"{kr['ref_schema']}.{kr['ref_table']}.{kr['ref_column']}"
+                )
+
+        cols_by_tbl: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        for cr in c_rows:
+            key = (cr["table_schema"], cr["table_name"])
+            pks = set(pk_map.get(key, []))
+            fks = fk_map.get(key, {})
+            cols_by_tbl.setdefault(key, []).append(
+                {
+                    "name": cr["column_name"],
+                    "data_type": cr["data_type"],
+                    "udt_name": cr["udt_name"],
+                    "is_primary_key": cr["column_name"] in pks,
+                    "fk_target": fks.get(cr["column_name"]),
+                }
+            )
+
+        out: List[Dict[str, Any]] = []
+        for tr in t_rows:
+            key = (tr["table_schema"], tr["table_name"])
+            out.append(
+                {
+                    "schema_name": tr["table_schema"],
+                    "table_name": tr["table_name"],
+                    "estimated_rows": int(tr["estimated_rows"] or 0),
+                    "columns": cols_by_tbl.get(key, []),
+                    "primary_keys": pk_map.get(key, []),
+                    "foreign_keys": fk_map.get(key, {}),
+                }
+            )
+        return out
+
+    async def fetch_by_business_keys(
+        self,
+        profile: StructuredEntityProfile,
+        business_keys: List[str],
+    ) -> List[Dict[str, Any]]:
+        """Fetch live rows matching normalized business keys (e.g., ticket_num = INC-0444) or PKs."""
+        if not business_keys:
+            return []
+        allowed = profile.allowed_non_pii_columns()
+        cols = ", ".join(quote_sql_identifier(c) for c in allowed)
+        tbl = profile.qualified_table()
+        allowed_low = {c.lower(): c for c in allowed}
+        id_cols: List[str] = []
+        for cand in (profile.business_key, "ticket_code", profile.primary_key):
+            if cand and cand.lower() in allowed_low and allowed_low[cand.lower()] not in id_cols:
+                id_cols.append(allowed_low[cand.lower()])
+        if not id_cols:
+            id_cols = [profile.business_key]
+        norm_keys = [k.upper().strip() for k in business_keys if k and k.strip()]
+        where_sql = " OR ".join(f"UPPER(CAST({quote_sql_identifier(ic)} AS VARCHAR)) = ANY($1)" for ic in id_cols)
+        sql = f"SELECT {cols} FROM {tbl} WHERE {where_sql} LIMIT 25"
+        conn = await self._connect()
+        try:
+            async with conn.transaction(readonly=True):
+                await conn.execute(f"SET LOCAL statement_timeout = '{int(self.statement_timeout_ms)}';")
+                records = await conn.fetch(sql, norm_keys)
+                return [dict(r) for r in records]
+        finally:
+            await conn.close()
+
+    async def search_live_tickets_sql(
+        self,
+        profile: StructuredEntityProfile,
+        search_terms: List[str],
+        explicit_ticket_ids: Optional[List[str]] = None,
+        limit: int = 150,
+        substantive_terms: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Query the external PostgreSQL table directly with SQL WHERE & relevance-ranked ORDER BY (never downloads the full table)."""
+        allowed_cols = profile.allowed_non_pii_columns()
+        cols = ", ".join(quote_sql_identifier(c) for c in allowed_cols)
+        tbl = profile.qualified_table()
+        allowed_set = {c.lower(): c for c in allowed_cols}
+
+        order_cand = next(
+            (allowed_set[w.lower()] for w in (profile.watermark_ts_columns or []) if w.lower() in allowed_set),
+            profile.primary_key,
+        )
+        order_col = quote_sql_identifier(order_cand)
+        st_col = allowed_set.get((profile.status_column or "status_code").lower())
+        status_priority = (
+            f"CASE WHEN UPPER(CAST({quote_sql_identifier(st_col)} AS VARCHAR)) IN ('GSLSTRES', 'RESOLVED', 'CLOSED', 'GSLSTCLS') THEN 0 ELSE 1 END, "
+            if st_col
+            else ""
+        )
+
+        # Build SQL WHERE clause using schema-discovered text & supporting columns
+        if profile.entity_type == "generic_table":
+            search_cols = list(allowed_cols[:15])
+        else:
+            searchable_candidates = [
+                profile.business_key,
+                profile.subject_column,
+                profile.title_column,
+                *(profile.description_columns or []),
+                *(profile.resolution_columns or []),
+                *(profile.category_columns or []),
+                *(profile.branch_columns or []),
+                profile.group_column,
+                profile.priority_column,
+                "reason_for_onhold_pending",
+            ]
+            search_cols = []
+            for sc in searchable_candidates:
+                if sc and sc.lower() in allowed_set and allowed_set[sc.lower()] not in search_cols:
+                    search_cols.append(allowed_set[sc.lower()])
+
+        # Prioritize substantive query terms first so short rare terms (irn, grn, stdn, pos) are never truncated
+        substantive_list = [t.strip() for t in (substantive_terms or []) if t and len(t.strip()) >= 2]
+        substantive_low = {t.lower() for t in substantive_list}
+        extra_terms = [t.strip() for t in (search_terms or []) if t and len(t.strip()) >= 2 and t.lower() not in substantive_low]
+        clean_terms = (substantive_list + extra_terms)[:18]
+        norm_ids = [t.upper().strip() for t in (explicit_ticket_ids or []) if t and t.strip()]
+
+        if not norm_ids and (not clean_terms or not search_cols):
+            return []
+
+        # Weight primary issue columns (subject + description) higher in SQL candidate ranking
+        primary_issue_cols: List[str] = []
+        for pc in [profile.subject_column, profile.title_column, *(profile.description_columns or [])]:
+            if pc and pc.lower() in allowed_set and allowed_set[pc.lower()] not in primary_issue_cols:
+                primary_issue_cols.append(allowed_set[pc.lower()])
+        if not primary_issue_cols:
+            primary_issue_cols = search_cols[:4]
+
+        params: List[Any] = []
+        where_parts: List[str] = []
+        score_terms: List[str] = []
+
+        if norm_ids:
+            params.append(norm_ids)
+            p_id = len(params)
+            bkey = quote_sql_identifier(profile.business_key)
+            where_parts.append(f"UPPER(CAST({bkey} AS VARCHAR)) = ANY(${p_id})")
+            score_terms.append(f"CASE WHEN UPPER(CAST({bkey} AS VARCHAR)) = ANY(${p_id}) THEN 100 ELSE 0 END")
+
+        if clean_terms and search_cols:
+            term_clauses: List[str] = []
+            for term in clean_terms:
+                params.append(f"%{term}%")
+                p_idx = len(params)
+                col_ors = " OR ".join(
+                    f"CAST({quote_sql_identifier(sc)} AS TEXT) ILIKE ${p_idx}"
+                    for sc in search_cols
+                )
+                term_clauses.append(f"({col_ors})")
+                is_substantive = term.lower() in substantive_low
+                w_primary = 4 if is_substantive else 2
+                w_any = 2 if is_substantive else 1
+                prim_ors = " OR ".join(
+                    f"CAST({quote_sql_identifier(pc)} AS TEXT) ILIKE ${p_idx}"
+                    for pc in primary_issue_cols
+                )
+                score_terms.append(
+                    f"CASE WHEN ({prim_ors}) THEN {w_primary} WHEN ({col_ors}) THEN {w_any} ELSE 0 END"
+                )
+            where_parts.append("(" + " OR ".join(term_clauses) + ")")
+
+        where_sql = " OR ".join(where_parts)
+        score_sql = " + ".join(score_terms) if score_terms else "0"
+        params.append(max(1, min(int(limit), 300)))
+        limit_idx = len(params)
+        sql = (
+            f"SELECT {cols} FROM {tbl} "
+            f"WHERE {where_sql} "
+            f"ORDER BY ({score_sql}) DESC, {status_priority}{order_col} DESC NULLS LAST "
+            f"LIMIT ${limit_idx}"
+        )
+
+        conn = await self._connect()
+        try:
+            async with conn.transaction(readonly=True):
+                await conn.execute(f"SET LOCAL statement_timeout = '{int(self.statement_timeout_ms)}';")
+                records = await conn.fetch(sql, *params)
+                return [dict(r) for r in records]
+        finally:
+            await conn.close()
+
     @asynccontextmanager
     async def open_repeatable_read_snapshot(self) -> AsyncIterator[Any]:
         conn = await self._connect()

@@ -257,10 +257,7 @@ def _render_page_wrapper(hero_html: str, body_html: str, preheader: str) -> str:
           </tr>
           <tr>
             <td style="background:linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);padding:24px 30px;text-align:center;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;line-height:1.7;">
-              <div style="margin-bottom:6px;font-weight:700;letter-spacing:0.06em;color:#0f766e;text-transform:uppercase;font-size:11px;">
-                ⚡ Powered by {BRAND} Enterprise Neural Architecture
-              </div>
-              <div>This is an automated security transmission. Please do not reply directly to this message.</div>
+              <div>This is an automated email from {BRAND}.</div>
               <div style="margin-top:6px;color:#94a3b8;">&copy; 2026 <strong style="color:#0fb5a1;">{BRAND}</strong>. All rights reserved.</div>
             </td>
           </tr>
@@ -283,8 +280,8 @@ def render(template_type: str, **kwargs) -> str:
 
     if template_type == "otp":
         hero = _render_neural_hero(
-            title="Identity Verification Required",
-            subtitle_chip="Neural Security Protocol",
+            title="Verify your email address",
+            subtitle_chip="Email Verification",
             badge_icon="🔐"
         )
 
@@ -299,17 +296,17 @@ def render(template_type: str, **kwargs) -> str:
         digit_row = '<td width="6"></td>'.join(otp_cells) if otp_cells else f'<td style="color:#22d3ee;font-size:32px;font-weight:900;">{otp}</td>'
 
         body = f"""
-        <h2 style="{_STYLE_H2}">Hello {first_name},</h2>
+        <h2 style="{_STYLE_H2}">Hi {first_name},</h2>
         <p style="{_STYLE_P}">
-          A request was initiated to verify your identity for your <strong>{BRAND}</strong> account. Please input the following One-Time Security Passkey to finalize verification:
+          Thank you for signing up for <strong>{BRAND}</strong>. Please enter the verification code below to confirm your email and complete your registration:
         </p>
 
-        <!-- Futuristic Holographic Code Vault -->
+        <!-- Verification Code Box -->
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:linear-gradient(135deg, #061118 0%, #0a1f2c 100%);border-radius:18px;padding:26px 16px;margin:26px 0;border:1px solid rgba(45,212,191,0.4);box-shadow:0 12px 30px rgba(6,17,24,0.3);">
           <tr>
             <td align="center">
               <div style="font-size:11px;font-weight:800;letter-spacing:0.18em;text-transform:uppercase;color:#5eead4;margin-bottom:16px;">
-                🔒 One-Time Security Passkey
+                Verification Code
               </div>
 
               <!-- Centered Digits Table -->
@@ -322,7 +319,7 @@ def render(template_type: str, **kwargs) -> str:
               <table cellpadding="0" cellspacing="0" border="0" style="margin:0 auto;">
                 <tr>
                   <td align="center" style="font-size:12px;color:#94a3b8;font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
-                    <span style="color:#fde047;">⏳</span> Passkey expires in <strong style="color:#ffffff;">{expiry}</strong>
+                    This code is valid for <strong style="color:#ffffff;">{expiry}</strong>.
                   </td>
                 </tr>
               </table>
@@ -330,29 +327,26 @@ def render(template_type: str, **kwargs) -> str:
           </tr>
         </table>
 
-        <!-- Security Advisory Card -->
+        <!-- Security Notice -->
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f0fdfa;border-left:4px solid #0fb5a1;border-radius:8px;margin:22px 0;">
           <tr>
             <td style="padding:14px 18px;">
-              <div style="font-size:13px;font-weight:700;color:#0f766e;margin-bottom:4px;">
-                🛡️ Enterprise Shield Active
-              </div>
               <div style="font-size:13px;color:#334155;line-height:1.6;">
-                Do not disclose this security passkey to anyone. {BRAND} staff will never request your verification credentials over email or phone.
+                For your security, never share this code with anyone.
               </div>
             </td>
           </tr>
         </table>
 
         <p style="{_STYLE_P};font-size:13px;color:#64748b;">
-          If you did not authorize this authentication request, someone may be attempting unauthorized access. You can safely discard this transmission.
+          If you did not request this verification, you can safely ignore this email.
         </p>
         """
 
         return _render_page_wrapper(
             hero_html=hero,
             body_html=body,
-            preheader=f"Your {BRAND} verification passkey is {otp}. Valid for {expiry}."
+            preheader=f"Your {BRAND} verification code is {otp}. Valid for {expiry}."
         )
 
     elif template_type == "reset":
@@ -421,15 +415,15 @@ def render(template_type: str, **kwargs) -> str:
 
     elif template_type == "welcome":
         hero = _render_neural_hero(
-            title="Neural Core Initialized",
-            subtitle_chip="Autonomous Agent Active",
+            title=f"Welcome to {BRAND}",
+            subtitle_chip="Getting Started",
             badge_icon="🚀"
         )
 
         steps = [
-            ("🧠", "01. Knowledge Ingestion", "Upload unstructured documents, databases, or API streams into multi-tenant vector & graph nodes."),
-            ("⚡", "02. Graph RAG Synthesis", "Run conversational queries with sub-second hybrid semantic reranking and deep knowledge retrieval."),
-            ("🚀", "03. Autonomous Workflows", "Empower intelligent AI agents with live reasoning, memory synthesis, and automated actions.")
+            ("🧠", "01. Knowledge Ingestion", "Upload documents, databases, or API streams into your knowledge base."),
+            ("⚡", "02. Graph RAG Search", "Run conversational queries with fast semantic reranking and knowledge retrieval."),
+            ("🚀", "03. AI Workflows", "Build intelligent AI agents with reasoning, memory, and automated actions.")
         ]
 
         steps_rows = "".join(f"""
@@ -453,9 +447,9 @@ def render(template_type: str, **kwargs) -> str:
         """ for icon, stitle, sdesc in steps)
 
         body = f"""
-        <h2 style="{_STYLE_H2}">Welcome Aboard, {first_name}! 🎉</h2>
+        <h2 style="{_STYLE_H2}">Hi {first_name},</h2>
         <p style="{_STYLE_P}">
-          Your <strong>{BRAND}</strong> intelligent intelligence node is officially provisioned and operational. You are now equipped with full enterprise Graph RAG and cognitive reasoning capabilities.
+          Thank you for signing up for <strong>{BRAND}</strong>! Your account is now active and ready to use.
         </p>
 
         <!-- Access Banner -->
@@ -463,17 +457,17 @@ def render(template_type: str, **kwargs) -> str:
           <tr>
             <td style="padding:18px 20px;">
               <div style="font-weight:800;color:#0f766e;font-size:15px;margin-bottom:4px;">
-                ✨ Enterprise Access Level: Activated
+                Account Ready
               </div>
               <div style="font-size:13px;color:#334155;line-height:1.6;">
-                All neural indices, multi-agent workspaces, and real-time knowledge graphs are ready for immediate deployment.
+                Your workspace, knowledge base, and AI tools are set up and ready to go.
               </div>
             </td>
           </tr>
         </table>
 
         <div style="font-size:13px;font-weight:800;color:#0f172a;margin-bottom:14px;text-transform:uppercase;letter-spacing:0.06em;">
-          Fast-Track Roadmap:
+          Getting Started:
         </div>
 
         <table width="100%" cellpadding="0" cellspacing="0" border="0">
@@ -488,7 +482,7 @@ def render(template_type: str, **kwargs) -> str:
                 <tr>
                   <td align="center" style="background:linear-gradient(135deg, #0fb5a1 0%, #0d9488 40%, #0891b2 70%, #22d3ee 100%);border-radius:14px;box-shadow:0 0 24px rgba(15,181,161,0.45);">
                     <a href="{cta_url}" target="_blank" class="ai-btn-glow" style="display:inline-block;padding:16px 38px;font-family:'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:16px;font-weight:800;color:#ffffff;text-decoration:none;letter-spacing:0.02em;">
-                      Launch Knowledge Workspace ➔
+                      Go to Workspace ➔
                     </a>
                   </td>
                 </tr>
@@ -498,18 +492,18 @@ def render(template_type: str, **kwargs) -> str:
         </table>
 
         <p style="{_STYLE_P}">
-          If you have questions or require advanced architectural configurations, our engineering team is available 24/7.
+          If you have any questions or need help getting started, feel free to reach out to our support team.
         </p>
         <p style="margin:0 0 10px;color:#475569;font-size:14px;">
           Best regards,<br>
-          <strong style="color:#0fb5a1;">The {BRAND} Architecture Team</strong>
+          <strong style="color:#0fb5a1;">The {BRAND} Team</strong>
         </p>
         """
 
         return _render_page_wrapper(
             hero_html=hero,
             body_html=body,
-            preheader=f"Your {BRAND} intelligent workspace is active. Let's get started."
+            preheader=f"Welcome to {BRAND}! Your account is active and ready to use."
         )
 
     return ""

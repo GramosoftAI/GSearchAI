@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Request, status, Query, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List, Dict, Any
+import asyncio
 import uuid
 import logging
 from datetime import datetime
@@ -46,6 +47,15 @@ from .schemas.api import (
     RecordSyncTriggerRequest,
     DuckDBTableLoadRequest,
     DuckDBSyncConfigRequest,
+    ColumnMappingBatchSaveRequest,
+    ColumnMappingDraftRequest,
+    ColumnMappingVerifyRequest,
+    ResolvePhraseRequest,
+    SemanticMetricRequest,
+    ApprovedJoinRequest,
+    UnmatchedTermResolveRequest,
+    ValueMappingSaveRequest,
+    ValueMappingDraftRequest,
 )
 from .retrieval.retriever import SchemaRetrievalResult
 from .planning.models import QueryPlanIR
@@ -451,13 +461,20 @@ async def query_database(
         )
         disambig_opts = getattr(query_res, "disambiguation_options", None) or getattr(query_res, "disambig_options", None)
         if disambig_opts:
+            first_opt = disambig_opts[0] if isinstance(disambig_opts, list) and disambig_opts else {}
+            ent_type = (
+                getattr(query_res, "disambiguation_entity_type", None)
+                or (first_opt.get("type") if isinstance(first_opt, dict) else None)
+                or "user"
+            )
             return JSONResponse(
                 status_code=300,
                 content={
                     "type": "DISAMBIGUATION_REQUIRED",
                     "message": query_res.disambiguation_notice or "Multiple matching candidates found. Please select one:",
                     "options": disambig_opts,
-                    "entity_type": getattr(query_res, "disambiguation_entity_type", None) or "user",
+                    "entity_type": ent_type,
+                    "matched_term": first_opt.get("matched_term") if isinstance(first_opt, dict) else None,
                     "disambiguation_context": getattr(query_res, "disambiguation_context", None) or {},
                 }
             )
@@ -559,6 +576,7 @@ async def query_database(
                 "entity_type": getattr(e, "entity_type", "user"),
                 "candidate_tables": getattr(e, "candidate_tables", []),
                 "all_tables": getattr(e, "all_tables", []),
+                "matched_term": getattr(e, "matched_term", None),
                 "disambiguation_context": getattr(e, "disambiguation_context", {}),
             }
         )
@@ -1058,217 +1076,6 @@ async def save_column_aliases(
         )
 
 
-@router.get(
-    "/{id}/column-mappings",
-    summary="Get Column Mappings",
-    description="Returns stored column aliases/synonyms formatted as column mappings per table.",
-)
-async def get_column_mappings(
-    id: uuid.UUID,
-    service: DatabaseKnowledgebaseService = Depends(get_service),
-):
-    aliases_map = await service.get_column_aliases(kb_id=id)
-    tables_out: Dict[str, List[Dict[str, Any]]] = {}
-    for tbl_name, cols_map in aliases_map.items():
-        items = []
-        for col_name, syns in cols_map.items():
-            items.append({
-                "table_name": tbl_name,
-                "column_name": col_name,
-                "business_name": syns[0] if syns else None,
-                "synonyms": syns,
-                "status": "verified" if syns else "needs_review",
-            })
-        tables_out[tbl_name] = items
-    return {"success": True, "tables": tables_out}
-
-
-@router.post(
-    "/{id}/column-mappings/draft",
-    summary="Draft Column Synonyms with AI",
-    description="Generates 5-10 simple everyday synonyms per column using LLM, avoiding duplicates within and across columns in the same table, and persists them.",
-)
-async def draft_column_mappings_with_ai(
-    id: uuid.UUID,
-    payload: Optional[Dict[str, Any]] = None,
-    service: DatabaseKnowledgebaseService = Depends(get_service),
-):
-    import json as _json
-    import re as _re
-    from app.core.config import get_settings
-    from .schemas.canonical import DatabaseSchema
-    from ..NEW_DB.service import convert_canonical_to_database_schema
-    from .sql_generator.grounded_generator import GroundedSQLGenerator
-
-    payload = payload or {}
-    target_table = payload.get("table_name")
-
-    snapshot = await service.repo.get_latest_schema_snapshot(id)
-    if not snapshot or not snapshot.schema_data:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No schema snapshot found for knowledgebase '{id}'.",
-        )
-
-    if isinstance(snapshot.schema_data, dict) and "tables" in snapshot.schema_data and "schemas" not in snapshot.schema_data:
-        canonical_schema = convert_canonical_to_database_schema(snapshot.schema_data)
-    else:
-        canonical_schema = DatabaseSchema(**snapshot.schema_data)
-
-    existing_aliases = await service.get_column_aliases(kb_id=id)
-
-    # Track all normalized aliases globally across the KB to prevent any collisions
-    used_global = set()
-    for tbl_cols in existing_aliases.values():
-        for c_list in tbl_cols.values():
-            for a in c_list:
-                used_global.add(str(a).strip().lower())
-
-    settings = get_settings()
-    client = GroundedSQLGenerator._get_client()
-    model_name = getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")
-
-    updated_tables: Dict[str, List[Dict[str, Any]]] = {}
-    batch_to_save: Dict[str, Dict[str, List[str]]] = {}
-    drafted_count = 0
-
-    def _iter_values(obj):
-        if isinstance(obj, dict):
-            return list(obj.values())
-        if isinstance(obj, list):
-            return obj
-        return []
-
-    all_tables: List[tuple[str, Any]] = []
-    schemas_container = getattr(canonical_schema, "schemas", {}) or {}
-    if isinstance(schemas_container, dict):
-        for sch in schemas_container.values():
-            tbls = getattr(sch, "tables", {}) or {}
-            if isinstance(tbls, dict):
-                for t_key, tbl in tbls.items():
-                    all_tables.append((getattr(tbl, "name", None) or t_key, tbl))
-            else:
-                for tbl in _iter_values(tbls):
-                    t_n = getattr(tbl, "name", None) or getattr(tbl, "table_name", None)
-                    if t_n:
-                        all_tables.append((t_n, tbl))
-    else:
-        for sch in _iter_values(schemas_container):
-            for tbl in _iter_values(getattr(sch, "tables", []) or []):
-                t_n = getattr(tbl, "name", None) or getattr(tbl, "table_name", None)
-                if t_n:
-                    all_tables.append((t_n, tbl))
-
-    for tbl_name, tbl in all_tables:
-        if not tbl_name or (target_table and tbl_name != target_table):
-            continue
-
-        cols_container = getattr(tbl, "columns", {}) or {}
-        col_list: List[tuple[str, Any]] = []
-        if isinstance(cols_container, dict):
-            for c_key, col in cols_container.items():
-                col_list.append((getattr(col, "name", None) or c_key, col))
-        else:
-            for col in _iter_values(cols_container):
-                c_n = getattr(col, "name", None) or getattr(col, "column_name", None)
-                if c_n:
-                    col_list.append((c_n, col))
-
-        tbl_aliases: Dict[str, List[str]] = dict(existing_aliases.get(tbl_name, {}))
-
-        col_inputs = []
-        eligible_cols = set()
-        for col_name, _ in col_list:
-            current_syns = tbl_aliases.get(col_name, [])
-            if current_syns:
-                col_inputs.append({"column_name": col_name, "existing_names": current_syns})
-                eligible_cols.add(col_name)
-
-        if not col_inputs:
-            continue
-
-        prompt = (
-            f"For table '{tbl_name}', generate 5 to 10 simple, everyday, common words or short phrases "
-            f"that normal users would type when searching for each column. "
-            f"Do NOT use deep or formal English. Use any existing_names as context for the meaning. "
-            f"Every synonym MUST be unique across all columns (no overlapping words between columns).\n"
-            f"Return ONLY valid JSON mapping each column_name to a list of 5-10 lowercase strings, with no markdown or extra text.\n"
-            f"Columns:\n{_json.dumps(col_inputs)}"
-        )
-
-        generated_map: Dict[str, Any] = {}
-        try:
-            resp = await client.chat.completions.create(
-                model=model_name,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                max_tokens=2048,
-            )
-            raw = (resp.choices[0].message.content or "").strip()
-            raw = _re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=_re.IGNORECASE).strip()
-            start_idx = raw.find("{")
-            end_idx = raw.rfind("}")
-            if start_idx != -1 and end_idx > start_idx:
-                raw = raw[start_idx:end_idx + 1]
-            parsed = _json.loads(raw or "{}")
-            if isinstance(parsed, dict):
-                if len(parsed) == 1 and isinstance(next(iter(parsed.values())), dict):
-                    generated_map = next(iter(parsed.values()))
-                else:
-                    generated_map = parsed
-        except Exception as llm_err:
-            logger.warning(f"[DraftColumnSynonyms] LLM generation failed for {tbl_name}: {llm_err}")
-            generated_map = {}
-
-        generated_lower = {str(k).lower(): v for k, v in generated_map.items()}
-        table_items = []
-        for col_name, _ in col_list:
-            current_syns = list(tbl_aliases.get(col_name, []))
-            candidates = (
-                (generated_map.get(col_name) or generated_lower.get(col_name.lower()) or [])
-                if col_name in eligible_cols
-                else []
-            )
-            ai_added: List[str] = []
-            if isinstance(candidates, list):
-                for cand in candidates:
-                    if not isinstance(cand, str):
-                        continue
-                    clean = cand.strip()
-                    norm = clean.lower()
-                    if clean and norm not in used_global:
-                        current_syns.append(clean)
-                        used_global.add(norm)
-                        drafted_count += 1
-                        ai_added.append(clean)
-
-            if ai_added:
-                batch_to_save.setdefault(tbl_name, {})[col_name] = current_syns
-
-            table_items.append({
-                "table_name": tbl_name,
-                "column_name": col_name,
-                "business_name": current_syns[0] if current_syns else None,
-                "synonyms": current_syns,
-                "ai_added": ai_added,
-                "status": "verified" if current_syns else "needs_review",
-            })
-
-        updated_tables[tbl_name] = table_items
-
-    if batch_to_save:
-        await service.save_column_aliases(
-            kb_id=id,
-            column_aliases_data={"column_aliases": batch_to_save},
-        )
-
-    return {
-        "success": True,
-        "tables": updated_tables,
-        "drafted_count": drafted_count,
-    }
-
-
 @router.delete(
     "/{id}/column-mappings/draft",
     summary="Remove AI Drafted Column Synonyms",
@@ -1728,25 +1535,14 @@ async def load_table_into_duckdb(
     db: AsyncSession = Depends(get_db),
 ):
     await service.get_database_knowledgebase(kb_id=id)
-    from .structured_records.duckdb_table_service import DuckDBTableKBService
-
-    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
-    try:
-        rec = await duck_svc.load_table_for_agent(
-            kb_id=id,
-            agent_id=payload.agent_id,
-            schema_name=payload.schema_name,
-            table_name=payload.table_name,
-            sync_enabled=payload.sync_enabled,
-        )
-        await db.commit()
-        preview = await duck_svc.get_table_preview(kb_id=id, table_id=rec.id, limit=25, offset=0)
-        return {"success": True, "table": _serialize_duckdb_table(rec), "preview": preview}
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
-    except Exception as exc:
-        logger.error(f"Failed loading table into DuckDB: {exc}", exc_info=True)
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+    # DuckDB backend storage logic disabled (live PostgreSQL direct query is used instead).
+    # from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    # rec = await duck_svc.load_table_for_agent(...)
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="DuckDB table storage is disabled in the backend.",
+    )
 
 
 @router.get(
@@ -1760,11 +1556,12 @@ async def list_kb_duckdb_tables(
     db: AsyncSession = Depends(get_db),
 ):
     await service.get_database_knowledgebase(kb_id=id)
-    from .structured_records.duckdb_table_service import DuckDBTableKBService
-
-    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
-    items = await duck_svc.list_duckdb_tables(kb_id=id, agent_id=agent_id)
-    return {"success": True, "tables": [_serialize_duckdb_table(r) for r in items]}
+    # DuckDB backend storage logic disabled.
+    # from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    # items = await duck_svc.list_duckdb_tables(kb_id=id, agent_id=agent_id)
+    # return {"success": True, "tables": [_serialize_duckdb_table(r) for r in items]}
+    return {"success": True, "tables": []}
 
 
 @router.get(
@@ -1776,11 +1573,12 @@ async def list_agent_duckdb_tables(
     service: DatabaseKnowledgebaseService = Depends(get_service),
     db: AsyncSession = Depends(get_db),
 ):
-    from .structured_records.duckdb_table_service import DuckDBTableKBService
-
-    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
-    items = await duck_svc.list_duckdb_tables(agent_id=agent_id)
-    return {"success": True, "tables": [_serialize_duckdb_table(r) for r in items]}
+    # DuckDB backend storage logic disabled.
+    # from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    # items = await duck_svc.list_duckdb_tables(agent_id=agent_id)
+    # return {"success": True, "tables": [_serialize_duckdb_table(r) for r in items]}
+    return {"success": True, "tables": []}
 
 
 @router.get(
@@ -1796,14 +1594,14 @@ async def preview_duckdb_table(
     db: AsyncSession = Depends(get_db),
 ):
     await service.get_database_knowledgebase(kb_id=id)
-    from .structured_records.duckdb_table_service import DuckDBTableKBService
-
-    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
-    try:
-        preview = await duck_svc.get_table_preview(kb_id=id, table_id=table_id, limit=limit, offset=offset)
-        return {"success": True, **preview}
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+    # DuckDB backend storage logic disabled.
+    # from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    # preview = await duck_svc.get_table_preview(kb_id=id, table_id=table_id, limit=limit, offset=offset)
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="DuckDB table storage is disabled in the backend.",
+    )
 
 
 @router.put(
@@ -1818,15 +1616,14 @@ async def update_duckdb_sync_config(
     db: AsyncSession = Depends(get_db),
 ):
     await service.get_database_knowledgebase(kb_id=id)
-    from .structured_records.duckdb_table_service import DuckDBTableKBService
-
-    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
-    try:
-        rec = await duck_svc.set_sync_enabled(kb_id=id, table_id=table_id, sync_enabled=payload.sync_enabled)
-        await db.commit()
-        return {"success": True, "table": _serialize_duckdb_table(rec)}
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+    # DuckDB backend storage logic disabled.
+    # from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    # rec = await duck_svc.set_sync_enabled(kb_id=id, table_id=table_id, sync_enabled=payload.sync_enabled)
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="DuckDB table storage is disabled in the backend.",
+    )
 
 
 @router.post(
@@ -1840,19 +1637,14 @@ async def sync_duckdb_table_now(
     db: AsyncSession = Depends(get_db),
 ):
     await service.get_database_knowledgebase(kb_id=id)
-    from .structured_records.duckdb_table_service import DuckDBTableKBService
-
-    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
-    try:
-        rec = await duck_svc.sync_table_now(kb_id=id, table_id=table_id)
-        await db.commit()
-        preview = await duck_svc.get_table_preview(kb_id=id, table_id=rec.id, limit=25, offset=0)
-        return {"success": True, "table": _serialize_duckdb_table(rec), "preview": preview}
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
-    except Exception as exc:
-        await db.commit()
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+    # DuckDB backend storage logic disabled.
+    # from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    # rec = await duck_svc.sync_table_now(kb_id=id, table_id=table_id)
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="DuckDB table storage is disabled in the backend.",
+    )
 
 
 @router.delete(
@@ -1866,15 +1658,280 @@ async def delete_duckdb_table_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     await service.get_database_knowledgebase(kb_id=id)
-    from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # DuckDB backend storage logic disabled.
+    # from .structured_records.duckdb_table_service import DuckDBTableKBService
+    # duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
+    # await duck_svc.delete_duckdb_table(kb_id=id, table_id=table_id)
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="DuckDB table storage is disabled in the backend.",
+    )
 
-    duck_svc = DuckDBTableKBService(db=db, tenant_id=service.tenant_id, user_id=service.user_id)
-    try:
-        await duck_svc.delete_duckdb_table(kb_id=id, table_id=table_id)
-        await db.commit()
-        return {"success": True, "deleted": True}
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+
+# ============= SECTION 1: COLUMN MAPPING, METRICS, APPROVED JOINS =============
+
+@router.get(
+    "/{id}/column-mappings",
+    summary="Get Column Mappings & Profiling Stats",
+    description="Returns column metadata, null rate, distinct count, sample values, business name, description, synonyms, and review status.",
+)
+async def get_column_mappings(
+    id: uuid.UUID,
+    table_name: Optional[str] = Query(None, description="Optional table name filter"),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.get_column_mappings(kb_id=id, table_name=table_name)
+
+
+@router.post(
+    "/{id}/column-mappings/profile",
+    summary="Profile Tables & Columns",
+    description="Profiles table columns (data type, null rate, distinct values, 5-10 sample values) and seeds FK joins.",
+)
+async def profile_column_mappings(
+    id: uuid.UUID,
+    table_name: Optional[str] = Query(None),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.profile_column_mappings(kb_id=id, table_name=table_name)
+
+
+@router.post(
+    "/{id}/column-mappings/draft",
+    summary="Draft Column Descriptions & Synonyms with AI",
+    description="Uses the LLM + column name + sample values to draft business names, table-specific descriptions, and synonyms.",
+)
+async def draft_column_mappings(
+    id: uuid.UUID,
+    payload: ColumnMappingDraftRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.draft_column_mappings(
+        kb_id=id,
+        table_name=payload.table_name,
+        overwrite_verified=payload.overwrite_verified,
+    )
+
+
+@router.post(
+    "/{id}/column-mappings",
+    summary="Save Column Mappings",
+    description="Saves edited business names, descriptions, synonyms, and review status, then indexes in pgvector + tsvector.",
+)
+async def save_column_mappings(
+    id: uuid.UUID,
+    payload: ColumnMappingBatchSaveRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.save_column_mappings(
+        kb_id=id,
+        items=[item.model_dump() for item in payload.items],
+    )
+
+
+@router.post(
+    "/{id}/column-mappings/verify",
+    summary="Verify Column Mappings",
+    description="Marks selected columns or all columns in a table as verified.",
+)
+async def verify_column_mappings(
+    id: uuid.UUID,
+    payload: ColumnMappingVerifyRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.verify_column_mappings(
+        kb_id=id,
+        table_name=payload.table_name,
+        column_names=payload.column_names,
+    )
+
+
+@router.post(
+    "/{id}/column-mappings/resolve-phrase",
+    summary="Test a Phrase Against Column & Metric Index",
+    description="Searches the hybrid column & metric index (pgvector + keyword) and returns ranked matches with percentage scores.",
+)
+async def resolve_phrase_endpoint(
+    id: uuid.UUID,
+    payload: ResolvePhraseRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.resolve_phrase_match(
+        kb_id=id,
+        phrase=payload.phrase,
+        table_name=payload.table_name,
+        limit=payload.limit,
+    )
+
+
+@router.get(
+    "/{id}/metrics",
+    summary="List Named Metrics / Formulas",
+)
+async def list_semantic_metrics(
+    id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    metrics = await service.list_semantic_metrics(kb_id=id)
+    return {"success": True, "metrics": metrics}
+
+
+@router.post(
+    "/{id}/metrics",
+    summary="Create or Update Named Metric Formula",
+)
+async def save_semantic_metric(
+    id: uuid.UUID,
+    payload: SemanticMetricRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.save_semantic_metric(kb_id=id, data=payload.model_dump())
+
+
+@router.post(
+    "/{id}/metrics/suggest",
+    summary="AI-Suggest Derived Metrics",
+)
+async def suggest_semantic_metrics(
+    id: uuid.UUID,
+    table_name: Optional[str] = Query(None),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.suggest_semantic_metrics(kb_id=id, table_name=table_name)
+
+
+@router.delete(
+    "/{id}/metrics/{metric_id}",
+    summary="Delete Named Metric",
+)
+async def delete_semantic_metric(
+    id: uuid.UUID,
+    metric_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.delete_semantic_metric(kb_id=id, metric_id=metric_id)
+
+
+@router.get(
+    "/{id}/joins",
+    summary="List Approved & Discovered Joins",
+)
+async def list_approved_joins(
+    id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.list_approved_joins(kb_id=id)
+
+
+@router.post(
+    "/{id}/joins",
+    summary="Add, Approve, or Reject a Table Join",
+)
+async def save_approved_join(
+    id: uuid.UUID,
+    payload: ApprovedJoinRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.save_approved_join(kb_id=id, data=payload.model_dump())
+
+
+@router.delete(
+    "/{id}/joins/{join_id}",
+    summary="Remove Join",
+)
+async def delete_approved_join(
+    id: uuid.UUID,
+    join_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.delete_approved_join(kb_id=id, join_id=join_id)
+
+
+@router.get(
+    "/{id}/unmatched-terms",
+    summary="List Unmatched Terms from User Questions",
+)
+async def list_unmatched_terms(
+    id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    terms = await service.list_unmatched_terms(kb_id=id)
+    return {"success": True, "terms": terms}
+
+
+@router.post(
+    "/{id}/unmatched-terms/{term_id}/resolve",
+    summary="Map or Ignore an Unmatched Term",
+)
+async def resolve_unmatched_term(
+    id: uuid.UUID,
+    term_id: uuid.UUID,
+    payload: UnmatchedTermResolveRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.resolve_unmatched_term(
+        kb_id=id,
+        term_id=term_id,
+        table_name=payload.table_name,
+        column_name=payload.column_name,
+        action=payload.action,
+    )
+
+
+# ============= PHASE 2: VALUE MAPPING & RESOLUTION ENDPOINTS =============
+
+@router.get(
+    "/{id}/value-mappings",
+    summary="Get Value Mapping & Threshold Config for a Column",
+)
+async def get_value_mappings(
+    id: uuid.UUID,
+    table_name: str = Query(...),
+    column_name: str = Query(...),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.get_value_mappings(kb_id=id, table_name=table_name, column_name=column_name)
+
+
+@router.post(
+    "/{id}/value-mappings/sync",
+    summary="Sync Value Index for Low-Cardinality Columns",
+)
+async def sync_value_mappings(
+    id: uuid.UUID,
+    table_name: Optional[str] = Query(None),
+    column_name: Optional[str] = Query(None),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.sync_value_index(kb_id=id, table_name=table_name, column_name=column_name)
+
+
+@router.post(
+    "/{id}/value-mappings/draft",
+    summary="Draft Code Meanings & Synonyms with AI",
+)
+async def draft_value_mappings(
+    id: uuid.UUID,
+    payload: ValueMappingDraftRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.draft_value_meanings(
+        kb_id=id,
+        table_name=payload.table_name,
+        column_name=payload.column_name,
+    )
+
+
+@router.post(
+    "/{id}/value-mappings",
+    summary="Save Value Mappings & Threshold Configuration",
+)
+async def save_value_mappings(
+    id: uuid.UUID,
+    payload: ValueMappingSaveRequest,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    return await service.save_value_mappings(kb_id=id, data=payload.model_dump())
 
 
 @router.get(

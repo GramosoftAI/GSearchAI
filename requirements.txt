@@ -38,6 +38,7 @@ coverage==7.13.5
 cross-web==0.6.0
 cryptography==46.0.6
 cyclopts==4.11.1
+disposable-email-domains==0.0.300
 distro==1.9.0
 dnspython==2.8.0
 docling>=2.14.0

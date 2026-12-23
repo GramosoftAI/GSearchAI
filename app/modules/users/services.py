@@ -6,6 +6,7 @@ from typing import Optional, Any
 from sqlalchemy import select, func, or_, and_, not_
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..auth.models import User
+from ...core.disposable_email import is_disposable_email, is_extra_disposable_email_sql
 from . import schemas
 
 
@@ -43,6 +44,7 @@ def is_anonymous_or_widget_user():
         email_clean.like("mock%@phase6.com"),
         email_clean.like("%@example.com"),
         email_clean.like("%@test.com"),
+        is_extra_disposable_email_sql(User.email),
     )
 
 
@@ -63,13 +65,13 @@ async def count_users(
     tenant_id: Optional[str] = None,
     is_platform_admin: bool = False,
 ) -> int:
-    """Count total valid registered users excluding anonymous visitors, widget users, and benchmark accounts"""
+    """Count total valid registered users excluding anonymous visitors, widget users, benchmark accounts, and disposable emails"""
     conditions = [not_(is_anonymous_or_widget_user())]
     if tenant_id and not is_platform_admin:
         conditions.append(User.tenant_id == _coerce_uuid(tenant_id))
-    stmt = select(func.count(User.id)).where(and_(*conditions))
+    stmt = select(User.email).where(and_(*conditions))
     result = await db.execute(stmt)
-    return result.scalar() or 0
+    return sum(1 for (email,) in result.all() if not is_disposable_email(email))
 
 
 async def list_users(
@@ -79,15 +81,15 @@ async def list_users(
     tenant_id: Optional[str] = None,
     is_platform_admin: bool = False,
 ):
-    """List valid registered users with pagination, scoped to tenant (or platform-wide for admins)"""
+    """List valid registered users with pagination, scoped to tenant (or platform-wide for admins), excluding disposable emails"""
     conditions = [not_(is_anonymous_or_widget_user())]
     if tenant_id and not is_platform_admin:
         conditions.append(User.tenant_id == _coerce_uuid(tenant_id))
-    stmt = select(User).where(and_(*conditions)).order_by(User.created_at.desc()).offset(skip).limit(limit)
+    stmt = select(User).where(and_(*conditions)).order_by(User.created_at.desc())
     result = await db.execute(stmt)
-    users = result.scalars().all()
-    total = await count_users(db, tenant_id=tenant_id, is_platform_admin=is_platform_admin)
-    return users, total
+    authorized_users = [u for u in result.scalars().all() if not is_disposable_email(u.email)]
+    total = len(authorized_users)
+    return authorized_users[skip : skip + limit], total
 
 
 async def update_user(user_id: str, user_update: schemas.UserUpdate, db: AsyncSession, tenant_id: Optional[str] = None):

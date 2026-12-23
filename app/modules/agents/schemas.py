@@ -36,6 +36,7 @@ class AgentCreate(BaseModel):
     website_url: Optional[str] = Field(None, description="Website URL")
     fallback_message_enabled: bool = Field(True, description="Enable fallback message")
     brand_persona: Optional[str] = Field(None, description="Brand persona for integrated agents")
+    enable_file_attachments: Optional[bool] = Field(None, description="Enable file attachments in embedded agent (Admin only)")
 
     class Config:
         json_schema_extra = {
@@ -66,6 +67,7 @@ class AgentUpdate(BaseModel):
     website_url: Optional[str] = Field(None)
     fallback_message_enabled: Optional[bool] = Field(None)
     brand_persona: Optional[str] = Field(None)
+    enable_file_attachments: Optional[bool] = Field(None, description="Enable file attachments in embedded agent (Admin only)")
 
     class Config:
         json_schema_extra = {
@@ -100,6 +102,7 @@ class AgentResponse(BaseModel):
     website_url: Optional[str]
     fallback_message_enabled: bool
     brand_persona: Optional[str]
+    enable_file_attachments: bool = False
     is_active: bool
     deleted_at: Optional[datetime] = Field(
         None, description="Soft delete timestamp (null = not deleted)"
