@@ -22,10 +22,14 @@ from app.modules.privacy_gateway import (
     PrivacyGatewayConfig,
     PrivacyRequestContext,
     PrivacyRestorationError,
-    ProviderOutputReceiptIssuer,
     SanitizationResult,
     TrustedOutputReceipt,
     TrustedRestorationPayload,
+)
+from app.modules.privacy_gateway.provenance import (
+    _INTERNAL_PROVIDER_ADAPTER_CAPABILITY,
+    _InternalProviderOutputReceiptIssuer,
+    RECEIPT_PROVENANCE_PRODUCTION_READY,
 )
 from app.modules.privacy_gateway.audit import sanitize_audit_details
 
@@ -216,6 +220,57 @@ def test_audit_strict_allowlist_rejects_free_text_and_unknown_fields():
         )
 
 
+def test_provider_receipt_issuer_is_internal_and_never_exposed_to_app_routes():
+    # Public package exports MUST NEVER expose any receipt issuer class or provenance module
+    assert "ProviderOutputReceiptIssuer" not in pgw_pkg.__all__
+    assert "_InternalProviderOutputReceiptIssuer" not in pgw_pkg.__all__
+    assert not hasattr(pgw_pkg, "ProviderOutputReceiptIssuer")
+    assert not hasattr(pgw_pkg, "_InternalProviderOutputReceiptIssuer")
+    assert RECEIPT_PROVENANCE_PRODUCTION_READY is False
+
+    # Passing invalid capability to _InternalProviderOutputReceiptIssuer must fail closed
+    cfg = _cfg_with_keys()
+    with pytest.raises(PrivacyRestorationError):
+        _InternalProviderOutputReceiptIssuer(cfg, _capability="untrusted")  # type: ignore[arg-type]
+
+    # Static AST guard: zero production modules under app/ (routes/services/gateway) import gateway provenance yet
+    offenders = []
+    for py_file in Path("app").rglob("*.py"):
+        rel = py_file.as_posix()
+        if rel.endswith("app/modules/privacy_gateway/provenance.py"):
+            continue
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if (
+                    "privacy_gateway.provenance" in mod
+                    or (node.level > 0 and "provenance" in mod and "privacy_gateway" in rel)
+                    or any(
+                        alias.name
+                        in (
+                            "ProviderOutputReceiptIssuer",
+                            "_InternalProviderOutputReceiptIssuer",
+                            "_INTERNAL_PROVIDER_ADAPTER_CAPABILITY",
+                        )
+                        for alias in node.names
+                    )
+                ):
+                    offenders.append(rel)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "privacy_gateway.provenance" in alias.name:
+                        offenders.append(rel)
+            elif isinstance(node, ast.Name) and node.id in (
+                "ProviderOutputReceiptIssuer",
+                "_InternalProviderOutputReceiptIssuer",
+                "_INTERNAL_PROVIDER_ADAPTER_CAPABILITY",
+            ):
+                offenders.append(rel)
+    assert offenders == [], f"Unexpected provenance issuer imports/references in app/: {offenders}"
+
+
 def test_single_canonical_trusted_restoration_payload_schema():
     schemas_path = Path("app/modules/privacy_gateway/schemas.py")
     tree = ast.parse(schemas_path.read_text(encoding="utf-8"))
@@ -241,7 +296,9 @@ def test_trusted_restoration_payload_contract_and_tamper_rejection():
         provider_receipt_key=SecretStr("dedicated-phase3-provider-receipt-boundary-key-32chars"),
     )
     gw = PrivacyGateway(cfg)
-    issuer = ProviderOutputReceiptIssuer(cfg)
+    issuer = _InternalProviderOutputReceiptIssuer(
+        cfg, _capability=_INTERNAL_PROVIDER_ADAPTER_CAPABILITY
+    )
     tid = str(uuid.uuid4())
     ctx = PrivacyRequestContext(
         request_id="req-attest-1",
@@ -434,7 +491,9 @@ def test_trusted_restoration_payload_contract_and_tamper_rejection():
 
     # 5. Mismatched provider_receipt_key cannot mint receipts accepted by the gateway
     untrusted_cfg = _cfg_with_keys()  # no dedicated provider_receipt_key
-    untrusted_issuer = ProviderOutputReceiptIssuer(untrusted_cfg)
+    untrusted_issuer = _InternalProviderOutputReceiptIssuer(
+        untrusted_cfg, _capability=_INTERNAL_PROVIDER_ADAPTER_CAPABILITY
+    )
     forged_tier_receipt = untrusted_issuer.issue_receipt(
         sanitization=san_res,
         context=ctx,

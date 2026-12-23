@@ -39,10 +39,13 @@ from app.modules.privacy_gateway import (
     PrivacyPolicyVersionModel,
     PrivacyRequestContext,
     PrivacyRestorationError,
-    ProviderOutputReceiptIssuer,
     RestorationPrincipal,
     SanitizationResult,
     TrustedRestorationPayload,
+)
+from app.modules.privacy_gateway.provenance import (
+    _INTERNAL_PROVIDER_ADAPTER_CAPABILITY,
+    _InternalProviderOutputReceiptIssuer,
 )
 
 
@@ -109,7 +112,11 @@ def _bind_simulated_provider_output(
     provider_id: str = "deepinfra",
     model_id: str = "meta-llama/Meta-Llama-3.1-70B-Instruct",
 ) -> TrustedRestorationPayload:
-    issuer = ProviderOutputReceiptIssuer(gw.config, crypto=gw.crypto)
+    issuer = _InternalProviderOutputReceiptIssuer(
+        gw.config,
+        _capability=_INTERNAL_PROVIDER_ADAPTER_CAPABILITY,
+        crypto=gw.crypto,
+    )
     receipt = issuer.issue_receipt(
         sanitization=sanitization,
         context=context,

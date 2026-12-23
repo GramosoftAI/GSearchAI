@@ -6,8 +6,11 @@ This document defines the hardened Phase 2 database security posture and the req
 
 ## 1. Phase 3 Provider Adapter Trusted Output Receipt Contract
 
-### Security Rationale
-Cryptographic HMAC signing alone proves *integrity under a key* — it does **not** prove external LLM provenance if an untrusted application route or user-input handler can pass arbitrary strings directly into `PrivacyGateway.bind_restoration_output()`.
+### Security Rationale & Phase 2 Trust-Boundary Limitation
+Cryptographic HMAC signing alone proves *integrity under a key* — it does **not** prove external LLM provenance if arbitrary callers can supply text directly into receipt issuance or `PrivacyGateway.bind_restoration_output()`.
+
+> **Important Production-Readiness Limitation (Pre-Phase 3):**
+> `_InternalProviderOutputReceiptIssuer` in `app/modules/privacy_gateway/provenance.py` is **internal cryptographic scaffolding only** (intentionally omitted from `app.modules.privacy_gateway.__all__` and protected against public import). The receipt contract is **not production-usable as autonomous proof of external LLM provenance until Phase 3** implements the Universal AI Provider Adapters and enforces the trusted external-response boundary in code. Until Phase 3 exists, persistent mappings remain disabled by default (`persistent_mappings_enabled = False`).
 
 Accordingly, persistent restoration enforces a **two-boundary provenance chain**:
 
@@ -15,10 +18,10 @@ Accordingly, persistent restoration enforces a **two-boundary provenance chain**
    - `PrivacyGateway.sanitize()` / `sanitize_async()` records `input_text_sha256` (raw input digest), `sanitized_text_sha256` (outbound sanitized payload digest), and `issued_placeholders` (non-secret placeholders freshly allocated in that request).
    - Untrusted placeholders detected in inbound user messages are quarantined (`entry.is_replayed = True`) and excluded from `issued_placeholders`.
 
-2. **Provider Adapter Boundary (`ProviderOutputReceiptIssuer` → `TrustedOutputReceipt`)**:
-   - **Strictly restricted to the Phase 3 Universal AI Provider Adapter layer** (`app/modules/privacy_gateway/gateway/`, to be implemented in Phase 3).
-   - Web route handlers, RAG/PDF callers, and user-facing services must **never** instantiate `ProviderOutputReceiptIssuer` or convert untrusted user input into a receipt.
-   - When an external AI provider responds to an adapter call, the Phase 3 adapter mints a time-bounded `TrustedOutputReceipt` containing:
+2. **Internal Provider Adapter Boundary (`_InternalProviderOutputReceiptIssuer` → `TrustedOutputReceipt`)**:
+   - **Internal capability only (`app/modules/privacy_gateway/provenance.py`, `__all__ = []`)** — **not** exported from `app.modules.privacy_gateway`.
+   - Routes, user-facing services, RAG/Instant PDF/DB KB callers, and general application code must **never** import `provenance` or mint receipts (Phase 3 static/AST and runtime bypass guards enforce zero imports of `provenance` outside `app/modules/privacy_gateway/gateway/`).
+   - In Phase 3, receipts may be issued **only** immediately after receiving and validating a real external AI provider response, using the exact outbound sanitized request transmitted to the provider and the exact returned provider response:
      - `receipt_id`, `request_id`, `tenant_id`, `user_id`, `session_id`, `agent_id`
      - `provider_id` (validated external provider identifier; reserved untrusted labels such as `"user"`, `"user_input"`, `"client"`, `"human"`, `"untrusted"` are rejected fail-closed)
      - `model_id` and optional `provider_response_id`
@@ -26,10 +29,11 @@ Accordingly, persistent restoration enforces a **two-boundary provenance chain**
      - `input_sanitized_sha256` (must match the exact sanitized outbound payload transmitted to the external provider)
      - `output_sha256` (SHA-256 of the raw completion received from the external provider)
      - `issued_at`, `expires_at` (`provider_receipt_max_age_seconds`, default 300 s), `key_id`, `receipt_hmac`
-   - `ProviderOutputReceiptIssuer.issue_receipt()` fails closed if:
+   - `_InternalProviderOutputReceiptIssuer.issue_receipt()` fails closed if:
+     - `_capability` is missing/invalid,
      - `sent_sanitized_text` does not hash to `sanitization.sanitized_text_sha256`, or
      - `provider_output_text` matches `sanitization.input_text_sha256` while `sanitization.has_sensitive_data` is true (blocking raw unsanitized input passthrough).
-   - **Key Separation Recommendation**: In multi-service deployments, configure `PRIVACY_GATEWAY_PROVIDER_RECEIPT_KEY` so `provider_receipt_key` is domain-separated from `master_key` (`privacy_gateway_master_key`).
+   - **Key Separation Recommendation**: In multi-service deployments, configure `PRIVACY_GATEWAY_PROVIDER_RECEIPT_KEY` so `provider_receipt_key` is isolated inside the Phase 3 provider-adapter tier and domain-separated from `master_key` (`privacy_gateway_master_key`).
 
 3. **Gateway Binding (`PrivacyGateway.bind_restoration_output()`) → `TrustedRestorationPayload`**:
    - Accepts **only** `receipt: TrustedOutputReceipt` alongside `output_text`, `sanitization`, and `context`.
@@ -61,7 +65,7 @@ Accordingly, persistent restoration enforces a **two-boundary provenance chain**
    )
 5. restored = await gateway.restore_async(attested_payload, db=db, context=ctx, authorizer=..., principal=...)
 ```
-*(Direct caller instantiation of `ProviderOutputReceiptIssuer` outside the Phase 3 provider adapter package must be prohibited by Phase 3 bypass checks.)*
+*(Internal adapter instantiation of `_InternalProviderOutputReceiptIssuer` is restricted strictly to the Phase 3 provider-adapter package, executed only after validating an actual external provider response, and enforced by Phase 3 bypass checks. This contract is not production-usable until Phase 3 adapters exist.)*
 
 ---
 
@@ -110,11 +114,21 @@ GRANT SELECT, INSERT ON TABLE privacy_audit_events TO gsearch_app;
 2. **RLS Command Policies**: `FORCE ROW LEVEL SECURITY` with only `FOR SELECT` (`privacy_audit_events_tenant_select`) and `FOR INSERT` (`privacy_audit_events_tenant_insert`).
 3. **Statement-Level PostgreSQL Triggers**: Both `trg_privacy_audit_events_append_only` (`BEFORE UPDATE OR DELETE`) and `trg_privacy_audit_events_no_truncate` (`BEFORE TRUNCATE`) execute `pgw_reject_audit_mutation()`, raising SQLSTATE `insufficient_privilege` even for privileged table owners or superusers.
 
-### Startup Verification (`verify_runtime_database_role`)
+### Startup Verification (`verify_runtime_database_role`) & Pre-Rollout Environment Config
 `app/core/database.py` exposes `verify_runtime_database_role(conn=None, strict=None)` (invoked automatically by `verify_rls_enabled()`):
 - Inspects `pg_roles` (`rolsuper`, `rolbypassrls`) for `current_user`.
 - Always emits a `CRITICAL` diagnostic message when an unsafe `SUPERUSER` or `BYPASSRLS` runtime role is detected (without altering production credentials or weakening RLS).
-- Fails closed with `RuntimeError` when `strict=True`, `postgres_require_non_superuser=True`, or `(app_env == "production" and privacy_gateway_persistent_mappings_enabled == True)`.
+- `postgres_require_non_superuser` defaults to `False` for local developer compatibility; production with `privacy_gateway_persistent_mappings_enabled=True` enforces strict failure automatically.
+- **Operational requirement before enabling persistent mappings in any environment (including staging/UAT):** configure all six environment variables explicitly so runtime enforcement cannot be bypassed:
+```env
+POSTGRES_USER=your_runtime_non_superuser
+POSTGRES_PASSWORD=your_runtime_password
+POSTGRES_MIGRATION_USER=your_migration_user
+POSTGRES_MIGRATION_PASSWORD=your_migration_password
+POSTGRES_APP_ROLE=your_runtime_non_superuser
+POSTGRES_REQUIRE_NON_SUPERUSER=true
+```
+Where `POSTGRES_USER` / `POSTGRES_APP_ROLE` is a `NOSUPERUSER NOBYPASSRLS` role used for FastAPI/worker runtime queries, and `POSTGRES_MIGRATION_USER` is a separate privileged role used exclusively for Alembic migrations.
 
 ### Destructive Migration Rollback Note
 Running `alembic downgrade c7f8a9b0c1d2` drops all five `privacy_*` tables, policies, triggers, and stored encrypted mappings/audit logs. Treat downgrade as destructive and complete a verified retention backup before rolling back schema revision `d8e9f0a1b2c3`.

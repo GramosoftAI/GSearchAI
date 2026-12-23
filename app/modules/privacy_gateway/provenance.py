@@ -1,8 +1,12 @@
-"""Provider-boundary Trusted Output Receipt contract (Phase 2 interface for Phase 3 adapters).
+"""Internal Phase 3 provider-boundary Trusted Output Receipt signer (NOT public API).
 
-Separates untrusted application/user inputs from genuine external AI provider outputs.
-Only the Phase 3 Universal AI Provider Adapter layer may instantiate `ProviderOutputReceiptIssuer`
-to mint `TrustedOutputReceipt` instances from verified external AI provider HTTP responses.
+INTERNAL CAPABILITY NOTICE:
+- Intentionally omitted from `app.modules.privacy_gateway` public exports (`__all__`).
+- NOT production-usable for autonomous provenance until Phase 3 universal provider adapters
+  enforce the trusted external-response boundary (issuing receipts ONLY after receiving and
+  validating a live external provider HTTP/SDK response using the exact outbound sanitized request
+  and returned response).
+- Routes, user-facing services, and general application code must NEVER import or call this module.
 """
 
 from __future__ import annotations
@@ -11,13 +15,19 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import re
-from typing import FrozenSet, Optional
+from typing import FrozenSet, List, Optional
 from uuid import uuid4
 
 from .config import PrivacyGatewayConfig
 from .crypto import EnvelopeCryptoService
 from .exceptions import PrivacyRestorationError
 from .schemas import PrivacyRequestContext, SanitizationResult, TrustedOutputReceipt
+
+# Intentionally empty: external `from ...provenance import *` exports nothing.
+__all__: List[str] = []
+
+RECEIPT_PROVENANCE_PRODUCTION_READY: bool = False
+TRUSTED_RESPONSE_BOUNDARY_ENFORCED_IN_PHASE: int = 3
 
 _VALID_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{2,128}$")
 _FORBIDDEN_PROVIDER_LABELS: FrozenSet[str] = frozenset(
@@ -36,11 +46,24 @@ _FORBIDDEN_PROVIDER_LABELS: FrozenSet[str] = frozenset(
 )
 
 
-class ProviderOutputReceiptIssuer:
-    """Trusted Phase 3 provider-boundary signer issuing request-bound `TrustedOutputReceipt`s.
+class _InternalProviderAdapterCapability:
+    """Internal capability token reserved exclusively for Phase 3 provider adapters."""
 
-    Security contract:
-    - Route handlers and user-facing callers must NEVER instantiate or expose this class.
+    __slots__ = ()
+
+
+_INTERNAL_PROVIDER_ADAPTER_CAPABILITY = _InternalProviderAdapterCapability()
+
+
+class _InternalProviderOutputReceiptIssuer:
+    """Internal provider-adapter-only signer issuing request-bound `TrustedOutputReceipt`s.
+
+    Security contract & limitation:
+    - Not publicly exported; routes, user-facing services, and general app callers must never
+      instantiate or hold `_InternalProviderOutputReceiptIssuer`.
+    - Because Phase 3 provider adapters are not yet wired in Phase 2, this issuer is internal
+      cryptographic scaffolding and is NOT production-usable as standalone proof of external
+      LLM provenance until Phase 3 adapters restrict invocation to validated external responses.
     - Requires the exact sanitized prompt dispatched externally (`sent_sanitized_text`), verifying
       its SHA-256 matches `sanitization.sanitized_text_sha256`.
     - Rejects un-sanitized input passthrough when `sanitization.has_sensitive_data` is true.
@@ -52,8 +75,13 @@ class ProviderOutputReceiptIssuer:
         self,
         config: PrivacyGatewayConfig,
         *,
+        _capability: _InternalProviderAdapterCapability,
         crypto: Optional[EnvelopeCryptoService] = None,
     ) -> None:
+        if not isinstance(_capability, _InternalProviderAdapterCapability):
+            raise PrivacyRestorationError(
+                "_InternalProviderOutputReceiptIssuer requires the internal provider-adapter capability."
+            )
         self.config = config
         self.crypto = crypto or EnvelopeCryptoService(config)
 

@@ -32,7 +32,6 @@ from .models import (
     PrivacyPolicyModel,
     PrivacyPolicyVersionModel,
 )
-from .provenance import ProviderOutputReceiptIssuer
 from .policy import (
     ACTION_STRICTNESS,
     GLOBAL_MANDATORY_FLOOR_RULES,
@@ -115,7 +114,6 @@ __all__ = [
     "PrivacyRequestContext",
     "PrivacyRestorationError",
     "PrivacyTransformationError",
-    "ProviderOutputReceiptIssuer",
     "RequestMappingScope",
     "RestorationPolicy",
     "RestorationPrincipal",
