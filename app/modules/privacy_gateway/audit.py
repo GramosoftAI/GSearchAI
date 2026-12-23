@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 # Strict safe token formats: NO spaces, quotes, emails, PAN/Aadhaar prose, or free-form strings.
 _SAFE_CODE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 _SAFE_MAP_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 
 # Explicitly allowlisted `details_json` schema: unknown fields or free-text values FAIL CLOSED.
@@ -50,6 +51,9 @@ _CODE_FIELDS: FrozenSet[str] = frozenset(
         "key_id",
         "previous_key_id",
         "new_key_id",
+        "provider_id",
+        "model_id",
+        "receipt_id",
     }
 )
 _UUID_FIELDS: FrozenSet[str] = frozenset({"persistent_session_id"})
@@ -63,7 +67,8 @@ ALLOWED_AUDIT_DETAIL_FIELDS: FrozenSet[str] = (
 def _validate_safe_token(value: Optional[str], field_name: str) -> Optional[str]:
     if value is None:
         return None
-    if not isinstance(value, str) or not _SAFE_CODE_TOKEN_RE.fullmatch(value):
+    pattern = _SAFE_MODEL_ID_RE if field_name == "model_id" else _SAFE_CODE_TOKEN_RE
+    if not isinstance(value, str) or not pattern.fullmatch(value):
         raise PrivacyAuditError(
             f"Audit field '{field_name}' must be a compact code token without free text."
         )

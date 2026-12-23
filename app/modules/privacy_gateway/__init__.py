@@ -32,6 +32,7 @@ from .models import (
     PrivacyPolicyModel,
     PrivacyPolicyVersionModel,
 )
+from .provenance import ProviderOutputReceiptIssuer
 from .policy import (
     ACTION_STRICTNESS,
     GLOBAL_MANDATORY_FLOOR_RULES,
@@ -57,6 +58,7 @@ from .schemas import (
     SanitizationResult,
     SensitivityLevel,
     TransformMode,
+    TrustedOutputReceipt,
     TrustedRestorationPayload,
     is_secret_entity,
 )
@@ -113,6 +115,7 @@ __all__ = [
     "PrivacyRequestContext",
     "PrivacyRestorationError",
     "PrivacyTransformationError",
+    "ProviderOutputReceiptIssuer",
     "RequestMappingScope",
     "RestorationPolicy",
     "RestorationPrincipal",
@@ -122,6 +125,7 @@ __all__ = [
     "SensitiveDataDetector",
     "SensitivityLevel",
     "TransformMode",
+    "TrustedOutputReceipt",
     "TrustedRestorationPayload",
     "UnmaskAuthorizer",
     "generalize_value",

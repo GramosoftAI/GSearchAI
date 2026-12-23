@@ -16,6 +16,10 @@ from contextlib import asynccontextmanager
 
 import logging
 
+import re
+
+from typing import Any, Dict, Optional
+
 from uuid import UUID
 
 
@@ -326,6 +330,105 @@ PRIVACY_RLS_TABLES = (
     "privacy_audit_events",
 )
 
+_PG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+
+
+def _validate_pg_identifier(ident: str) -> str:
+    """Strictly validate PostgreSQL identifier (role/table name) before DDL interpolation."""
+    if not isinstance(ident, str) or not _PG_IDENT_RE.fullmatch(ident):
+        raise ValueError(f"Unsafe or invalid PostgreSQL identifier: {ident!r}")
+    return ident
+
+
+async def restrict_privacy_table_privileges(conn, app_role: str) -> None:
+    """Enforce least-privilege grants for a non-superuser runtime DB role on Privacy Gateway tables.
+
+    - Mutable privacy tables allow only SELECT, INSERT, UPDATE, DELETE (no TRUNCATE).
+    - Append-only `privacy_audit_events` allows ONLY SELECT and INSERT (no UPDATE, DELETE, TRUNCATE).
+    """
+    safe_role = _validate_pg_identifier(app_role)
+    quoted_role = f'"{safe_role}"'
+    mutable_tables = ", ".join(t for t in PRIVACY_RLS_TABLES if t != "privacy_audit_events")
+    await conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {quoted_role}"))
+    await conn.execute(text(f"REVOKE ALL ON TABLE {mutable_tables} FROM {quoted_role}"))
+    await conn.execute(
+        text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {mutable_tables} TO {quoted_role}")
+    )
+    await conn.execute(text("REVOKE ALL ON TABLE privacy_audit_events FROM PUBLIC"))
+    await conn.execute(text(f"REVOKE ALL ON TABLE privacy_audit_events FROM {quoted_role}"))
+    await conn.execute(
+        text(f"GRANT SELECT, INSERT ON TABLE privacy_audit_events TO {quoted_role}")
+    )
+
+
+async def verify_runtime_database_role(
+    conn=None,
+    *,
+    strict: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Inspect active PostgreSQL runtime role (`current_user`) for unsafe SUPERUSER/BYPASSRLS flags.
+
+    Never weakens RLS or alters credentials automatically. In strict mode (production with
+    persistent mappings enabled, or `postgres_require_non_superuser=True`), startup fails closed
+    when an unsafe role is detected so migrations stay separated on a privileged role while
+    runtime connections use a `NOSUPERUSER NOBYPASSRLS` role.
+    """
+    async def _inspect(active_conn) -> Dict[str, Any]:
+        row = (
+            await active_conn.execute(
+                text(
+                    "SELECT current_user, r.rolsuper, r.rolbypassrls "
+                    "FROM pg_roles r WHERE r.rolname = current_user"
+                )
+            )
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("Unable to inspect current PostgreSQL runtime role in pg_roles.")
+        role_name = str(row[0])
+        is_super = bool(row[1])
+        has_bypass = bool(row[2])
+        return {
+            "role": role_name,
+            "is_superuser": is_super,
+            "has_bypassrls": has_bypass,
+            "rls_safe": not (is_super or has_bypass),
+        }
+
+    if conn is not None:
+        info = await _inspect(conn)
+    else:
+        async with engine.begin() as owned_conn:
+            info = await _inspect(owned_conn)
+
+    if strict is None:
+        strict_mode = bool(
+            getattr(settings, "postgres_require_non_superuser", False)
+            or (
+                str(getattr(settings, "app_env", "")).lower() == "production"
+                and bool(getattr(settings, "privacy_gateway_persistent_mappings_enabled", False))
+            )
+        )
+    else:
+        strict_mode = bool(strict)
+
+    if not info["rls_safe"]:
+        diag = (
+            f"UNSAFE PostgreSQL runtime role '{info['role']}' detected "
+            f"(SUPERUSER={info['is_superuser']}, BYPASSRLS={info['has_bypassrls']}). "
+            "Superuser/BYPASSRLS roles bypass PostgreSQL RLS! Configure runtime connections with a "
+            "dedicated NOSUPERUSER NOBYPASSRLS role (`POSTGRES_USER`) while reserving a separate "
+            "privileged role (`POSTGRES_MIGRATION_USER`) exclusively for Alembic migrations."
+        )
+        logger.critical(diag)
+        if strict_mode:
+            raise RuntimeError(diag)
+    else:
+        logger.info(
+            "PostgreSQL runtime role '%s' verified NOSUPERUSER NOBYPASSRLS (RLS-enforced).",
+            info["role"],
+        )
+    return info
+
 
 async def enforce_rls_on_tables(conn, tables) -> None:
     """Enable RLS (and FORCE RLS + append-only audit protections for `privacy_*`) failing closed on error."""
@@ -365,20 +468,29 @@ async def enforce_rls_on_tables(conn, tables) -> None:
                     "tenant_id = COALESCE(NULLIF(current_setting('app.current_tenant', true), '')::uuid, "
                     "'00000000-0000-0000-0000-000000000000'))"
                 ))
+                await conn.execute(text("REVOKE ALL ON TABLE privacy_audit_events FROM PUBLIC"))
                 await conn.execute(text(
                     "CREATE OR REPLACE FUNCTION pgw_reject_audit_mutation() RETURNS trigger AS $$ "
-                    "BEGIN RAISE EXCEPTION 'privacy_audit_events is append-only; UPDATE and DELETE are prohibited.' "
+                    "BEGIN RAISE EXCEPTION 'privacy_audit_events is append-only; UPDATE, DELETE, and TRUNCATE are prohibited.' "
                     "USING ERRCODE = 'insufficient_privilege'; END; $$ LANGUAGE plpgsql;"
                 ))
                 await conn.execute(text(
                     "DROP TRIGGER IF EXISTS trg_privacy_audit_events_append_only ON privacy_audit_events"
                 ))
                 await conn.execute(text(
+                    "DROP TRIGGER IF EXISTS trg_privacy_audit_events_no_truncate ON privacy_audit_events"
+                ))
+                await conn.execute(text(
                     "CREATE TRIGGER trg_privacy_audit_events_append_only "
                     "BEFORE UPDATE OR DELETE ON privacy_audit_events "
                     "FOR EACH STATEMENT EXECUTE FUNCTION pgw_reject_audit_mutation();"
                 ))
-                logger.debug(" Append-only RLS and immutability trigger verified on privacy_audit_events")
+                await conn.execute(text(
+                    "CREATE TRIGGER trg_privacy_audit_events_no_truncate "
+                    "BEFORE TRUNCATE ON privacy_audit_events "
+                    "FOR EACH STATEMENT EXECUTE FUNCTION pgw_reject_audit_mutation();"
+                ))
+                logger.debug(" Append-only RLS and UPDATE/DELETE/TRUNCATE triggers verified on privacy_audit_events")
             except Exception as e:
                 logger.error(f" CRITICAL: Failed to enforce append-only RLS on {table}: {e}")
                 raise RuntimeError(
@@ -793,16 +905,20 @@ async def verify_rls_enabled():
                     "JOIN pg_namespace n ON n.oid = c.relnamespace "
                     "WHERE n.nspname = 'public' "
                     "AND c.relname = 'privacy_audit_events' "
-                    "AND t.tgname = 'trg_privacy_audit_events_append_only' "
+                    "AND t.tgname IN ('trg_privacy_audit_events_append_only', 'trg_privacy_audit_events_no_truncate') "
                     "AND NOT t.tgisinternal"
                 ))
-                trg_row = trg_res.fetchone()
-                if trg_row is None or trg_row[1] == "D":
-                    raise RuntimeError(
-                        "RLS verification FAILED: privacy_audit_events append-only trigger missing or disabled."
-                    )
+                trg_map = {str(r[0]): str(r[1]) for r in trg_res.fetchall()}
+                for required_trg in (
+                    "trg_privacy_audit_events_append_only",
+                    "trg_privacy_audit_events_no_truncate",
+                ):
+                    if required_trg not in trg_map or trg_map[required_trg] == "D":
+                        raise RuntimeError(
+                            f"RLS verification FAILED: privacy_audit_events trigger '{required_trg}' missing or disabled."
+                        )
 
-
+            await verify_runtime_database_role(conn)
 
             logger.info(" RLS verification PASSED - all tables protected")
 

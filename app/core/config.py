@@ -114,6 +114,9 @@ class Settings(BaseSettings):
 
     postgres_db: str = "graphmind"
     postgres_uri: Optional[str] = None
+    postgres_require_non_superuser: bool = False
+    postgres_migration_user: Optional[str] = None
+    postgres_migration_password: Optional[str] = None
 
 
 
@@ -518,6 +521,8 @@ class Settings(BaseSettings):
     privacy_gateway_master_key: Optional[str] = None
     privacy_gateway_active_key_id: str = "pgw-kek-v1"
     privacy_gateway_keyring_json: Optional[str] = None
+    privacy_gateway_provider_receipt_key: Optional[str] = None
+    privacy_gateway_provider_receipt_max_age_seconds: int = 300
     privacy_gateway_default_mapping_ttl_seconds: int = 3600
     privacy_gateway_max_mapping_ttl_seconds: int = 86400
     privacy_gateway_cleanup_batch_size: int = 500

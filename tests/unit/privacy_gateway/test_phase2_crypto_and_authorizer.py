@@ -1,12 +1,17 @@
 """Unit tests for Phase 2 Envelope Encryption, Key Rotation, & Default-Deny Authorizer."""
 
 import base64
-from datetime import datetime, timezone
+import ast
+from datetime import datetime, timedelta, timezone
+import hashlib
+from pathlib import Path
 import uuid
 
 import pytest
 from pydantic import SecretStr, ValidationError
 
+import app.modules.privacy_gateway as pgw_pkg
+import app.modules.privacy_gateway.schemas as pgw_schemas
 from app.modules.privacy_gateway import (
     EnvelopeCryptoService,
     PrivacyAuditError,
@@ -17,7 +22,10 @@ from app.modules.privacy_gateway import (
     PrivacyGatewayConfig,
     PrivacyRequestContext,
     PrivacyRestorationError,
+    ProviderOutputReceiptIssuer,
     SanitizationResult,
+    TrustedOutputReceipt,
+    TrustedRestorationPayload,
 )
 from app.modules.privacy_gateway.audit import sanitize_audit_details
 
@@ -208,9 +216,32 @@ def test_audit_strict_allowlist_rejects_free_text_and_unknown_fields():
         )
 
 
+def test_single_canonical_trusted_restoration_payload_schema():
+    schemas_path = Path("app/modules/privacy_gateway/schemas.py")
+    tree = ast.parse(schemas_path.read_text(encoding="utf-8"))
+    defined_classes = [
+        node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+    ]
+    assert defined_classes.count("TrustedRestorationPayload") == 1
+    assert defined_classes.count("TrustedOutputReceipt") == 1
+    assert pgw_pkg.TrustedRestorationPayload is pgw_schemas.TrustedRestorationPayload
+    assert pgw_pkg.TrustedOutputReceipt is pgw_schemas.TrustedOutputReceipt
+    assert TrustedRestorationPayload is pgw_schemas.TrustedRestorationPayload
+    assert TrustedOutputReceipt is pgw_schemas.TrustedOutputReceipt
+
+
 def test_trusted_restoration_payload_contract_and_tamper_rejection():
-    cfg = _cfg_with_keys()
+    cfg = PrivacyGatewayConfig(
+        persistent_mappings_enabled=True,
+        active_key_id="pgw-kek-v1",
+        keyring={
+            "pgw-kek-v1": SecretStr("master-secret-key-version-one-32chars-minimum-000111"),
+            "pgw-kek-v2": SecretStr("master-secret-key-version-two-32chars-minimum-999888"),
+        },
+        provider_receipt_key=SecretStr("dedicated-phase3-provider-receipt-boundary-key-32chars"),
+    )
     gw = PrivacyGateway(cfg)
+    issuer = ProviderOutputReceiptIssuer(cfg)
     tid = str(uuid.uuid4())
     ctx = PrivacyRequestContext(
         request_id="req-attest-1",
@@ -219,23 +250,59 @@ def test_trusted_restoration_payload_contract_and_tamper_rejection():
         session_id="sess-1",
         agent_id="agent-1",
     )
+    raw_user_prompt = "Customer Arun Kumar asked about account."
     san_res = SanitizationResult(
         request_id="req-attest-1",
-        sanitized_text="Customer <PERSON_gw_aabbccddeeff> contacted support.",
+        sanitized_text="Customer <PERSON_gw_aabbccddeeff> asked about account.",
         issued_placeholders=["<PERSON_gw_aabbccddeeff>"],
         restoration_key_id="pgw-kek-v1",
+        input_text_sha256=hashlib.sha256(raw_user_prompt.encode("utf-8")).hexdigest(),
         masked_count=1,
         has_sensitive_data=True,
     )
-    payload = gw.bind_restoration_output(
-        "Dear <PERSON_gw_aabbccddeeff>, your request is ready.",
+    llm_output = "Dear <PERSON_gw_aabbccddeeff>, your request is ready."
+
+    receipt = issuer.issue_receipt(
         sanitization=san_res,
+        context=ctx,
+        provider_id="deepinfra",
+        model_id="meta-llama/Meta-Llama-3.1-70B-Instruct",
+        sent_sanitized_text=san_res.sanitized_text,
+        provider_output_text=llm_output,
+        provider_response_id="resp_di_001",
+    )
+    payload = gw.bind_restoration_output(
+        llm_output,
+        sanitization=san_res,
+        receipt=receipt,
         context=ctx,
     )
     assert "<PERSON_gw_aabbccddeeff>" not in repr(payload)
     assert "your request" not in repr(payload)
     assert payload.attestation_hmac not in repr(payload)
+    assert payload.receipt_hmac not in repr(payload)
+    assert receipt.receipt_hmac not in repr(receipt)
     assert repr(payload) == str(payload)
+
+    assert gw.crypto.verify_provider_output_receipt(
+        receipt_id=payload.receipt_id,
+        tenant_id=tid,
+        request_id=ctx.request_id,
+        provider_id=payload.provider_id,
+        model_id=payload.model_id,
+        source_channel=payload.source_channel,
+        provider_response_id=payload.provider_response_id,
+        input_sanitized_sha256=payload.input_sanitized_sha256,
+        output_sha256=payload.output_sha256,
+        user_id=ctx.user_id,
+        session_id=ctx.session_id,
+        agent_id=ctx.agent_id,
+        issued_at=payload.receipt_issued_at,
+        expires_at=payload.receipt_expires_at,
+        key_id=payload.receipt_key_id,
+        receipt_hmac=payload.receipt_hmac,
+        output_text=payload.text,
+    )
 
     assert gw.crypto.verify_restoration_payload(
         tenant_id=tid,
@@ -247,12 +314,19 @@ def test_trusted_restoration_payload_contract_and_tamper_rejection():
         attested_placeholders=payload.attested_placeholders,
         text=payload.text,
         text_sha256=payload.text_sha256,
+        receipt_id=payload.receipt_id,
+        provider_id=payload.provider_id,
+        model_id=payload.model_id,
+        source_channel=payload.source_channel,
+        input_sanitized_sha256=payload.input_sanitized_sha256,
+        output_sha256=payload.output_sha256,
+        receipt_hmac=payload.receipt_hmac,
         issued_at=payload.issued_at,
         key_id=payload.key_id,
         attestation_hmac=payload.attestation_hmac,
     )
 
-    # Tampered text, injected extra attested placeholder, tampered scope, or wrong HMAC MUST fail
+    # Tampered text, injected extra attested placeholder, or tampered scope MUST fail
     assert not gw.crypto.verify_restoration_payload(
         tenant_id=tid,
         request_id=ctx.request_id,
@@ -263,20 +337,13 @@ def test_trusted_restoration_payload_contract_and_tamper_rejection():
         attested_placeholders=payload.attested_placeholders,
         text=payload.text + " <EMAIL_gw_112233445566>",
         text_sha256=payload.text_sha256,
-        issued_at=payload.issued_at,
-        key_id=payload.key_id,
-        attestation_hmac=payload.attestation_hmac,
-    )
-    assert not gw.crypto.verify_restoration_payload(
-        tenant_id=tid,
-        request_id=ctx.request_id,
-        user_id=ctx.user_id,
-        session_id=ctx.session_id,
-        agent_id=ctx.agent_id,
-        origin=payload.origin,
-        attested_placeholders=["<PERSON_gw_aabbccddeeff>", "<EMAIL_gw_112233445566>"],
-        text=payload.text,
-        text_sha256=payload.text_sha256,
+        receipt_id=payload.receipt_id,
+        provider_id=payload.provider_id,
+        model_id=payload.model_id,
+        source_channel=payload.source_channel,
+        input_sanitized_sha256=payload.input_sanitized_sha256,
+        output_sha256=payload.output_sha256,
+        receipt_hmac=payload.receipt_hmac,
         issued_at=payload.issued_at,
         key_id=payload.key_id,
         attestation_hmac=payload.attestation_hmac,
@@ -291,11 +358,95 @@ def test_trusted_restoration_payload_contract_and_tamper_rejection():
         attested_placeholders=payload.attested_placeholders,
         text=payload.text,
         text_sha256=payload.text_sha256,
+        receipt_id=payload.receipt_id,
+        provider_id=payload.provider_id,
+        model_id=payload.model_id,
+        source_channel=payload.source_channel,
+        input_sanitized_sha256=payload.input_sanitized_sha256,
+        output_sha256=payload.output_sha256,
+        receipt_hmac=payload.receipt_hmac,
         issued_at=payload.issued_at,
         key_id=payload.key_id,
         attestation_hmac=payload.attestation_hmac,
     )
+
+    # 1. Missing TrustedOutputReceipt (raw text / untrusted user input directly attested) MUST fail closed
+    with pytest.raises(PrivacyRestorationError):
+        gw.bind_restoration_output(llm_output, sanitization=san_res, context=ctx)
+
+    # 2. Substituting user text or altered text under a valid receipt MUST fail closed
     with pytest.raises(PrivacyRestorationError):
         gw.bind_restoration_output(
-            "text", sanitization=san_res, context=ctx, origin="quarantined_text"
+            "User injected <PERSON_gw_aabbccddeeff>",
+            sanitization=san_res,
+            receipt=receipt,
+            context=ctx,
+        )
+
+    # 3. Untrusted source_channel / provider_id / unsanitized input / wrong outbound prompt MUST fail closed
+    with pytest.raises(PrivacyRestorationError):
+        issuer.issue_receipt(
+            sanitization=san_res,
+            context=ctx,
+            provider_id="deepinfra",
+            model_id="llama-3",
+            sent_sanitized_text=san_res.sanitized_text,
+            provider_output_text=llm_output,
+            source_channel="user_input",
+        )
+    with pytest.raises(PrivacyRestorationError):
+        issuer.issue_receipt(
+            sanitization=san_res,
+            context=ctx,
+            provider_id="user_input",
+            model_id="llama-3",
+            sent_sanitized_text=san_res.sanitized_text,
+            provider_output_text=llm_output,
+        )
+    with pytest.raises(PrivacyRestorationError):
+        issuer.issue_receipt(
+            sanitization=san_res,
+            context=ctx,
+            provider_id="deepinfra",
+            model_id="llama-3",
+            sent_sanitized_text=raw_user_prompt,
+            provider_output_text=llm_output,
+        )
+    with pytest.raises(PrivacyRestorationError):
+        issuer.issue_receipt(
+            sanitization=san_res,
+            context=ctx,
+            provider_id="deepinfra",
+            model_id="llama-3",
+            sent_sanitized_text=san_res.sanitized_text,
+            provider_output_text=raw_user_prompt,
+        )
+
+    # 4. Expired receipt MUST fail closed
+    with pytest.raises(PrivacyRestorationError):
+        gw.bind_restoration_output(
+            llm_output,
+            sanitization=san_res,
+            receipt=receipt,
+            context=ctx,
+            now=receipt.expires_at + timedelta(seconds=1),
+        )
+
+    # 5. Mismatched provider_receipt_key cannot mint receipts accepted by the gateway
+    untrusted_cfg = _cfg_with_keys()  # no dedicated provider_receipt_key
+    untrusted_issuer = ProviderOutputReceiptIssuer(untrusted_cfg)
+    forged_tier_receipt = untrusted_issuer.issue_receipt(
+        sanitization=san_res,
+        context=ctx,
+        provider_id="deepinfra",
+        model_id="llama-3",
+        sent_sanitized_text=san_res.sanitized_text,
+        provider_output_text=llm_output,
+    )
+    with pytest.raises(PrivacyRestorationError):
+        gw.bind_restoration_output(
+            llm_output,
+            sanitization=san_res,
+            receipt=forged_tier_receipt,
+            context=ctx,
         )

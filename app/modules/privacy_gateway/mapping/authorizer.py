@@ -137,7 +137,7 @@ class UnmaskAuthorizer:
                 "TrustedRestorationPayload scope does not match restoration request context."
             )
 
-        if payload.origin != "ai_output":
+        if payload.origin != "ai_output" or payload.source_channel != "provider_adapter_response":
             await self._try_audit_isolated(
                 db,
                 context=context,
@@ -146,7 +146,49 @@ class UnmaskAuthorizer:
                 details={"reason": "untrusted_payload_origin"},
             )
             raise PrivacyRestorationError(
-                "Only gateway-attested 'ai_output' payloads are eligible for restoration."
+                "Only gateway-attested 'ai_output' payloads backed by a provider adapter receipt are eligible for restoration."
+            )
+
+        ts_now = _ensure_utc(now or datetime.now(timezone.utc))
+        if _ensure_utc(payload.receipt_expires_at) <= ts_now:
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={"reason": "provider_receipt_expired"},
+            )
+            raise PrivacyRestorationError("Provider output receipt embedded in restoration payload has expired.")
+
+        receipt_ok = self.crypto.verify_provider_output_receipt(
+            receipt_id=payload.receipt_id,
+            tenant_id=str(context.tenant_id),
+            request_id=context.request_id,
+            provider_id=payload.provider_id,
+            model_id=payload.model_id,
+            source_channel=payload.source_channel,
+            provider_response_id=payload.provider_response_id,
+            input_sanitized_sha256=payload.input_sanitized_sha256,
+            output_sha256=payload.output_sha256,
+            user_id=context.user_id,
+            session_id=context.session_id,
+            agent_id=context.agent_id,
+            issued_at=payload.receipt_issued_at,
+            expires_at=payload.receipt_expires_at,
+            key_id=payload.receipt_key_id,
+            receipt_hmac=payload.receipt_hmac,
+            output_text=payload.text,
+        )
+        if not receipt_ok:
+            await self._try_audit_isolated(
+                db,
+                context=context,
+                event_type="restoration_denied",
+                outcome="denied",
+                details={"reason": "provider_receipt_verification_failed"},
+            )
+            raise PrivacyRestorationError(
+                "Embedded provider output receipt verification failed during restoration."
             )
 
         if not self.crypto.verify_restoration_payload(
@@ -159,6 +201,13 @@ class UnmaskAuthorizer:
             attested_placeholders=payload.attested_placeholders,
             text=payload.text,
             text_sha256=payload.text_sha256,
+            receipt_id=payload.receipt_id,
+            provider_id=payload.provider_id,
+            model_id=payload.model_id,
+            source_channel=payload.source_channel,
+            input_sanitized_sha256=payload.input_sanitized_sha256,
+            output_sha256=payload.output_sha256,
+            receipt_hmac=payload.receipt_hmac,
             issued_at=payload.issued_at,
             key_id=payload.key_id,
             attestation_hmac=payload.attestation_hmac,
@@ -204,7 +253,6 @@ class UnmaskAuthorizer:
             return RestorationResult(request_id=context.request_id, restored_text=text)
 
         attested_set = set(payload.attested_placeholders)
-        ts_now = _ensure_utc(now or datetime.now(timezone.utc))
         candidate_tokens = list({m.group(0) for m in _GATEWAY_PLACEHOLDER_RE.finditer(text)})
         session_row, entries_map = await self.repository.fetch_session_and_entries(
             db,
@@ -371,6 +419,9 @@ class UnmaskAuthorizer:
                     "restored_count": len(restored_tokens),
                     "unauthorized_count": len(unauthorized_tokens),
                     "skipped_count": len(skipped_tokens),
+                    "provider_id": payload.provider_id,
+                    "model_id": payload.model_id,
+                    "receipt_id": payload.receipt_id,
                 },
             )
         elif unauthorized_tokens:

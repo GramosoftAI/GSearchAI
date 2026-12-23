@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+import hashlib
 import re
 from typing import Any, Dict, FrozenSet, List, Literal, Optional
 from uuid import uuid4
@@ -222,35 +223,6 @@ class EntityDetection(BaseModel):
         return self.__repr__()
 
 
-class TrustedRestorationPayload(BaseModel):
-    """Gateway-attested restoration envelope proving text provenance & quarantined placeholder set.
-
-    Prevents callers from supplying bare unattested strings containing previously issued
-    literal placeholders directly into persistent restoration (`UnmaskAuthorizer.restore_from_db`).
-    """
-
-    request_id: str
-    tenant_id: str
-    text: str = Field(..., repr=False)
-    origin: Literal["ai_output", "quarantined_text"] = "ai_output"
-    attested_placeholders: List[str] = Field(default_factory=list, repr=False)
-    text_sha256: str
-    issued_at: datetime
-    key_id: str
-    attestation_hmac: str = Field(..., repr=False)
-
-    def __repr__(self) -> str:  # pragma: no cover - defensive safety guard
-        return (
-            f"TrustedRestorationPayload(request_id={self.request_id!r}, "
-            f"origin={self.origin!r}, key_id={self.key_id!r}, "
-            f"attested_count={len(self.attested_placeholders)}, "
-            f"text_length={len(self.text)})"
-        )
-
-    def __str__(self) -> str:  # pragma: no cover - defensive safety guard
-        return self.__repr__()
-
-
 class AppliedTransformation(BaseModel):
     """Audit-safe transformation record describing one applied replacement."""
 
@@ -283,35 +255,6 @@ class AppliedTransformation(BaseModel):
         return self.__repr__()
 
 
-class TrustedRestorationPayload(BaseModel):
-    """Gateway-attested restoration envelope proving text provenance & quarantined placeholder set.
-
-    Prevents callers from supplying bare unattested strings containing previously issued
-    literal placeholders directly into persistent restoration (`UnmaskAuthorizer.restore_from_db`).
-    """
-
-    request_id: str
-    tenant_id: str
-    text: str = Field(..., repr=False)
-    origin: Literal["ai_output", "quarantined_text"] = "ai_output"
-    attested_placeholders: List[str] = Field(default_factory=list, repr=False)
-    text_sha256: str
-    issued_at: datetime
-    key_id: str
-    attestation_hmac: str = Field(..., repr=False)
-
-    def __repr__(self) -> str:  # pragma: no cover - defensive safety guard
-        return (
-            f"TrustedRestorationPayload(request_id={self.request_id!r}, "
-            f"origin={self.origin!r}, key_id={self.key_id!r}, "
-            f"attested_count={len(self.attested_placeholders)}, "
-            f"text_length={len(self.text)})"
-        )
-
-    def __str__(self) -> str:  # pragma: no cover - defensive safety guard
-        return self.__repr__()
-
-
 class MappingEntryMetadata(BaseModel):
     """Diagnostic-safe metadata about an in-memory request mapping entry (no plaintext)."""
 
@@ -334,29 +277,36 @@ class MappingEntryMetadata(BaseModel):
         return self.__repr__()
 
 
-class TrustedRestorationPayload(BaseModel):
-    """Gateway-attested restoration envelope proving text provenance & quarantined placeholder set.
+class TrustedOutputReceipt(BaseModel):
+    """Cryptographic receipt issued ONLY at the trusted Phase 3 external AI provider boundary.
 
-    Prevents callers from supplying bare unattested strings containing previously issued
-    literal placeholders directly into persistent restoration (`UnmaskAuthorizer.restore_from_db`).
+    Proves an external AI invocation actually occurred over the sanitized outbound prompt
+    (`input_sanitized_sha256`) and binds the exact received provider output (`output_sha256`)
+    before `PrivacyGateway.bind_restoration_output()` can mint a `TrustedRestorationPayload`.
     """
 
+    receipt_id: str
     request_id: str
     tenant_id: str
-    text: str = Field(..., repr=False)
-    origin: Literal["ai_output", "quarantined_text"] = "ai_output"
-    attested_placeholders: List[str] = Field(default_factory=list, repr=False)
-    text_sha256: str
+    provider_id: str
+    model_id: str
+    provider_response_id: Optional[str] = None
+    source_channel: Literal["provider_adapter_response"] = "provider_adapter_response"
+    input_sanitized_sha256: str
+    output_sha256: str
+    user_id: Optional[str] = None
+    session_id: Optional[str] = None
+    agent_id: Optional[str] = None
     issued_at: datetime
+    expires_at: datetime
     key_id: str
-    attestation_hmac: str = Field(..., repr=False)
+    receipt_hmac: str = Field(..., repr=False)
 
     def __repr__(self) -> str:  # pragma: no cover - defensive safety guard
         return (
-            f"TrustedRestorationPayload(request_id={self.request_id!r}, "
-            f"origin={self.origin!r}, key_id={self.key_id!r}, "
-            f"attested_count={len(self.attested_placeholders)}, "
-            f"text_length={len(self.text)})"
+            f"TrustedOutputReceipt(receipt_id={self.receipt_id!r}, "
+            f"request_id={self.request_id!r}, provider_id={self.provider_id!r}, "
+            f"model_id={self.model_id!r}, source_channel={self.source_channel!r})"
         )
 
     def __str__(self) -> str:  # pragma: no cover - defensive safety guard
@@ -381,11 +331,21 @@ class SanitizationResult(BaseModel):
     persistent_session_id: Optional[str] = None
     issued_placeholders: List[str] = Field(default_factory=list, repr=False)
     restoration_key_id: Optional[str] = None
+    input_text_sha256: Optional[str] = None
+    sanitized_text_sha256: Optional[str] = None
     masked_count: int = 0
     redacted_count: int = 0
     processing_time_ms: float = 0.0
     has_secrets: bool = False
     has_sensitive_data: bool = False
+
+    @model_validator(mode="after")
+    def _populate_sanitized_hash(self) -> "SanitizationResult":
+        if not self.sanitized_text_sha256:
+            self.sanitized_text_sha256 = hashlib.sha256(
+                self.sanitized_text.encode("utf-8")
+            ).hexdigest()
+        return self
 
     def summary(self) -> Dict[str, Any]:
         """Return safe, PII-free telemetry metrics for logging or debugging."""
@@ -405,35 +365,6 @@ class SanitizationResult(BaseModel):
             f"detections={len(self.detections)}, masked_count={self.masked_count}, "
             f"redacted_count={self.redacted_count}, has_secrets={self.has_secrets}, "
             f"text_length={len(self.sanitized_text)})"
-        )
-
-    def __str__(self) -> str:  # pragma: no cover - defensive safety guard
-        return self.__repr__()
-
-
-class TrustedRestorationPayload(BaseModel):
-    """Gateway-attested restoration envelope proving text provenance & quarantined placeholder set.
-
-    Prevents callers from supplying bare unattested strings containing previously issued
-    literal placeholders directly into persistent restoration (`UnmaskAuthorizer.restore_from_db`).
-    """
-
-    request_id: str
-    tenant_id: str
-    text: str = Field(..., repr=False)
-    origin: Literal["ai_output", "quarantined_text"] = "ai_output"
-    attested_placeholders: List[str] = Field(default_factory=list, repr=False)
-    text_sha256: str
-    issued_at: datetime
-    key_id: str
-    attestation_hmac: str = Field(..., repr=False)
-
-    def __repr__(self) -> str:  # pragma: no cover - defensive safety guard
-        return (
-            f"TrustedRestorationPayload(request_id={self.request_id!r}, "
-            f"origin={self.origin!r}, key_id={self.key_id!r}, "
-            f"attested_count={len(self.attested_placeholders)}, "
-            f"text_length={len(self.text)})"
         )
 
     def __str__(self) -> str:  # pragma: no cover - defensive safety guard
@@ -467,18 +398,30 @@ class RestorationResult(BaseModel):
 
 
 class TrustedRestorationPayload(BaseModel):
-    """Gateway-attested restoration envelope proving text provenance & quarantined placeholder set.
+    """Canonical gateway-attested restoration envelope proving provider-boundary provenance.
 
-    Prevents callers from supplying bare unattested strings containing previously issued
-    literal placeholders directly into persistent restoration (`UnmaskAuthorizer.restore_from_db`).
+    Requires BOTH a verified Phase 3 `TrustedOutputReceipt` (`receipt_*` fields) AND gateway
+    placeholder attestation (`attestation_hmac`) so untrusted user input or bare strings
+    containing previously issued placeholders can never be attested for persistent restoration.
     """
 
     request_id: str
     tenant_id: str
     text: str = Field(..., repr=False)
-    origin: Literal["ai_output", "quarantined_text"] = "ai_output"
+    origin: Literal["ai_output"] = "ai_output"
     attested_placeholders: List[str] = Field(default_factory=list, repr=False)
     text_sha256: str
+    receipt_id: str
+    provider_id: str
+    model_id: str
+    provider_response_id: Optional[str] = None
+    source_channel: Literal["provider_adapter_response"] = "provider_adapter_response"
+    input_sanitized_sha256: str
+    output_sha256: str
+    receipt_issued_at: datetime
+    receipt_expires_at: datetime
+    receipt_key_id: str
+    receipt_hmac: str = Field(..., repr=False)
     issued_at: datetime
     key_id: str
     attestation_hmac: str = Field(..., repr=False)
@@ -486,6 +429,7 @@ class TrustedRestorationPayload(BaseModel):
     def __repr__(self) -> str:  # pragma: no cover - defensive safety guard
         return (
             f"TrustedRestorationPayload(request_id={self.request_id!r}, "
+            f"receipt_id={self.receipt_id!r}, provider_id={self.provider_id!r}, "
             f"origin={self.origin!r}, key_id={self.key_id!r}, "
             f"attested_count={len(self.attested_placeholders)}, "
             f"text_length={len(self.text)})"

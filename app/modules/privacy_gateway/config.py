@@ -93,6 +93,8 @@ class PrivacyGatewayConfig(BaseModel):
     active_key_id: str = "pgw-kek-v1"
     master_key: Optional[SecretStr] = Field(default=None, repr=False)
     keyring: Dict[str, SecretStr] = Field(default_factory=dict, repr=False)
+    provider_receipt_key: Optional[SecretStr] = Field(default=None, repr=False)
+    provider_receipt_max_age_seconds: int = Field(300, ge=10, le=3600)
     default_mapping_ttl_seconds: int = Field(3600, ge=60, le=604800)
     max_mapping_ttl_seconds: int = Field(86400, ge=60, le=2592000)
     cleanup_batch_size: int = Field(500, ge=10, le=10000)
@@ -112,6 +114,11 @@ class PrivacyGatewayConfig(BaseModel):
                 raise ValueError(
                     "persistent_mappings_enabled requires dedicated Privacy Gateway key material "
                     "of at least 32 characters for active_key_id."
+                )
+        if self.provider_receipt_key is not None:
+            if len(self.provider_receipt_key.get_secret_value()) < 32:
+                raise ValueError(
+                    "provider_receipt_key must be at least 32 characters when configured."
                 )
         return self
 
@@ -140,6 +147,7 @@ class PrivacyGatewayConfig(BaseModel):
             "privacy_gateway_confidence_threshold": "default_confidence_threshold",
             "privacy_gateway_persistent_mappings_enabled": "persistent_mappings_enabled",
             "privacy_gateway_active_key_id": "active_key_id",
+            "privacy_gateway_provider_receipt_max_age_seconds": "provider_receipt_max_age_seconds",
             "privacy_gateway_default_mapping_ttl_seconds": "default_mapping_ttl_seconds",
             "privacy_gateway_max_mapping_ttl_seconds": "max_mapping_ttl_seconds",
             "privacy_gateway_cleanup_batch_size": "cleanup_batch_size",
@@ -153,6 +161,10 @@ class PrivacyGatewayConfig(BaseModel):
         raw_master = getattr(app_settings, "privacy_gateway_master_key", None)
         if raw_master:
             kwargs["master_key"] = SecretStr(str(raw_master))
+
+        raw_receipt_key = getattr(app_settings, "privacy_gateway_provider_receipt_key", None)
+        if raw_receipt_key:
+            kwargs["provider_receipt_key"] = SecretStr(str(raw_receipt_key))
 
         raw_keyring = getattr(app_settings, "privacy_gateway_keyring_json", None)
         if raw_keyring:

@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
+import hmac
 import logging
 import re
 import time
@@ -47,6 +49,7 @@ from .schemas import (
     RestorationResult,
     SanitizationResult,
     TransformMode,
+    TrustedOutputReceipt,
     TrustedRestorationPayload,
     is_secret_entity,
 )
@@ -179,8 +182,16 @@ class PrivacyGateway:
             )
 
             self._verify_sanitization_invariants(detections, result, active_scope)
+            raw_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            sanitized_hash = hashlib.sha256(result.sanitized_text.encode("utf-8")).hexdigest()
             elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-            result = result.model_copy(update={"processing_time_ms": elapsed_ms})
+            result = result.model_copy(
+                update={
+                    "processing_time_ms": elapsed_ms,
+                    "input_text_sha256": raw_hash,
+                    "sanitized_text_sha256": sanitized_hash,
+                }
+            )
             logger.debug("PrivacyGateway sanitized payload: %s", result.summary())
             return result, active_scope
         except PrivacyGatewayError:
@@ -298,10 +309,14 @@ class PrivacyGateway:
             masked_placeholders = sorted(
                 {tr.replacement for tr in result.transformations if tr.mode == TransformMode.MASK}
             )
+            raw_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            sanitized_hash = hashlib.sha256(result.sanitized_text.encode("utf-8")).hexdigest()
             result = result.model_copy(
                 update={
                     "policy_action_counts": eval_res.action_counts,
                     "issued_placeholders": masked_placeholders,
+                    "input_text_sha256": raw_hash,
+                    "sanitized_text_sha256": sanitized_hash,
                 }
             )
             self._verify_sanitization_invariants(detections, result, active_scope)
@@ -500,14 +515,19 @@ class PrivacyGateway:
         output_text: str,
         *,
         sanitization: SanitizationResult,
+        receipt: Optional[TrustedOutputReceipt] = None,
         context: PrivacyRequestContext,
-        origin: str = "ai_output",
+        now: Optional[datetime] = None,
     ) -> TrustedRestorationPayload:
-        """Issue an HMAC-attested `TrustedRestorationPayload` binding outbound text to issued placeholders.
+        """Issue an HMAC-attested `TrustedRestorationPayload` ONLY when backed by a verified `TrustedOutputReceipt`.
 
-        Persistent restoration (`restore_async` / `UnmaskAuthorizer.restore_from_db`) only accepts
-        gateway-attested payloads produced through this method, preventing bare untrusted strings or
-        replayed literal placeholders from reaching persistent decryption directly.
+        Security invariant:
+        - Do NOT assume HMAC signing alone proves external LLM provenance.
+        - Bare strings / untrusted user inputs without a valid Phase 3 `TrustedOutputReceipt`
+          fail closed with `PrivacyRestorationError`.
+        - Verifies receipt HMAC signature, source_channel == 'provider_adapter_response',
+          strict request/tenant/user/session/agent binding, `input_sanitized_sha256`,
+          `output_sha256`, expiry, and anti-raw-input passthrough.
         """
         self._require_enabled()
         if context is None or not context.tenant_id:
@@ -516,20 +536,97 @@ class PrivacyGateway:
             raise PrivacyRestorationError("Attested restoration binding requires a SanitizationResult.")
         if sanitization.request_id != context.request_id:
             raise PrivacyRestorationError("SanitizationResult request_id does not match restoration context.")
-        if origin != "ai_output":
-            raise PrivacyRestorationError("Only 'ai_output' payloads are eligible for restoration attestation.")
+        if not isinstance(receipt, TrustedOutputReceipt):
+            raise PrivacyRestorationError(
+                "A verified Phase 3 TrustedOutputReceipt is required; untrusted input cannot be attested as ai_output."
+            )
+        if receipt.source_channel != "provider_adapter_response":
+            raise PrivacyRestorationError(
+                "Rejected TrustedOutputReceipt with non-provider source_channel."
+            )
+        if str(receipt.tenant_id) != str(context.tenant_id) or receipt.request_id != context.request_id:
+            raise PrivacyRestorationError("TrustedOutputReceipt tenant/request scope mismatch.")
+        if (
+            receipt.user_id != (str(context.user_id) if context.user_id is not None else None)
+            or receipt.session_id != (str(context.session_id) if context.session_id is not None else None)
+            or receipt.agent_id != (str(context.agent_id) if context.agent_id is not None else None)
+        ):
+            raise PrivacyRestorationError("TrustedOutputReceipt user/session/agent scope mismatch.")
+
+        expected_sanitized_sha = sanitization.sanitized_text_sha256 or hashlib.sha256(
+            sanitization.sanitized_text.encode("utf-8")
+        ).hexdigest()
+        if not hmac.compare_digest(receipt.input_sanitized_sha256, expected_sanitized_sha):
+            raise PrivacyRestorationError(
+                "TrustedOutputReceipt is not bound to this request's sanitized outbound payload."
+            )
+
+        check_now = now or datetime.now(timezone.utc)
+        if check_now.tzinfo is None:
+            check_now = check_now.replace(tzinfo=timezone.utc)
+        else:
+            check_now = check_now.astimezone(timezone.utc)
+        exp_utc = (
+            receipt.expires_at.replace(tzinfo=timezone.utc)
+            if receipt.expires_at.tzinfo is None
+            else receipt.expires_at.astimezone(timezone.utc)
+        )
+        if exp_utc <= check_now:
+            raise PrivacyRestorationError("TrustedOutputReceipt has expired.")
+
+        out_sha256_probe = hashlib.sha256(output_text.encode("utf-8")).hexdigest()
+        if (
+            sanitization.input_text_sha256
+            and sanitization.has_sensitive_data
+            and not hmac.compare_digest(sanitization.input_text_sha256, expected_sanitized_sha)
+            and hmac.compare_digest(out_sha256_probe, sanitization.input_text_sha256)
+        ):
+            raise PrivacyRestorationError(
+                "Unsanitized user input cannot be attested as AI provider output."
+            )
+
+        receipt_valid = self.crypto.verify_provider_output_receipt(
+            receipt_id=receipt.receipt_id,
+            tenant_id=str(receipt.tenant_id),
+            request_id=receipt.request_id,
+            provider_id=receipt.provider_id,
+            model_id=receipt.model_id,
+            source_channel=receipt.source_channel,
+            provider_response_id=receipt.provider_response_id,
+            input_sanitized_sha256=receipt.input_sanitized_sha256,
+            output_sha256=receipt.output_sha256,
+            user_id=receipt.user_id,
+            session_id=receipt.session_id,
+            agent_id=receipt.agent_id,
+            issued_at=receipt.issued_at,
+            expires_at=receipt.expires_at,
+            key_id=receipt.key_id,
+            receipt_hmac=receipt.receipt_hmac,
+            output_text=output_text,
+        )
+        if not receipt_valid:
+            raise PrivacyRestorationError(
+                "TrustedOutputReceipt signature or output digest verification failed."
+            )
 
         key_id = self.crypto.active_key_id
-        issued_at = datetime.now(timezone.utc)
+        issued_at = check_now
         used_key_id, text_sha256, sig = self.crypto.sign_restoration_payload(
             tenant_id=str(context.tenant_id),
             request_id=context.request_id,
             user_id=context.user_id,
             session_id=context.session_id,
             agent_id=context.agent_id,
-            origin=origin,
+            origin="ai_output",
             attested_placeholders=sanitization.issued_placeholders,
             text=output_text,
+            receipt_id=receipt.receipt_id,
+            provider_id=receipt.provider_id,
+            model_id=receipt.model_id,
+            source_channel=receipt.source_channel,
+            input_sanitized_sha256=receipt.input_sanitized_sha256,
+            output_sha256=receipt.output_sha256,
+            receipt_hmac=receipt.receipt_hmac,
             issued_at=issued_at,
             key_id=key_id,
         )
@@ -540,6 +637,17 @@ class PrivacyGateway:
             origin="ai_output",
             attested_placeholders=list(sanitization.issued_placeholders),
             text_sha256=text_sha256,
+            receipt_id=receipt.receipt_id,
+            provider_id=receipt.provider_id,
+            model_id=receipt.model_id,
+            provider_response_id=receipt.provider_response_id,
+            source_channel=receipt.source_channel,
+            input_sanitized_sha256=receipt.input_sanitized_sha256,
+            output_sha256=receipt.output_sha256,
+            receipt_issued_at=receipt.issued_at,
+            receipt_expires_at=receipt.expires_at,
+            receipt_key_id=receipt.key_id,
+            receipt_hmac=receipt.receipt_hmac,
             issued_at=issued_at,
             key_id=used_key_id,
             attestation_hmac=sig,

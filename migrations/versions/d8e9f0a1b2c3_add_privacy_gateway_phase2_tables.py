@@ -5,9 +5,14 @@ Revises: c7f8a9b0c1d2
 Create Date: 2026-12-22 16:40:00.000000
 """
 
+import os
+import re
+
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
+
+_SAFE_PG_ROLE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 
 # revision identifiers, used by Alembic.
 revision = "d8e9f0a1b2c3"
@@ -315,6 +320,12 @@ def upgrade() -> None:
                 "'00000000-0000-0000-0000-000000000000'));"
             )
 
+    op.execute("REVOKE ALL ON TABLE privacy_audit_events FROM PUBLIC;")
+    op.execute(
+        "REVOKE TRUNCATE, REFERENCES, TRIGGER ON TABLE "
+        "privacy_policies, privacy_policy_versions, privacy_mapping_sessions, privacy_mapping_entries FROM PUBLIC;"
+    )
+
     op.execute(
         """
         CREATE OR REPLACE FUNCTION pgw_reject_audit_mutation()
@@ -322,13 +333,14 @@ def upgrade() -> None:
         LANGUAGE plpgsql
         AS $$
         BEGIN
-            RAISE EXCEPTION 'privacy_audit_events is append-only; UPDATE and DELETE are prohibited'
+            RAISE EXCEPTION 'privacy_audit_events is append-only; UPDATE, DELETE, and TRUNCATE are prohibited.'
                 USING ERRCODE = 'insufficient_privilege';
         END;
         $$;
         """
     )
     op.execute("DROP TRIGGER IF EXISTS trg_privacy_audit_events_append_only ON privacy_audit_events;")
+    op.execute("DROP TRIGGER IF EXISTS trg_privacy_audit_events_no_truncate ON privacy_audit_events;")
     op.execute(
         """
         CREATE TRIGGER trg_privacy_audit_events_append_only
@@ -337,10 +349,37 @@ def upgrade() -> None:
         EXECUTE FUNCTION pgw_reject_audit_mutation();
         """
     )
+    op.execute(
+        """
+        CREATE TRIGGER trg_privacy_audit_events_no_truncate
+        BEFORE TRUNCATE ON privacy_audit_events
+        FOR EACH STATEMENT
+        EXECUTE FUNCTION pgw_reject_audit_mutation();
+        """
+    )
+
+    # Optionally apply least-privilege grants when POSTGRES_APP_ROLE identifies a separate runtime role
+    app_role = (os.getenv("POSTGRES_APP_ROLE") or "").strip()
+    if app_role and _SAFE_PG_ROLE_RE.fullmatch(app_role):
+        role_row = bind.execute(
+            sa.text("SELECT rolname FROM pg_roles WHERE rolname = :r AND rolname != current_user"),
+            {"r": app_role},
+        ).fetchone()
+        if role_row is not None:
+            quoted_role = f'"{app_role}"'
+            op.execute(f"GRANT USAGE ON SCHEMA public TO {quoted_role};")
+            op.execute(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "
+                "privacy_policies, privacy_policy_versions, privacy_mapping_sessions, privacy_mapping_entries "
+                f"TO {quoted_role};"
+            )
+            op.execute(f"REVOKE ALL ON TABLE privacy_audit_events FROM {quoted_role};")
+            op.execute(f"GRANT SELECT, INSERT ON TABLE privacy_audit_events TO {quoted_role};")
 
 
 def downgrade() -> None:
     """Destructive schema rollback: take a verified retention backup before running."""
+    op.execute("DROP TRIGGER IF EXISTS trg_privacy_audit_events_no_truncate ON privacy_audit_events;")
     op.execute("DROP TRIGGER IF EXISTS trg_privacy_audit_events_append_only ON privacy_audit_events;")
     op.execute("DROP FUNCTION IF EXISTS pgw_reject_audit_mutation();")
     for tbl in reversed(_PRIVACY_RLS_TABLES):

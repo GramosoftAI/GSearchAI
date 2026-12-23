@@ -39,7 +39,9 @@ from app.modules.privacy_gateway import (
     PrivacyPolicyVersionModel,
     PrivacyRequestContext,
     PrivacyRestorationError,
+    ProviderOutputReceiptIssuer,
     RestorationPrincipal,
+    SanitizationResult,
     TrustedRestorationPayload,
 )
 
@@ -96,6 +98,33 @@ def _make_gateway(
     gw = PrivacyGateway(cfg)
     gw.warmup()
     return gw
+
+
+def _bind_simulated_provider_output(
+    gw: PrivacyGateway,
+    *,
+    output_text: str,
+    sanitization: SanitizationResult,
+    context: PrivacyRequestContext,
+    provider_id: str = "deepinfra",
+    model_id: str = "meta-llama/Meta-Llama-3.1-70B-Instruct",
+) -> TrustedRestorationPayload:
+    issuer = ProviderOutputReceiptIssuer(gw.config, crypto=gw.crypto)
+    receipt = issuer.issue_receipt(
+        sanitization=sanitization,
+        context=context,
+        provider_id=provider_id,
+        model_id=model_id,
+        sent_sanitized_text=sanitization.sanitized_text,
+        provider_output_text=output_text,
+        provider_response_id="resp_test_pg",
+    )
+    return gw.bind_restoration_output(
+        output_text,
+        sanitization=sanitization,
+        receipt=receipt,
+        context=context,
+    )
 
 
 @pytest.fixture(scope="module")
@@ -173,11 +202,22 @@ def pg_rls_env():
             assert {r[0] for r in rls_rows} == set(_PRIVACY_TABLES)
             assert all(bool(r[1]) and bool(r[2]) for r in rls_rows)
 
-            await conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {RLS_ROLE_NAME}"))
+            trg_rows = (
+                await conn.execute(
+                    text(
+                        "SELECT t.tgname FROM pg_trigger t "
+                        "JOIN pg_class c ON c.oid = t.tgrelid "
+                        "WHERE c.relname = 'privacy_audit_events' AND NOT t.tgisinternal"
+                    )
+                )
+            ).fetchall()
+            assert {r[0] for r in trg_rows} >= {
+                "trg_privacy_audit_events_append_only",
+                "trg_privacy_audit_events_no_truncate",
+            }
+
             await conn.execute(text(f"GRANT SELECT ON tenants, users TO {RLS_ROLE_NAME}"))
-            await conn.execute(
-                text(f"GRANT SELECT, INSERT, UPDATE, DELETE ON {', '.join(_PRIVACY_TABLES)} TO {RLS_ROLE_NAME}")
-            )
+            await core_db.restrict_privacy_table_privileges(conn, RLS_ROLE_NAME)
 
         admin_sm = async_sessionmaker(admin_engine, class_=AsyncSession, expire_on_commit=False)
         async with admin_sm() as db:
@@ -448,8 +488,8 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
             user_a_inactive_orm = (await db.execute(select(User).where(User.id == u_a_inactive))).scalar_one()
             user_a_admin_orm = (await db.execute(select(User).where(User.id == u_a_admin))).scalar_one()
 
-            attested_payload = gw.bind_restoration_output(
-                res.sanitized_text, sanitization=res, context=ctx
+            attested_payload = _bind_simulated_provider_output(
+                gw, output_text=res.sanitized_text, sanitization=res, context=ctx
             )
 
             # Missing authorizer -> default deny
@@ -500,8 +540,8 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
                 session_id="sess-persist-1",
                 agent_id="agent-persist-1",
             )
-            admin_payload = gw.bind_restoration_output(
-                res.sanitized_text, sanitization=res, context=admin_ctx
+            admin_payload = _bind_simulated_provider_output(
+                gw, output_text=res.sanitized_text, sanitization=res, context=admin_ctx
             )
             admin_ok = await gw.restore_async(
                 admin_payload,
@@ -520,8 +560,8 @@ async def test_persistent_mapping_encryption_isolation_restoration_replay_and_au
                 context=ctx,
             )
             sc2.clear()
-            payload_turn2 = gw.bind_restoration_output(
-                res_turn2.sanitized_text, sanitization=res_turn2, context=ctx
+            payload_turn2 = _bind_simulated_provider_output(
+                gw, output_text=res_turn2.sanitized_text, sanitization=res_turn2, context=ctx
             )
             after_replay = await gw.restore_async(
                 payload_turn2,
@@ -565,8 +605,8 @@ async def test_key_rotation_revocation_ttl_cleanup_tamper_concurrency_and_db_fai
         allow_all = lambda _t, _e, _c: True
         async with rls_sm() as db:
             await _set_rls_tenant(db, ta)
-            payload_rot = gw_v2_only.bind_restoration_output(
-                res.sanitized_text, sanitization=res, context=ctx_rot
+            payload_rot = _bind_simulated_provider_output(
+                gw_v2_only, output_text=res.sanitized_text, sanitization=res, context=ctx_rot
             )
             rest_v2 = await gw_v2_only.restore_async(payload_rot, db=db, context=ctx_rot, authorizer=allow_all)
             assert "Arun Kumar" in rest_v2.restored_text
@@ -601,8 +641,8 @@ async def test_key_rotation_revocation_ttl_cleanup_tamper_concurrency_and_db_fai
 
             # Revocation denies restoration
             await gw_v2_only.mapping_repository.revoke_session(db, tenant_id=ta, request_id=ctx_conc.request_id)
-            payload_conc = gw_v2_only.bind_restoration_output(
-                s1.sanitized_text, sanitization=s1, context=ctx_conc
+            payload_conc = _bind_simulated_provider_output(
+                gw_v2_only, output_text=s1.sanitized_text, sanitization=s1, context=ctx_conc
             )
             with pytest.raises(PrivacyRestorationError):
                 await gw_v2_only.restore_async(payload_conc, db=db, context=ctx_conc, authorizer=allow_all)
@@ -616,8 +656,8 @@ async def test_key_rotation_revocation_ttl_cleanup_tamper_concurrency_and_db_fai
             sc_exp.clear()
             assert res_exp.persistent_session_id is not None
             assert res_exp.masked_count >= 1
-            payload_exp = gw_v2_only.bind_restoration_output(
-                res_exp.sanitized_text, sanitization=res_exp, context=ctx_exp
+            payload_exp = _bind_simulated_provider_output(
+                gw_v2_only, output_text=res_exp.sanitized_text, sanitization=res_exp, context=ctx_exp
             )
             with pytest.raises(PrivacyRestorationError):
                 await gw_v2_only.restore_async(payload_exp, db=db, context=ctx_exp, authorizer=allow_all)
@@ -663,8 +703,8 @@ async def test_phase2_policy_and_persistent_mapping_benchmark(pg_rls_env):
             res1, sc1 = await gw.sanitize_async(sample, db=db, context=ctx2)
             sanitize_ms = (time.perf_counter() - t0) * 1000.0
 
-            payload1 = gw.bind_restoration_output(
-                res1.sanitized_text, sanitization=res1, context=ctx2
+            payload1 = _bind_simulated_provider_output(
+                gw, output_text=res1.sanitized_text, sanitization=res1, context=ctx2
             )
             t1 = time.perf_counter()
             rest = await gw.restore_async(payload1, db=db, context=ctx2, authorizer=lambda *_a: True)
@@ -768,7 +808,24 @@ async def test_audit_immutability_and_denied_event_rollback_survival(pg_rls_env)
                 )
             await db.rollback()
 
-        # 2. Same-tenant AND table-owner UPDATE/DELETE on privacy_audit_events MUST fail at DB level
+        # 2. Least-privilege grants verify app role has ONLY SELECT + INSERT on privacy_audit_events,
+        # and UPDATE / DELETE / TRUNCATE all fail for both app role and privileged table owner/superuser!
+        async with admin_engine.begin() as conn:
+            for priv, expected in (
+                ("SELECT", True),
+                ("INSERT", True),
+                ("UPDATE", False),
+                ("DELETE", False),
+                ("TRUNCATE", False),
+            ):
+                has_priv = (
+                    await conn.execute(
+                        text("SELECT has_table_privilege(:role, 'privacy_audit_events', :priv)"),
+                        {"role": RLS_ROLE_NAME, "priv": priv},
+                    )
+                ).scalar_one()
+                assert bool(has_priv) is expected
+
         async with rls_sm() as db:
             await _set_rls_tenant(db, ta)
             with pytest.raises((DBAPIError, SQLAlchemyError)):
@@ -778,11 +835,23 @@ async def test_audit_immutability_and_denied_event_rollback_survival(pg_rls_env)
             with pytest.raises((DBAPIError, SQLAlchemyError)):
                 await db.execute(delete(PrivacyAuditEventModel))
             await db.rollback()
+            await _set_rls_tenant(db, ta)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db.execute(text("TRUNCATE TABLE privacy_audit_events"))
+            await db.rollback()
 
         async with admin_sm() as db_owner:
             await _set_rls_tenant(db_owner, ta)
             with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db_owner.execute(update(PrivacyAuditEventModel).values(outcome="owner_altered"))
+            await db_owner.rollback()
+            await _set_rls_tenant(db_owner, ta)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
                 await db_owner.execute(delete(PrivacyAuditEventModel))
+            await db_owner.rollback()
+            await _set_rls_tenant(db_owner, ta)
+            with pytest.raises((DBAPIError, SQLAlchemyError)):
+                await db_owner.execute(text("TRUNCATE TABLE privacy_audit_events"))
             await db_owner.rollback()
     finally:
         await rls_engine.dispose()
@@ -820,18 +889,28 @@ async def test_direct_untrusted_restoration_and_entry_metadata_checks(pg_rls_env
                     authorizer=allow_all,
                 )
 
-            # 2. Forged TrustedRestorationPayload MUST fail HMAC verification
-            valid_payload = gw.bind_restoration_output(
-                res1.sanitized_text, sanitization=res1, context=ctx
+            # 2. Binding untrusted text directly without TrustedOutputReceipt MUST fail closed;
+            # forged or expired TrustedRestorationPayload MUST also fail at authorizer boundary
+            with pytest.raises(PrivacyRestorationError):
+                gw.bind_restoration_output(
+                    f"User pasted {person_tok}", sanitization=res1, context=ctx
+                )
+
+            valid_payload = _bind_simulated_provider_output(
+                gw, output_text=res1.sanitized_text, sanitization=res1, context=ctx
             )
             forged = valid_payload.model_copy(update={"attestation_hmac": "0" * 64})
             with pytest.raises(PrivacyRestorationError):
                 await gw.restore_async(forged, db=db, context=ctx, authorizer=allow_all)
+            tampered_receipt = valid_payload.model_copy(update={"receipt_hmac": "f" * 64})
+            with pytest.raises(PrivacyRestorationError):
+                await gw.restore_async(tampered_receipt, db=db, context=ctx, authorizer=allow_all)
 
             # 3. Unattested extra placeholder spliced with a valid payload cannot unmask if not attested
             unattested_extra = "<EMAIL_gw_1234567890ab>"
-            payload_mismatch = gw.bind_restoration_output(
-                f"Hello {person_tok} {unattested_extra}",
+            payload_mismatch = _bind_simulated_provider_output(
+                gw,
+                output_text=f"Hello {person_tok} {unattested_extra}",
                 sanitization=res1,
                 context=ctx,
             )
@@ -940,6 +1019,18 @@ async def test_force_rls_blocks_table_owner_and_verify_rls_catches_missing_force
 
         assert await core_db.verify_rls_enabled() is True
 
+        # Verify missing BEFORE TRUNCATE trigger also triggers fail-closed startup error
+        async with admin_engine.begin() as conn:
+            await conn.execute(text("DROP TRIGGER IF EXISTS trg_privacy_audit_events_no_truncate ON privacy_audit_events"))
+
+        with pytest.raises(RuntimeError, match="trg_privacy_audit_events_no_truncate"):
+            await core_db.verify_rls_enabled()
+
+        async with admin_engine.begin() as conn:
+            await core_db.enforce_rls_on_tables(conn, core_db.PRIVACY_RLS_TABLES)
+
+        assert await core_db.verify_rls_enabled() is True
+
         # 3. Simulated FORCE RLS error inside enforce_rls_on_tables MUST raise RuntimeError (never swallowed)
         class _FailingConn:
             async def execute(self, stmt, *args, **kwargs):
@@ -1000,3 +1091,105 @@ async def test_transaction_local_tenant_guc_and_pool_non_leakage(pg_rls_env):
     finally:
         core_db.AsyncSessionLocal = orig_session_local
         await pooled_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_runtime_database_role_verification_and_migration_role_separation(pg_rls_env):
+    """Verify startup detects unsafe SUPERUSER/BYPASSRLS runtime roles and preserves migration role separation."""
+    admin_url, rls_url, _sync_url = _pg_urls()
+    admin_engine = create_async_engine(admin_url, poolclass=NullPool)
+    rls_engine = create_async_engine(rls_url, poolclass=NullPool)
+    bypass_role = "pgw_bypass_unsafe_role"
+    bypass_pass = "pgw_bypass_pass_12345"
+    s = get_settings()
+    host = "127.0.0.1" if s.postgres_host in ("localhost", "127.0.0.1") else s.postgres_host
+    bypass_url = f"postgresql+asyncpg://{bypass_role}:{bypass_pass}@{host}:{s.postgres_port}/{TEST_DB_NAME}"
+    bypass_engine = create_async_engine(bypass_url, poolclass=NullPool)
+
+    try:
+        # 1. Superuser role detected as unsafe (diagnoses when strict=False, fails closed when strict=True)
+        async with admin_engine.begin() as conn:
+            diag = await core_db.verify_runtime_database_role(conn, strict=False)
+            assert diag["rls_safe"] is False
+            assert diag["is_superuser"] is True
+
+        with pytest.raises(RuntimeError, match="UNSAFE PostgreSQL runtime role"):
+            async with admin_engine.begin() as conn:
+                await core_db.verify_runtime_database_role(conn, strict=True)
+
+        # 2. NOSUPERUSER + BYPASSRLS role also rejected in strict mode
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f"DROP ROLE IF EXISTS {bypass_role}"))
+            await conn.execute(
+                text(
+                    f"CREATE ROLE {bypass_role} WITH LOGIN PASSWORD '{bypass_pass}' "
+                    "NOSUPERUSER BYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT"
+                )
+            )
+        async with bypass_engine.begin() as conn:
+            bypass_diag = await core_db.verify_runtime_database_role(conn, strict=False)
+            assert bypass_diag["rls_safe"] is False
+            assert bypass_diag["has_bypassrls"] is True
+        with pytest.raises(RuntimeError, match="UNSAFE PostgreSQL runtime role"):
+            async with bypass_engine.begin() as conn:
+                await core_db.verify_runtime_database_role(conn, strict=True)
+
+        # 3. Dedicated NOSUPERUSER NOBYPASSRLS runtime role passes strict startup verification
+        async with rls_engine.begin() as conn:
+            safe_diag = await core_db.verify_runtime_database_role(conn, strict=True)
+            assert safe_diag["role"] == RLS_ROLE_NAME
+            assert safe_diag["is_superuser"] is False
+            assert safe_diag["has_bypassrls"] is False
+            assert safe_diag["rls_safe"] is True
+
+        # 4. Separate privileged migration role preserves Alembic downgrade -> upgrade even when
+        # runtime POSTGRES_USER points to locked-down NOSUPERUSER role (and POSTGRES_APP_ROLE auto-restricts).
+        import subprocess
+        import sys
+
+        sub_env = dict(os.environ)
+        sub_env.update(
+            {
+                "POSTGRES_HOST": host,
+                "POSTGRES_PORT": str(s.postgres_port),
+                "POSTGRES_DB": TEST_DB_NAME,
+                "POSTGRES_USER": RLS_ROLE_NAME,
+                "POSTGRES_PASSWORD": RLS_ROLE_PASS,
+                "POSTGRES_MIGRATION_USER": s.postgres_user,
+                "POSTGRES_MIGRATION_PASSWORD": s.postgres_password,
+                "POSTGRES_APP_ROLE": RLS_ROLE_NAME,
+            }
+        )
+        sub_cmd = [
+            sys.executable,
+            "-c",
+            (
+                "from alembic.config import Config; from alembic import command; "
+                "c = Config('alembic.ini'); "
+                "command.downgrade(c, 'c7f8a9b0c1d2'); "
+                "command.upgrade(c, 'd8e9f0a1b2c3')"
+            ),
+        ]
+        proc = subprocess.run(sub_cmd, env=sub_env, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"Alembic migration failed: {proc.stderr}\n{proc.stdout}"
+        async with admin_engine.begin() as conn:
+            has_upd = (
+                await conn.execute(
+                    text("SELECT has_table_privilege(:r, 'privacy_audit_events', 'UPDATE')"),
+                    {"r": RLS_ROLE_NAME},
+                )
+            ).scalar_one()
+            has_ins = (
+                await conn.execute(
+                    text("SELECT has_table_privilege(:r, 'privacy_audit_events', 'INSERT')"),
+                    {"r": RLS_ROLE_NAME},
+                )
+            ).scalar_one()
+            assert has_upd is False
+            assert has_ins is True
+    finally:
+        await bypass_engine.dispose()
+        async with admin_engine.begin() as conn:
+            await conn.execute(text(f"DROP ROLE IF EXISTS {bypass_role}"))
+        await rls_engine.dispose()
+        await admin_engine.dispose()

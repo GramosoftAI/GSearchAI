@@ -297,6 +297,163 @@ class EnvelopeCryptoService:
         prefix = placeholder_prefix_for(entity_type, custom_prefix=custom_prefix)
         return f"<{prefix}_TOK_{digest}>"
 
+    def _derive_provider_receipt_key(self, *, key_id: str) -> bytes:
+        """Derive a domain-separated key solely for Phase 3 provider-boundary output receipts."""
+        if self.config.provider_receipt_key is not None:
+            raw_receipt_secret = self._validate_master_secret(
+                self.config.provider_receipt_key.get_secret_value(),
+                f"provider_receipt:{key_id}",
+            )
+            return HKDF(
+                algorithm=hashes.SHA256(),
+                length=32,
+                salt=None,
+                info=f"gsearchai-privacy-provider-receipt-dedicated-v1:{key_id}".encode("utf-8"),
+            ).derive(raw_receipt_secret)
+        return self._derive_lookup_key(key_id=key_id, purpose="provider-output-receipt-v1")
+
+    @staticmethod
+    def _provider_receipt_message(
+        *,
+        receipt_id: str,
+        tenant_id: str,
+        request_id: str,
+        provider_id: str,
+        model_id: str,
+        source_channel: str,
+        provider_response_id: Optional[str],
+        input_sanitized_sha256: str,
+        output_sha256: str,
+        user_id: Optional[str],
+        session_id: Optional[str],
+        agent_id: Optional[str],
+        issued_at: datetime,
+        expires_at: datetime,
+    ) -> bytes:
+        issued_utc = (
+            issued_at.replace(tzinfo=timezone.utc)
+            if issued_at.tzinfo is None
+            else issued_at.astimezone(timezone.utc)
+        )
+        expires_utc = (
+            expires_at.replace(tzinfo=timezone.utc)
+            if expires_at.tzinfo is None
+            else expires_at.astimezone(timezone.utc)
+        )
+        canonical = json.dumps(
+            {
+                "v": 1,
+                "receipt_id": str(receipt_id),
+                "tenant_id": str(tenant_id),
+                "request_id": str(request_id),
+                "provider_id": str(provider_id),
+                "model_id": str(model_id),
+                "source_channel": str(source_channel),
+                "provider_response_id": str(provider_response_id) if provider_response_id is not None else None,
+                "input_sanitized_sha256": str(input_sanitized_sha256),
+                "output_sha256": str(output_sha256),
+                "user_id": str(user_id) if user_id is not None else None,
+                "session_id": str(session_id) if session_id is not None else None,
+                "agent_id": str(agent_id) if agent_id is not None else None,
+                "issued_at": issued_utc.isoformat(),
+                "expires_at": expires_utc.isoformat(),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return canonical.encode("utf-8")
+
+    def sign_provider_output_receipt(
+        self,
+        *,
+        receipt_id: str,
+        tenant_id: str,
+        request_id: str,
+        provider_id: str,
+        model_id: str,
+        source_channel: str,
+        provider_response_id: Optional[str],
+        input_sanitized_sha256: str,
+        output_text: str,
+        user_id: Optional[str],
+        session_id: Optional[str],
+        agent_id: Optional[str],
+        issued_at: datetime,
+        expires_at: datetime,
+        key_id: Optional[str] = None,
+    ) -> Tuple[str, str, str]:
+        """Sign a request-bound `TrustedOutputReceipt` for an external AI provider response."""
+        used_key_id = key_id or self.active_key_id
+        subkey = self._derive_provider_receipt_key(key_id=used_key_id)
+        output_sha256 = hashlib.sha256(output_text.encode("utf-8")).hexdigest()
+        msg = self._provider_receipt_message(
+            receipt_id=receipt_id,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            provider_id=provider_id,
+            model_id=model_id,
+            source_channel=source_channel,
+            provider_response_id=provider_response_id,
+            input_sanitized_sha256=input_sanitized_sha256,
+            output_sha256=output_sha256,
+            user_id=user_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            issued_at=issued_at,
+            expires_at=expires_at,
+        )
+        sig = hmac.new(subkey, msg, hashlib.sha256).hexdigest()
+        return used_key_id, output_sha256, sig
+
+    def verify_provider_output_receipt(
+        self,
+        *,
+        receipt_id: str,
+        tenant_id: str,
+        request_id: str,
+        provider_id: str,
+        model_id: str,
+        source_channel: str,
+        provider_response_id: Optional[str],
+        input_sanitized_sha256: str,
+        output_sha256: str,
+        user_id: Optional[str],
+        session_id: Optional[str],
+        agent_id: Optional[str],
+        issued_at: datetime,
+        expires_at: datetime,
+        key_id: str,
+        receipt_hmac: str,
+        output_text: Optional[str] = None,
+    ) -> bool:
+        """Verify HMAC signature and (when text supplied) SHA-256 digest of a `TrustedOutputReceipt`."""
+        if output_text is not None:
+            computed_out = hashlib.sha256(output_text.encode("utf-8")).hexdigest()
+            if not hmac.compare_digest(computed_out, output_sha256 or ""):
+                return False
+        try:
+            subkey = self._derive_provider_receipt_key(key_id=key_id)
+        except (PrivacyConfigurationError, PrivacyCryptoError):
+            return False
+        msg = self._provider_receipt_message(
+            receipt_id=receipt_id,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            provider_id=provider_id,
+            model_id=model_id,
+            source_channel=source_channel,
+            provider_response_id=provider_response_id,
+            input_sanitized_sha256=input_sanitized_sha256,
+            output_sha256=output_sha256,
+            user_id=user_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            issued_at=issued_at,
+            expires_at=expires_at,
+        )
+        expected = hmac.new(subkey, msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, receipt_hmac or "")
+
     @staticmethod
     def _restoration_attestation_message(
         *,
@@ -308,6 +465,13 @@ class EnvelopeCryptoService:
         origin: str,
         attested_placeholders: Sequence[str],
         text_sha256: str,
+        receipt_id: str,
+        provider_id: str,
+        model_id: str,
+        source_channel: str,
+        input_sanitized_sha256: str,
+        output_sha256: str,
+        receipt_hmac: str,
         issued_at: datetime,
     ) -> bytes:
         issued_utc = (
@@ -317,7 +481,7 @@ class EnvelopeCryptoService:
         )
         canonical = json.dumps(
             {
-                "v": 1,
+                "v": 2,
                 "tenant_id": str(tenant_id),
                 "request_id": str(request_id),
                 "user_id": str(user_id) if user_id is not None else None,
@@ -326,6 +490,13 @@ class EnvelopeCryptoService:
                 "origin": str(origin),
                 "attested_placeholders": sorted(set(attested_placeholders)),
                 "text_sha256": str(text_sha256),
+                "receipt_id": str(receipt_id),
+                "provider_id": str(provider_id),
+                "model_id": str(model_id),
+                "source_channel": str(source_channel),
+                "input_sanitized_sha256": str(input_sanitized_sha256),
+                "output_sha256": str(output_sha256),
+                "receipt_hmac": str(receipt_hmac),
                 "issued_at": issued_utc.isoformat(),
             },
             sort_keys=True,
@@ -344,10 +515,17 @@ class EnvelopeCryptoService:
         origin: str,
         attested_placeholders: Sequence[str],
         text: str,
+        receipt_id: str,
+        provider_id: str,
+        model_id: str,
+        source_channel: str,
+        input_sanitized_sha256: str,
+        output_sha256: str,
+        receipt_hmac: str,
         issued_at: datetime,
         key_id: Optional[str] = None,
     ) -> Tuple[str, str, str]:
-        """Sign a `TrustedRestorationPayload` with HMAC-SHA256 binding scope, origin & placeholders."""
+        """Sign a `TrustedRestorationPayload` binding scope, verified receipt & placeholders."""
         used_key_id = key_id or self.active_key_id
         subkey = self._derive_lookup_key(key_id=used_key_id, purpose="restoration-attestation")
         text_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -360,6 +538,13 @@ class EnvelopeCryptoService:
             origin=origin,
             attested_placeholders=attested_placeholders,
             text_sha256=text_sha256,
+            receipt_id=receipt_id,
+            provider_id=provider_id,
+            model_id=model_id,
+            source_channel=source_channel,
+            input_sanitized_sha256=input_sanitized_sha256,
+            output_sha256=output_sha256,
+            receipt_hmac=receipt_hmac,
             issued_at=issued_at,
         )
         sig = hmac.new(subkey, msg, hashlib.sha256).hexdigest()
@@ -377,11 +562,18 @@ class EnvelopeCryptoService:
         attested_placeholders: Sequence[str],
         text: str,
         text_sha256: str,
+        receipt_id: str,
+        provider_id: str,
+        model_id: str,
+        source_channel: str,
+        input_sanitized_sha256: str,
+        output_sha256: str,
+        receipt_hmac: str,
         issued_at: datetime,
         key_id: str,
         attestation_hmac: str,
     ) -> bool:
-        """Verify HMAC-SHA256 attestation and SHA-256 text binding on a restoration payload."""
+        """Verify HMAC-SHA256 attestation and SHA-256 text + receipt binding on a restoration payload."""
         computed_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
         if not hmac.compare_digest(computed_sha256, text_sha256):
             return False
@@ -398,6 +590,13 @@ class EnvelopeCryptoService:
             origin=origin,
             attested_placeholders=attested_placeholders,
             text_sha256=text_sha256,
+            receipt_id=receipt_id,
+            provider_id=provider_id,
+            model_id=model_id,
+            source_channel=source_channel,
+            input_sanitized_sha256=input_sanitized_sha256,
+            output_sha256=output_sha256,
+            receipt_hmac=receipt_hmac,
             issued_at=issued_at,
         )
         expected = hmac.new(subkey, msg, hashlib.sha256).hexdigest()

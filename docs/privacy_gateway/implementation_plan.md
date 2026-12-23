@@ -156,14 +156,15 @@ All tenant-owned tables enforce `tenant_id` NOT NULL + RLS policy (`current_sett
 - TTL expiry + restoration authorization tests (`UnmaskAuthorizer` rejecting wrong user, expired session, wrong agent/purpose, or non-restorable entities).
 
 ### Completion Criteria
-- `alembic upgrade head` & `alembic downgrade` verified cleanly against PostgreSQL; `verify_rls_enabled()` passes at startup; all Phase 1–2 unit & PostgreSQL RLS integration tests pass.
+- `alembic upgrade head` & `alembic downgrade` verified cleanly against PostgreSQL; `verify_rls_enabled()` and `verify_runtime_database_role()` pass; `privacy_audit_events` enforces append-only immutability (`UPDATE`/`DELETE`/`TRUNCATE` blocked); all Phase 1–2 unit & PostgreSQL RLS integration tests pass.
+- See [phase2_hardening_and_phase3_contract.md](file:///e:/graphmind/graphmind/docs/privacy_gateway/phase2_hardening_and_phase3_contract.md) for the mandatory `NOSUPERUSER NOBYPASSRLS` runtime role separation, least-privilege audit grants, and the Phase 3 `TrustedOutputReceipt` provenance contract.
 
 ---
 
 ## Phase 3 – Universal AI Provider Integration
 
 ### Objectives & Scope
-Establish the mandatory outbound AI enforcement boundary (`UniversalAIProviderGateway`) and eliminate all direct SDK / raw HTTP bypasses across the backend so every external LLM, embedding, reranking, OCR, or web-tool call passes through payload-level inspection and provider policy enforcement.
+Establish the mandatory outbound AI enforcement boundary (`UniversalAIProviderGateway`) and eliminate all direct SDK / raw HTTP bypasses across the backend so every external LLM, embedding, reranking, OCR, or web-tool call passes through payload-level inspection and provider policy enforcement. Provider adapters must mint request-bound `TrustedOutputReceipt` instances via `ProviderOutputReceiptIssuer` strictly from verified external AI responses (never from untrusted user input) before passing outputs to `PrivacyGateway.bind_restoration_output()`, as specified in [phase2_hardening_and_phase3_contract.md](file:///e:/graphmind/graphmind/docs/privacy_gateway/phase2_hardening_and_phase3_contract.md).
 
 ### Dependencies
 - **Upstream Phase:** Phases 1 and 2 complete and approved.

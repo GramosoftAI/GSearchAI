@@ -14,8 +14,13 @@ from alembic import context
 # [alembic] section of the .ini file as Python attributes.
 config = context.config
 
-postgres_user = os.getenv("POSTGRES_USER", "graphmind")
-postgres_password = os.getenv("POSTGRES_PASSWORD", "graphmind_password")
+import urllib.parse
+
+# Prefer explicit privileged migration credentials when configured so runtime app connections
+# can use a locked-down NOSUPERUSER NOBYPASSRLS role without blocking DDL migrations.
+postgres_user = os.getenv("POSTGRES_MIGRATION_USER") or os.getenv("POSTGRES_USER", "graphmind")
+raw_migration_pw = os.getenv("POSTGRES_MIGRATION_PASSWORD") or os.getenv("POSTGRES_PASSWORD", "graphmind_password")
+postgres_password = urllib.parse.quote_plus(urllib.parse.unquote_plus(raw_migration_pw))
 postgres_host = os.getenv("POSTGRES_HOST", "localhost")
 postgres_port = os.getenv("POSTGRES_PORT", "5433")
 postgres_db = os.getenv("POSTGRES_DB", "graphmind")
