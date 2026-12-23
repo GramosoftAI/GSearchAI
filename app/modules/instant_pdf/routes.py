@@ -90,56 +90,38 @@ async def upload_instant_pdf(
         status_code=status.HTTP_401_UNAUTHORIZED,
     )
 
-    state_agent_id = getattr(request.state, "agent_id", None)
-    resolved_agent_id: Optional[str] = None
-    if agent_id is not None:
-        clean_form_agent = _validate_uuid_identity(
-            agent_id,
-            "Invalid agent_id for Instant PDF upload.",
-            status_code=status.HTTP_400_BAD_REQUEST,
-        )
-        if state_agent_id is not None:
-            clean_state_agent = _validate_uuid_identity(
-                str(state_agent_id),
-                "Unauthorized: Invalid agent context.",
-                status_code=status.HTTP_403_FORBIDDEN,
-            )
-            if clean_form_agent != clean_state_agent:
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Unauthorized: agent_id does not match authenticated request context.",
-                )
-        resolved_agent_id = clean_form_agent
-    elif state_agent_id is not None:
-        resolved_agent_id = _validate_uuid_identity(
-            str(state_agent_id),
-            "Unauthorized: Invalid agent context.",
-            status_code=status.HTTP_403_FORBIDDEN,
-        )
-    else:
+    if agent_id is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="A valid agent_id or authenticated agent context is required for Instant PDF upload.",
+            detail="A valid agent_id is required for Instant PDF upload.",
         )
+    resolved_agent_id = _validate_uuid_identity(
+        agent_id,
+        "Invalid agent_id for Instant PDF upload.",
+        status_code=status.HTTP_400_BAD_REQUEST,
+    )
 
     from ..agents.repository import AgentRepository
     from ..auth.models import User
     from ..chats.repository import ChatRepository
 
     caller_user = await db.get(User, uuid.UUID(user_id))
-    is_admin = False
-    if caller_user is not None:
-        if str(getattr(caller_user, "tenant_id", "")) != str(tenant_id) or not getattr(
-            caller_user, "is_active", True
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Unauthorized user context for tenant.",
-            )
-        is_admin = bool(
-            getattr(caller_user, "is_admin", False)
-            or getattr(caller_user, "role", "") == "admin"
+    if caller_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: User account not found.",
         )
+    if str(getattr(caller_user, "tenant_id", "")) != str(tenant_id) or not getattr(
+        caller_user, "is_active", True
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unauthorized user context for tenant.",
+        )
+    is_admin = bool(
+        getattr(caller_user, "is_admin", False)
+        or getattr(caller_user, "role", "") == "admin"
+    )
 
     agent_repo = AgentRepository(db, tenant_id)
     agent = await agent_repo.get_by_id(resolved_agent_id)
@@ -219,11 +201,14 @@ async def purge_agent_instant_pdfs(request: Request, agent_id: str):
     """Explicitly purge all temporary PDFs associated with an agent for the current user."""
     tenant_id, user_id = _get_tenant_and_user(request)
     orchestrator = get_instant_pdf_orchestrator()
-    removed = await orchestrator.context_manager.delete_agent_documents(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        agent_id=agent_id,
-    )
+    try:
+        removed = await orchestrator.context_manager.delete_agent_documents(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            agent_id=agent_id,
+        )
+    except InstantPDFError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     return {"agent_id": agent_id, "purged_count": removed}
 
 

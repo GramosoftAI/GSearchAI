@@ -39,7 +39,7 @@ class EphemeralDocumentContext:
     filename: str
     file_size_bytes: int
     page_count: int
-    agent_id: str = "default"
+    agent_id: str
     file_hash: str = ""
     status: DocumentStatus = DocumentStatus.QUEUED
     progress_pct: int = 0

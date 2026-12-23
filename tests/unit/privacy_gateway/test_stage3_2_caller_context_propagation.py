@@ -22,6 +22,7 @@ import ast
 import asyncio
 import json
 from pathlib import Path
+import re
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -642,19 +643,31 @@ async def test_15_forbidden_sentinels_and_default_agent_rejected_zero_transport_
                 purpose="sentinel_check",
             )
 
-        # Default EphemeralDocumentContext.agent_id == "default" MUST fail closed on external embedding
+        # EphemeralDocumentContext.agent_id is mandatory (no "default" dataclass fallback)
         from app.modules.instant_pdf.context.lifecycle import EphemeralChunk, EphemeralDocumentContext
         from app.modules.instant_pdf.processing.manager import ProcessingManager
 
+        with pytest.raises(TypeError):
+            EphemeralDocumentContext(
+                doc_id="d0",
+                tenant_id=str(uuid.uuid4()),
+                user_id=str(uuid.uuid4()),
+                session_id=str(uuid.uuid4()),
+                filename="a.pdf",
+                file_size_bytes=10,
+                page_count=1,
+            )
+
+        # Even if explicitly constructed with sentinel "default", external embedding MUST fail closed
         doc = EphemeralDocumentContext(
             doc_id="d1",
             tenant_id=str(uuid.uuid4()),
             user_id=str(uuid.uuid4()),
             session_id=str(uuid.uuid4()),
+            agent_id="default",
             filename="a.pdf",
             file_size_bytes=10,
             page_count=1,
-            # agent_id intentionally left at dataclass default "default"
         )
         chunk = EphemeralChunk(chunk_id="c1", doc_id="d1", filename="a.pdf", page_number=1, chunk_index=0, content="x")
         with pytest.raises(EgressContextValidationError):
@@ -1328,9 +1341,11 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
         other_tenant_id = str(uuid.uuid4())
         owner_user_id = str(uuid.uuid4())
         other_user_id = str(uuid.uuid4())
+        inactive_user_id = str(uuid.uuid4())
+        missing_db_user_id = str(uuid.uuid4())
         other_tenant_user_id = str(uuid.uuid4())
         agent_id = str(uuid.uuid4())
-        other_agent_id = str(uuid.uuid4())
+        ghost_owner_agent_id = str(uuid.uuid4())
         session_id = str(uuid.uuid4())
         other_user_session_id = str(uuid.uuid4())
 
@@ -1340,7 +1355,13 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
                 tenant_id=uuid.UUID(tenant_id),
                 user_id=uuid.UUID(owner_user_id),
                 is_active=True,
-            )
+            ),
+            (tenant_id, ghost_owner_agent_id): SimpleNamespace(
+                id=uuid.UUID(ghost_owner_agent_id),
+                tenant_id=uuid.UUID(tenant_id),
+                user_id=uuid.UUID(missing_db_user_id),
+                is_active=True,
+            ),
         }
         users_by_id = {
             owner_user_id: SimpleNamespace(
@@ -1354,6 +1375,13 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
                 id=uuid.UUID(other_user_id),
                 tenant_id=uuid.UUID(tenant_id),
                 is_active=True,
+                is_admin=False,
+                role="member",
+            ),
+            inactive_user_id: SimpleNamespace(
+                id=uuid.UUID(inactive_user_id),
+                tenant_id=uuid.UUID(tenant_id),
+                is_active=False,
                 is_admin=False,
                 role="member",
             ),
@@ -1436,12 +1464,11 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
 
         @app.middleware("http")
         async def _auth_mw(request, call_next):
+            # Mirror TenantContextMiddleware: populates tenant_id, user_id, and request_id only.
             if "X-Test-Tenant-ID" in request.headers:
                 request.state.tenant_id = request.headers["X-Test-Tenant-ID"]
             if "X-Test-User-ID" in request.headers:
                 request.state.user_id = request.headers["X-Test-User-ID"]
-            if "X-Test-Agent-ID" in request.headers:
-                request.state.agent_id = request.headers["X-Test-Agent-ID"]
             if "X-Test-Request-ID" in request.headers:
                 request.state.request_id = request.headers["X-Test-Request-ID"]
             return await call_next(request)
@@ -1538,21 +1565,23 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
                 assert ctxs[-1].request_id == turn_req_id
                 assert ctxs[-1].purpose == "instant_pdf_stream_answer"
 
-                # 2. Omitted form agent_id where trusted request.state.agent_id supplies verified agent -> 202
-                r_ctx_agent = await client.post(
+                # 2. Explicit form agent_id with omitted session_id generates full 32-hex ephem_sess_ UUID
+                r_no_sess = await client.post(
                     "/api/v1/instant-pdf/upload",
-                    data={"session_id": session_id},
+                    data={"agent_id": agent_id},
                     files={"file": ("travel.pdf", pdf_two, "application/pdf")},
                     headers={
                         "X-Test-Tenant-ID": tenant_id,
                         "X-Test-User-ID": owner_user_id,
-                        "X-Test-Agent-ID": agent_id,
                         "X-Test-Request-ID": "req-up-2",
                     },
                 )
-                assert r_ctx_agent.status_code == 202, r_ctx_agent.text
-                doc_id_2 = r_ctx_agent.json()["doc_id"]
-                assert r_ctx_agent.json()["agent_id"] == agent_id
+                assert r_no_sess.status_code == 202, r_no_sess.text
+                b_no_sess = r_no_sess.json()
+                doc_id_2 = b_no_sess["doc_id"]
+                generated_sess = b_no_sess["session_id"]
+                assert re.fullmatch(r"ephem_sess_[0-9a-f]{32}", generated_sess), generated_sess
+                assert b_no_sess["agent_id"] == agent_id
                 for _ in range(60):
                     stored_ctx_2 = await ctx_mgr.get_context(doc_id_2, tenant_id, owner_user_id)
                     if stored_ctx_2.status == DocumentStatus.READY:
@@ -1560,12 +1589,14 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
                     await asyncio.sleep(0.05)
                 assert stored_ctx_2.status == DocumentStatus.READY
                 assert stored_ctx_2.agent_id == agent_id
+                assert stored_ctx_2.session_id == generated_sess
                 assert ctxs[-1].agent_id == agent_id
+                assert ctxs[-1].session_id == generated_sess
 
                 wire_before_rejects = len(wire)
                 docs_before_rejects = len(ctx_mgr._docs)
 
-                # 3a. Missing agent_id AND missing trusted request.state.agent_id -> 400
+                # 3a. Missing explicit form agent_id -> 400
                 r_no_agent = await client.post(
                     "/api/v1/instant-pdf/upload",
                     files={"file": ("no_agent.pdf", pdf_one, "application/pdf")},
@@ -1583,20 +1614,25 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
                     )
                     assert r_bad.status_code == 400
 
-                # 3c. Mismatched form agent_id vs trusted request.state.agent_id -> 403
-                r_mismatch = await client.post(
+                # 4a. Missing DB User record MUST fail closed BEFORE agent ownership evaluation -> 401
+                r_missing_user = await client.post(
                     "/api/v1/instant-pdf/upload",
-                    data={"agent_id": other_agent_id},
-                    files={"file": ("mismatch.pdf", pdf_one, "application/pdf")},
-                    headers={
-                        "X-Test-Tenant-ID": tenant_id,
-                        "X-Test-User-ID": owner_user_id,
-                        "X-Test-Agent-ID": agent_id,
-                    },
+                    data={"agent_id": ghost_owner_agent_id},
+                    files={"file": ("ghost.pdf", pdf_one, "application/pdf")},
+                    headers={"X-Test-Tenant-ID": tenant_id, "X-Test-User-ID": missing_db_user_id},
                 )
-                assert r_mismatch.status_code == 403
+                assert r_missing_user.status_code == 401
 
-                # 4a. Cross-tenant user uploading to tenant_a's agent -> 404; mismatched user-tenant claim -> 403
+                # 4b. Inactive DB User record -> 403
+                r_inactive_user = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"agent_id": agent_id},
+                    files={"file": ("inactive.pdf", pdf_one, "application/pdf")},
+                    headers={"X-Test-Tenant-ID": tenant_id, "X-Test-User-ID": inactive_user_id},
+                )
+                assert r_inactive_user.status_code == 403
+
+                # 4c. Cross-tenant user uploading to tenant_a's agent -> 404; mismatched user-tenant claim -> 403
                 r_cross_tenant = await client.post(
                     "/api/v1/instant-pdf/upload",
                     data={"agent_id": agent_id},
@@ -1613,7 +1649,7 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
                 )
                 assert r_bad_user_tenant.status_code == 403
 
-                # 4b. Unauthorized user (same tenant, does not own agent) -> 403
+                # 4d. Unauthorized user (same tenant, does not own agent) -> 403
                 r_unauth_user = await client.post(
                     "/api/v1/instant-pdf/upload",
                     data={"agent_id": agent_id},
@@ -1622,7 +1658,7 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
                 )
                 assert r_unauth_user.status_code == 403
 
-                # 4c. Unauthorized session_id (belongs to another user) -> 403
+                # 4e. Unauthorized session_id (belongs to another user) -> 403
                 r_unauth_sess = await client.post(
                     "/api/v1/instant-pdf/upload",
                     data={"agent_id": agent_id, "session_id": other_user_session_id},
@@ -1654,3 +1690,81 @@ async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
             await proc_mgr.shutdown()
     finally:
         await llm_http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_19_ephemeral_context_mandatory_agent_id_and_delete_validation(monkeypatch):
+    from fastapi import FastAPI
+    from app.modules.instant_pdf import routes as instant_routes
+    from app.modules.instant_pdf.config import InstantPDFConfig, PrivacyPolicyConfig
+    from app.modules.instant_pdf.context.context_manager import ContextManager
+    from app.modules.instant_pdf.context.lifecycle import EphemeralDocumentContext
+    from app.modules.instant_pdf.exceptions import InstantPDFError
+    from app.modules.instant_pdf.orchestrator import InstantPDFOrchestrator
+
+    # 1. Direct construction of EphemeralDocumentContext without agent_id must fail
+    with pytest.raises(TypeError):
+        EphemeralDocumentContext(
+            doc_id="doc-missing-agent",
+            tenant_id=str(uuid.uuid4()),
+            user_id=str(uuid.uuid4()),
+            session_id=str(uuid.uuid4()),
+            filename="sample.pdf",
+            file_size_bytes=128,
+            page_count=1,
+        )
+
+    cfg = InstantPDFConfig(
+        enable_ephemeral_disk_cache=False,
+        privacy=PrivacyPolicyConfig(strict_local_only=False),
+    )
+    ctx_mgr = ContextManager(cfg, temp_store=None)
+    orch = InstantPDFOrchestrator(cfg, ctx_mgr)
+    tenant_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    agent_id = str(uuid.uuid4())
+    session_id = str(uuid.uuid4())
+
+    doc_ctx = await ctx_mgr.create_context(
+        doc_id=f"doc-{uuid.uuid4().hex}",
+        tenant_id=tenant_id,
+        user_id=user_id,
+        session_id=session_id,
+        filename="valid.pdf",
+        file_size_bytes=128,
+        page_count=1,
+        agent_id=agent_id,
+    )
+    assert doc_ctx.agent_id == agent_id
+
+    # 2. ContextManager.delete_agent_documents must reject empty/sentinel agent identities
+    for invalid_agent in (None, "", "   ", "default", "unknown", "system", "00000000-0000-0000-0000-000000000000"):
+        with pytest.raises(InstantPDFError) as exc_info:
+            await ctx_mgr.delete_agent_documents(tenant_id, user_id, invalid_agent)  # type: ignore[arg-type]
+        assert exc_info.value.code == "invalid_identity_context"
+
+    # Valid agent document remains intact
+    assert len(await ctx_mgr.list_agent_documents(tenant_id, user_id, agent_id)) == 1
+
+    # 3. REST DELETE /agent/{agent_id} with sentinel "default" fails closed with HTTP 400
+    monkeypatch.setattr(instant_routes, "get_instant_pdf_orchestrator", lambda: orch)
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def _auth_mw(request, call_next):
+        request.state.tenant_id = tenant_id
+        request.state.user_id = user_id
+        return await call_next(request)
+
+    app.include_router(instant_routes.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        r_del_default = await client.delete("/api/v1/instant-pdf/agent/default")
+        assert r_del_default.status_code == 400
+
+    # 4. Valid agent deletion succeeds and removes the document
+    removed = await ctx_mgr.delete_agent_documents(tenant_id, user_id, agent_id)
+    assert removed == 1
+    assert len(await ctx_mgr.list_agent_documents(tenant_id, user_id, agent_id)) == 0

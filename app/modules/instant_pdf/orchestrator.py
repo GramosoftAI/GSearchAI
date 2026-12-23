@@ -56,7 +56,7 @@ class InstantPDFOrchestrator:
         target_session = (
             _require_non_sentinel_id(session_id, "session_id")
             if session_id is not None
-            else f"ephem_sess_{uuid.uuid4().hex[:12]}"
+            else f"ephem_sess_{uuid.uuid4().hex}"
         )
         payload = await self.upload_handler.receive_and_validate(upload_file)
 

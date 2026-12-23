@@ -410,9 +410,11 @@ class ContextManager:
             return True
 
     async def delete_agent_documents(self, tenant_id: str, user_id: str, agent_id: str) -> int:
-        eff_agent = str(agent_id or "default")
+        clean_tenant = _require_non_sentinel_id(tenant_id, "tenant_id")
+        clean_user = _require_non_sentinel_id(user_id, "user_id")
+        eff_agent = _require_non_sentinel_id(agent_id, "agent_id")
         async with self._lock:
-            doc_ids = self.registry.pop_agent(tenant_id, user_id, eff_agent)
+            doc_ids = self.registry.pop_agent(clean_tenant, clean_user, eff_agent)
             removed = 0
             redis_client = await self._get_redis()
             for did in doc_ids:
@@ -426,11 +428,11 @@ class ContextManager:
                         except Exception:
                             pass
             if self.temp_store is not None:
-                disk_removed = self.temp_store.delete_agent(tenant_id, user_id, eff_agent)
+                disk_removed = self.temp_store.delete_agent(clean_tenant, clean_user, eff_agent)
                 removed = max(removed, disk_removed)
             if redis_client is not None:
                 try:
-                    await redis_client.delete(f"ephem:agent:{tenant_id}:{user_id}:{eff_agent}")
+                    await redis_client.delete(f"ephem:agent:{clean_tenant}:{clean_user}:{eff_agent}")
                 except Exception:
                     pass
             return removed
