@@ -8,13 +8,45 @@ import time
 from typing import AsyncIterator, Dict, List, Optional
 
 from ..config import InstantPDFConfig, get_instant_pdf_config
-from ..exceptions import DocumentNotFoundError, DocumentNotReadyError, LimitExceededError
+from ..exceptions import DocumentNotFoundError, DocumentNotReadyError, InstantPDFError, LimitExceededError
 from ..schemas import DocumentStatus
 from .lifecycle import EphemeralDocumentContext
 from .session_registry import SessionRegistry
 from .temp_store import AgentTempStore
 
 logger = logging.getLogger(__name__)
+
+
+_FORBIDDEN_EPHEMERAL_IDENTITIES = frozenset(
+    {
+        "default",
+        "ephemeral",
+        "unknown",
+        "anonymous",
+        "system",
+        "none",
+        "null",
+        "n/a",
+        "00000000-0000-0000-0000-000000000000",
+    }
+)
+
+
+def _require_non_sentinel_id(value: Optional[str], field_name: str) -> str:
+    if not isinstance(value, str):
+        raise InstantPDFError(
+            f"Valid non-placeholder {field_name} is required.",
+            status_code=400,
+            code="invalid_identity_context",
+        )
+    cleaned = value.strip()
+    if not cleaned or cleaned.lower() in _FORBIDDEN_EPHEMERAL_IDENTITIES:
+        raise InstantPDFError(
+            f"Valid non-placeholder {field_name} is required.",
+            status_code=400,
+            code="invalid_identity_context",
+        )
+    return cleaned
 
 
 class ContextManager:
@@ -138,12 +170,15 @@ class ContextManager:
         filename: str,
         file_size_bytes: int,
         page_count: int,
-        agent_id: str = "default",
+        agent_id: str,
         file_hash: str = "",
     ) -> EphemeralDocumentContext:
-        eff_agent = str(agent_id or "default")
+        clean_tenant = _require_non_sentinel_id(tenant_id, "tenant_id")
+        clean_user = _require_non_sentinel_id(user_id, "user_id")
+        clean_session = _require_non_sentinel_id(session_id, "session_id")
+        eff_agent = _require_non_sentinel_id(agent_id, "agent_id")
         # Hydrate any persisted agent docs from disk/Redis before checking limits
-        existing_agent_docs = await self.list_agent_documents(tenant_id, user_id, eff_agent)
+        existing_agent_docs = await self.list_agent_documents(clean_tenant, clean_user, eff_agent)
 
         async with self._lock:
             if len(existing_agent_docs) >= self.config.max_docs_per_agent:
@@ -155,9 +190,9 @@ class ContextManager:
             now = time.time()
             ctx = EphemeralDocumentContext(
                 doc_id=doc_id,
-                tenant_id=str(tenant_id),
-                user_id=str(user_id),
-                session_id=str(session_id),
+                tenant_id=clean_tenant,
+                user_id=clean_user,
+                session_id=clean_session,
                 agent_id=eff_agent,
                 file_hash=file_hash,
                 filename=filename,
@@ -170,7 +205,7 @@ class ContextManager:
                 expires_at=now + self.config.ttl_seconds,
             )
             self._docs[doc_id] = ctx
-            self.registry.register(tenant_id, user_id, session_id, doc_id, agent_id=eff_agent)
+            self.registry.register(clean_tenant, clean_user, clean_session, doc_id, agent_id=eff_agent)
             await self._sync_backends(ctx)
             return ctx
 
@@ -287,7 +322,7 @@ class ContextManager:
     async def list_agent_documents(
         self, tenant_id: str, user_id: str, agent_id: str
     ) -> List[EphemeralDocumentContext]:
-        eff_agent = str(agent_id or "default")
+        eff_agent = _require_non_sentinel_id(agent_id, "agent_id")
         async with self._lock:
             now = time.time()
             merged: Dict[str, EphemeralDocumentContext] = {}

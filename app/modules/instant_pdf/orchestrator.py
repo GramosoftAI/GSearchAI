@@ -7,7 +7,7 @@ import uuid
 from fastapi import UploadFile
 
 from .config import InstantPDFConfig, get_instant_pdf_config
-from .context.context_manager import ContextManager, get_context_manager
+from .context.context_manager import ContextManager, _require_non_sentinel_id, get_context_manager
 from .context.lifecycle import EphemeralDocumentContext
 from .exceptions import DocumentNotFoundError, DocumentNotReadyError
 from .intelligence.qa_engine import EphemeralQAEngine
@@ -50,14 +50,20 @@ class InstantPDFOrchestrator:
         session_id: Optional[str] = None,
         agent_id: Optional[str] = None,
     ) -> UploadPDFResponse:
-        target_session = session_id or f"ephem_sess_{uuid.uuid4().hex[:12]}"
-        target_agent = str(agent_id or "default")
+        clean_tenant = _require_non_sentinel_id(tenant_id, "tenant_id")
+        clean_user = _require_non_sentinel_id(user_id, "user_id")
+        target_agent = _require_non_sentinel_id(agent_id, "agent_id")
+        target_session = (
+            _require_non_sentinel_id(session_id, "session_id")
+            if session_id is not None
+            else f"ephem_sess_{uuid.uuid4().hex[:12]}"
+        )
         payload = await self.upload_handler.receive_and_validate(upload_file)
 
         # Deduplicate identical PDF already uploaded for this (tenant, user, agent)
         existing = await self.context_manager.find_by_hash(
-            tenant_id=tenant_id,
-            user_id=user_id,
+            tenant_id=clean_tenant,
+            user_id=clean_user,
             agent_id=target_agent,
             file_hash=payload.file_hash,
         )
@@ -83,8 +89,8 @@ class InstantPDFOrchestrator:
         try:
             await self.context_manager.create_context(
                 doc_id=doc_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
+                tenant_id=clean_tenant,
+                user_id=clean_user,
                 session_id=target_session,
                 agent_id=target_agent,
                 file_hash=payload.file_hash,
@@ -95,7 +101,7 @@ class InstantPDFOrchestrator:
             await self.processing_manager.submit(doc_id, payload)
         except Exception:
             payload.discard_raw_bytes()
-            await self.context_manager.delete_document(doc_id, tenant_id, user_id, agent_id=target_agent)
+            await self.context_manager.delete_document(doc_id, clean_tenant, clean_user, agent_id=target_agent)
             raise
 
         logger.info(

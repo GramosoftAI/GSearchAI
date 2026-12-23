@@ -76,16 +76,30 @@ class ProcessingManager:
         ctx = await self.context_manager.update_context(
             doc_id, status=DocumentStatus.EXTRACTING, progress_pct=20
         )
+        if ctx is None:
+            raise RuntimeError(f"Missing ephemeral document context for doc_id={doc_id}")
 
-        pdf_bytes = payload.read_bytes()
-        if ctx is not None:
-            await self.context_manager.save_original_pdf_bytes(
+        if self.config.privacy.can_use_external_embeddings():
+            from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+
+            build_trusted_privacy_context(
+                request_id=f"instant-pdf-ingest-{doc_id}",
                 tenant_id=ctx.tenant_id,
                 user_id=ctx.user_id,
+                session_id=ctx.session_id,
                 agent_id=ctx.agent_id,
-                doc_id=doc_id,
-                pdf_bytes=pdf_bytes,
+                source_module="instant_pdf_ingestion",
+                purpose="ephemeral_pdf_embedding",
             )
+
+        pdf_bytes = payload.read_bytes()
+        await self.context_manager.save_original_pdf_bytes(
+            tenant_id=ctx.tenant_id,
+            user_id=ctx.user_id,
+            agent_id=ctx.agent_id,
+            doc_id=doc_id,
+            pdf_bytes=pdf_bytes,
+        )
         extracted = await self.extractor.extract(pdf_bytes, payload.filename)
 
         # Discard raw PDF bytes from RAM as soon as extraction finishes

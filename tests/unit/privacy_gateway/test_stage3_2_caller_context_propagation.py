@@ -1070,6 +1070,7 @@ async def test_17_rest_rag_query_session_lifecycle_and_fail_closed_security(monk
         other_tenant_id = str(uuid.uuid4())
         user_id = str(uuid.uuid4())
         other_user_id = str(uuid.uuid4())
+        other_tenant_user_id = str(uuid.uuid4())
         agent_id = str(uuid.uuid4())
         other_agent_id = str(uuid.uuid4())
         kb_id = uuid.uuid4()
@@ -1272,5 +1273,384 @@ async def test_17_rest_rag_query_session_lifecycle_and_fail_closed_security(monk
             assert len(wire) == wire_count_before_rejects
             assert len(created_sessions) == 1
             assert get_active_privacy_context() is None
+    finally:
+        await llm_http_client.aclose()
+
+
+def _build_local_sample_pdf(text: str) -> bytes:
+    """Build a minimal 1-page valid PDF in memory for Instant PDF upload tests."""
+    import io as _io
+
+    safe = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream_data = f"BT /F1 12 Tf 50 750 Td 16 TL ({safe}) Tj T* ET".encode("latin-1", errors="replace")
+    all_objs = [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>"),
+        (3, f"<< /Length {len(stream_data)} >>\nstream\n".encode("ascii") + stream_data + b"\nendstream"),
+        (
+            4,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> "
+            b"/Contents 3 0 R >>",
+        ),
+    ]
+    buf = _io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = {}
+    for num, body in all_objs:
+        offsets[num] = buf.tell()
+        buf.write(f"{num} 0 obj\n".encode("ascii"))
+        buf.write(body)
+        buf.write(b"\nendobj\n")
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(all_objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for num in range(1, len(all_objs) + 1):
+        buf.write(f"{offsets[num]:010d} 00000 n \n".encode("ascii"))
+    buf.write(f"trailer\n<< /Size {len(all_objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF".encode("ascii"))
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_18_instant_pdf_upload_identity_and_e2e_embedding_qa(monkeypatch):
+    wire, ctxs, llm_http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from fastapi import FastAPI
+        from app.core.database import get_db
+        from app.modules.instant_pdf import orchestrator as orch_mod
+        from app.modules.instant_pdf import routes as instant_routes
+        from app.modules.instant_pdf.config import InstantPDFConfig, PrivacyPolicyConfig
+        from app.modules.instant_pdf.context.context_manager import ContextManager
+        from app.modules.instant_pdf.orchestrator import InstantPDFOrchestrator
+        from app.modules.instant_pdf.processing.manager import ProcessingManager
+        from app.modules.instant_pdf.schemas import DocumentStatus
+
+        tenant_id = str(uuid.uuid4())
+        other_tenant_id = str(uuid.uuid4())
+        owner_user_id = str(uuid.uuid4())
+        other_user_id = str(uuid.uuid4())
+        other_tenant_user_id = str(uuid.uuid4())
+        agent_id = str(uuid.uuid4())
+        other_agent_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+        other_user_session_id = str(uuid.uuid4())
+
+        agents_by_key = {
+            (tenant_id, agent_id): SimpleNamespace(
+                id=uuid.UUID(agent_id),
+                tenant_id=uuid.UUID(tenant_id),
+                user_id=uuid.UUID(owner_user_id),
+                is_active=True,
+            )
+        }
+        users_by_id = {
+            owner_user_id: SimpleNamespace(
+                id=uuid.UUID(owner_user_id),
+                tenant_id=uuid.UUID(tenant_id),
+                is_active=True,
+                is_admin=False,
+                role="member",
+            ),
+            other_user_id: SimpleNamespace(
+                id=uuid.UUID(other_user_id),
+                tenant_id=uuid.UUID(tenant_id),
+                is_active=True,
+                is_admin=False,
+                role="member",
+            ),
+            other_tenant_user_id: SimpleNamespace(
+                id=uuid.UUID(other_tenant_user_id),
+                tenant_id=uuid.UUID(other_tenant_id),
+                is_active=True,
+                is_admin=False,
+                role="member",
+            ),
+        }
+        sessions_by_id = {
+            session_id: SimpleNamespace(
+                id=uuid.UUID(session_id),
+                tenant_id=uuid.UUID(tenant_id),
+                user_id=uuid.UUID(owner_user_id),
+                agent_id=uuid.UUID(agent_id),
+                is_active=True,
+            ),
+            other_user_session_id: SimpleNamespace(
+                id=uuid.UUID(other_user_session_id),
+                tenant_id=uuid.UUID(tenant_id),
+                user_id=uuid.UUID(other_user_id),
+                agent_id=uuid.UUID(agent_id),
+                is_active=True,
+            ),
+        }
+
+        class _FakeAgentRepo:
+            def __init__(self, _db, tid: str) -> None:
+                self.tid = str(tid)
+
+            async def get_by_id(self, aid: str, user_id: Optional[str] = None):
+                ag = agents_by_key.get((self.tid, str(aid)))
+                if ag is None:
+                    return None
+                if user_id and str(ag.user_id) != str(user_id):
+                    return None
+                return ag
+
+        class _FakeChatRepo:
+            def __init__(self, _db, tid: str) -> None:
+                self.tid = str(tid)
+
+            async def get_session_by_id(self, sid: str):
+                sess = sessions_by_id.get(str(sid))
+                if sess is None or str(sess.tenant_id) != self.tid:
+                    return None
+                return sess
+
+        fake_db = MagicMock()
+        fake_db.get = AsyncMock(side_effect=lambda _model, uid: users_by_id.get(str(uid)))
+        fake_db.commit = AsyncMock(return_value=None)
+        fake_db.rollback = AsyncMock(return_value=None)
+
+        async def _override_get_db():
+            yield fake_db
+
+        cfg = InstantPDFConfig(
+            enable_ephemeral_disk_cache=False,
+            privacy=PrivacyPolicyConfig(
+                strict_local_only=False,
+                allow_external_embeddings=True,
+                allow_external_reranking=False,
+            ),
+        )
+        ctx_mgr = ContextManager(cfg, temp_store=None)
+        proc_mgr = ProcessingManager(ctx_mgr, cfg)
+        orch = InstantPDFOrchestrator(cfg, ctx_mgr, proc_mgr)
+
+        from app.modules.instant_pdf.integration import conversation_adapter as conv_adapter_mod
+
+        monkeypatch.setattr("app.modules.agents.repository.AgentRepository", _FakeAgentRepo)
+        monkeypatch.setattr("app.modules.chats.repository.ChatRepository", _FakeChatRepo)
+        monkeypatch.setattr(instant_routes, "get_instant_pdf_orchestrator", lambda: orch)
+        monkeypatch.setattr(orch_mod, "get_instant_pdf_orchestrator", lambda: orch)
+        monkeypatch.setattr(conv_adapter_mod, "get_instant_pdf_orchestrator", lambda: orch)
+
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def _auth_mw(request, call_next):
+            if "X-Test-Tenant-ID" in request.headers:
+                request.state.tenant_id = request.headers["X-Test-Tenant-ID"]
+            if "X-Test-User-ID" in request.headers:
+                request.state.user_id = request.headers["X-Test-User-ID"]
+            if "X-Test-Agent-ID" in request.headers:
+                request.state.agent_id = request.headers["X-Test-Agent-ID"]
+            if "X-Test-Request-ID" in request.headers:
+                request.state.request_id = request.headers["X-Test-Request-ID"]
+            return await call_next(request)
+
+        app.dependency_overrides[get_db] = _override_get_db
+        app.include_router(instant_routes.router)
+
+        pdf_one = _build_local_sample_pdf("Employee Benefit Cap is 75000 INR annually.")
+        pdf_two = _build_local_sample_pdf("Travel Reimbursement Limit is 18000 INR per quarter.")
+
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                # 1. Valid authenticated agent + session_id -> 202, real identity persisted, embedding & QA use it
+                r_ok = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"agent_id": agent_id, "session_id": session_id},
+                    files={"file": ("benefits.pdf", pdf_one, "application/pdf")},
+                    headers={
+                        "X-Test-Tenant-ID": tenant_id,
+                        "X-Test-User-ID": owner_user_id,
+                        "X-Test-Request-ID": "req-up-1",
+                    },
+                )
+                assert r_ok.status_code == 202, r_ok.text
+                b_ok = r_ok.json()
+                doc_id_1 = b_ok["doc_id"]
+                assert b_ok["agent_id"] == agent_id
+                assert b_ok["session_id"] == session_id
+
+                # Wait for async ProcessingManager embedding job to finish cleanly
+                for _ in range(60):
+                    stored_ctx = await ctx_mgr.get_context(doc_id_1, tenant_id, owner_user_id)
+                    if stored_ctx.status == DocumentStatus.READY:
+                        break
+                    await asyncio.sleep(0.05)
+                assert stored_ctx.status == DocumentStatus.READY
+                assert stored_ctx.tenant_id == tenant_id
+                assert stored_ctx.user_id == owner_user_id
+                assert stored_ctx.session_id == session_id
+                assert stored_ctx.agent_id == agent_id
+                assert stored_ctx.has_embeddings is True
+
+                # Verify background ingestion embedding call used exact verified ownership
+                assert len(wire) >= 1
+                assert ctxs[-1].tenant_id == tenant_id
+                assert ctxs[-1].user_id == owner_user_id
+                assert ctxs[-1].session_id == session_id
+                assert ctxs[-1].agent_id == agent_id
+                assert ctxs[-1].source_module == "instant_pdf_ingestion"
+
+                # Subsequent QA retrieval + streaming answer via ConversationPDFAdapter/QAEngine preserves real identity
+                from app.modules.instant_pdf.integration.conversation_adapter import ConversationPDFAdapter
+
+                turn_req_id = f"turn-{uuid.uuid4().hex[:8]}"
+                qa_ctx_txt, qa_cits, _, _ = await orch.retrieve_evidence(
+                    query="Benefit Cap",
+                    tenant_id=tenant_id,
+                    user_id=owner_user_id,
+                    session_id=session_id,
+                    doc_ids=[doc_id_1],
+                    agent_id=agent_id,
+                    request_id=turn_req_id,
+                )
+                assert "75000 INR" in qa_ctx_txt
+                assert len(qa_cits) >= 1
+                assert ctxs[-1].tenant_id == tenant_id
+                assert ctxs[-1].user_id == owner_user_id
+                assert ctxs[-1].session_id == session_id
+                assert ctxs[-1].agent_id == agent_id
+                assert ctxs[-1].request_id == turn_req_id
+                assert ctxs[-1].purpose == "instant_pdf_query_embedding"
+
+                tokens_out: List[str] = []
+                stream_res = await ConversationPDFAdapter.stream_turn(
+                    query="What is the Benefit Cap?",
+                    tenant_id=tenant_id,
+                    user_id=owner_user_id,
+                    session_id=session_id,
+                    ephemeral_doc_ids=[doc_id_1],
+                    chat_history=None,
+                    on_token=lambda tok: asyncio.sleep(0, result=tokens_out.append(tok)),
+                    on_sources=lambda _s: asyncio.sleep(0),
+                    on_error=lambda err: pytest.fail(f"Unexpected stream error: {err}"),
+                    agent_id=agent_id,
+                    enable_observability=False,
+                    request_id=turn_req_id,
+                )
+                assert stream_res.error is None
+                assert "Hello grounded." in stream_res.full_text
+                assert ctxs[-1].agent_id == agent_id
+                assert ctxs[-1].request_id == turn_req_id
+                assert ctxs[-1].purpose == "instant_pdf_stream_answer"
+
+                # 2. Omitted form agent_id where trusted request.state.agent_id supplies verified agent -> 202
+                r_ctx_agent = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"session_id": session_id},
+                    files={"file": ("travel.pdf", pdf_two, "application/pdf")},
+                    headers={
+                        "X-Test-Tenant-ID": tenant_id,
+                        "X-Test-User-ID": owner_user_id,
+                        "X-Test-Agent-ID": agent_id,
+                        "X-Test-Request-ID": "req-up-2",
+                    },
+                )
+                assert r_ctx_agent.status_code == 202, r_ctx_agent.text
+                doc_id_2 = r_ctx_agent.json()["doc_id"]
+                assert r_ctx_agent.json()["agent_id"] == agent_id
+                for _ in range(60):
+                    stored_ctx_2 = await ctx_mgr.get_context(doc_id_2, tenant_id, owner_user_id)
+                    if stored_ctx_2.status == DocumentStatus.READY:
+                        break
+                    await asyncio.sleep(0.05)
+                assert stored_ctx_2.status == DocumentStatus.READY
+                assert stored_ctx_2.agent_id == agent_id
+                assert ctxs[-1].agent_id == agent_id
+
+                wire_before_rejects = len(wire)
+                docs_before_rejects = len(ctx_mgr._docs)
+
+                # 3a. Missing agent_id AND missing trusted request.state.agent_id -> 400
+                r_no_agent = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    files={"file": ("no_agent.pdf", pdf_one, "application/pdf")},
+                    headers={"X-Test-Tenant-ID": tenant_id, "X-Test-User-ID": owner_user_id},
+                )
+                assert r_no_agent.status_code == 400
+
+                # 3b. Sentinel/placeholder agent_id ("default", "unknown", "system", zero-UUID) -> 400
+                for bad_agent in ("default", "unknown", "system", "00000000-0000-0000-0000-000000000000"):
+                    r_bad = await client.post(
+                        "/api/v1/instant-pdf/upload",
+                        data={"agent_id": bad_agent},
+                        files={"file": ("bad_agent.pdf", pdf_one, "application/pdf")},
+                        headers={"X-Test-Tenant-ID": tenant_id, "X-Test-User-ID": owner_user_id},
+                    )
+                    assert r_bad.status_code == 400
+
+                # 3c. Mismatched form agent_id vs trusted request.state.agent_id -> 403
+                r_mismatch = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"agent_id": other_agent_id},
+                    files={"file": ("mismatch.pdf", pdf_one, "application/pdf")},
+                    headers={
+                        "X-Test-Tenant-ID": tenant_id,
+                        "X-Test-User-ID": owner_user_id,
+                        "X-Test-Agent-ID": agent_id,
+                    },
+                )
+                assert r_mismatch.status_code == 403
+
+                # 4a. Cross-tenant user uploading to tenant_a's agent -> 404; mismatched user-tenant claim -> 403
+                r_cross_tenant = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"agent_id": agent_id},
+                    files={"file": ("cross_tenant.pdf", pdf_one, "application/pdf")},
+                    headers={"X-Test-Tenant-ID": other_tenant_id, "X-Test-User-ID": other_tenant_user_id},
+                )
+                assert r_cross_tenant.status_code == 404
+
+                r_bad_user_tenant = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"agent_id": agent_id},
+                    files={"file": ("bad_tenant.pdf", pdf_one, "application/pdf")},
+                    headers={"X-Test-Tenant-ID": other_tenant_id, "X-Test-User-ID": owner_user_id},
+                )
+                assert r_bad_user_tenant.status_code == 403
+
+                # 4b. Unauthorized user (same tenant, does not own agent) -> 403
+                r_unauth_user = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"agent_id": agent_id},
+                    files={"file": ("unauth_user.pdf", pdf_one, "application/pdf")},
+                    headers={"X-Test-Tenant-ID": tenant_id, "X-Test-User-ID": other_user_id},
+                )
+                assert r_unauth_user.status_code == 403
+
+                # 4c. Unauthorized session_id (belongs to another user) -> 403
+                r_unauth_sess = await client.post(
+                    "/api/v1/instant-pdf/upload",
+                    data={"agent_id": agent_id, "session_id": other_user_session_id},
+                    files={"file": ("unauth_sess.pdf", pdf_one, "application/pdf")},
+                    headers={"X-Test-Tenant-ID": tenant_id, "X-Test-User-ID": owner_user_id},
+                )
+                assert r_unauth_sess.status_code == 403
+
+                # 5. Rejected uploads perform ZERO DeepInfra calls and create ZERO contexts
+                assert len(wire) == wire_before_rejects
+                assert len(ctx_mgr._docs) == docs_before_rejects
+
+                # Orchestrator direct call with omitted/"default" agent also fails closed before upload handling
+                from fastapi import UploadFile
+                import io as _io
+                from app.modules.instant_pdf.exceptions import InstantPDFError
+
+                with pytest.raises(InstantPDFError) as exc_info:
+                    await orch.upload_and_process(
+                        UploadFile(filename="x.pdf", file=_io.BytesIO(pdf_one)),
+                        tenant_id=tenant_id,
+                        user_id=owner_user_id,
+                        session_id=session_id,
+                        agent_id=None,
+                    )
+                assert exc_info.value.code == "invalid_identity_context"
+                assert len(wire) == wire_before_rejects
+        finally:
+            await proc_mgr.shutdown()
     finally:
         await llm_http_client.aclose()

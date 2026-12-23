@@ -19,7 +19,7 @@ class DocumentStatus(str, Enum):
 class UploadPDFResponse(BaseModel):
     doc_id: str
     session_id: str
-    agent_id: str = "default"
+    agent_id: str
     filename: str
     status: DocumentStatus
     page_count: int = 0
@@ -31,7 +31,7 @@ class UploadPDFResponse(BaseModel):
 class DocumentStatusResponse(BaseModel):
     doc_id: str
     session_id: str
-    agent_id: str = "default"
+    agent_id: str
     filename: str
     status: DocumentStatus
     progress_pct: int = Field(default=0, ge=0, le=100)
@@ -46,7 +46,7 @@ class DocumentStatusResponse(BaseModel):
 
 class SessionDocumentItem(BaseModel):
     doc_id: str
-    agent_id: str = "default"
+    agent_id: str
     filename: str
     status: DocumentStatus
     progress_pct: int
