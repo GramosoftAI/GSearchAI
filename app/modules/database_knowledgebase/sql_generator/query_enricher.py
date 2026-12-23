@@ -366,6 +366,7 @@ class DynamicQueryEnricher:
         resolved_entities: Optional[List[Dict[str, Any]]] = None,
         table_alias_mappings: Optional[List[Dict[str, str]]] = None,
         column_alias_mappings: Optional[List[Dict[str, str]]] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
         timeout_seconds: Optional[float] = None,
     ) -> QuerySlotExtractionResult:
@@ -391,6 +392,11 @@ class DynamicQueryEnricher:
             table_alias_mappings=table_alias_mappings,
             column_alias_mappings=column_alias_mappings,
         )
+
+        from ..services.chat_session_service import DBKBChatSessionService
+
+        history_block = DBKBChatSessionService.format_conversation_history_block(conversation_history)
+        history_notice = f"\n{history_block}\n" if history_block else ""
 
         prompt = f"""You are a dynamic schema-grounded query analyzer and enricher for relational databases.
 Given a user's natural-language question and the available database schema, output ONE JSON object with:
@@ -419,6 +425,7 @@ CRITICAL SLOT EXTRACTION RULES:
 {notices['alias_notice']}
 {notices['col_alias_notice']}
 {notices['resolved_val_notice']}
+{history_notice}
 Available Database Schema:
 {schema_context}
 
@@ -669,6 +676,7 @@ Respond with ONLY the JSON array (no markdown code blocks, no explanations):"""
         resolved_entities: Optional[List[Dict[str, Any]]] = None,
         table_alias_mappings: Optional[List[Dict[str, str]]] = None,
         column_alias_mappings: Optional[List[Dict[str, str]]] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
     ) -> str:
         """
@@ -795,6 +803,11 @@ Respond with ONLY the JSON array (no markdown code blocks, no explanations):"""
                     + "\n"
                 )
 
+        from ..services.chat_session_service import DBKBChatSessionService
+
+        history_block = DBKBChatSessionService.format_conversation_history_block(conversation_history)
+        history_notice = f"\n{history_block}\n" if history_block else ""
+
         prompt = f"""You are a dynamic schema-grounded query enricher for relational databases.
 Users often ask vague, informal, or conversational questions (e.g., "list all duplicate name", "show pending items", "best recent customers").
 Your task is to enrich and clarify the user's question into an explicit, unambiguous natural language instruction that maps directly to the actual database schema.
@@ -818,6 +831,7 @@ Rules:
 {alias_notice}
 {col_alias_notice}
 {resolved_val_notice}
+{history_notice}
 Available Database Schema:
 {schema_context}
 

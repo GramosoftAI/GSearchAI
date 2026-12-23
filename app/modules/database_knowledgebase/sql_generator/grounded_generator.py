@@ -321,6 +321,14 @@ Rules:
                     f"  Query table '{table}', but NEVER use '{alias}' as a filter value in WHERE conditions.\n"
                 )
 
+        conversation_history = kwargs.get("conversation_history")
+        if conversation_history:
+            from ..services.chat_session_service import DBKBChatSessionService
+
+            history_block = DBKBChatSessionService.format_conversation_history_block(conversation_history)
+            if history_block:
+                user_content += f"\n\n{history_block}"
+
         user_content += "\nSQL:"
 
         chosen_model = model or getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")

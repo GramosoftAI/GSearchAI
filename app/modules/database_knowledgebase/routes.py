@@ -431,12 +431,23 @@ async def query_database(
     if not getattr(settings, "old_database", False):
         # NEW FAST GROUNDED ARCHITECTURE (DeepSeek + pgvector table_doc + live entity resolution)
         from ..NEW_DB.service import NewDBService
+        from .services.chat_session_service import DBKBChatSessionService
+
+        conv_history = await DBKBChatSessionService.load_recent_conversation_history(
+            db=db,
+            kb_id=id,
+            session_id=payload.session_id,
+            tenant_id=uuid.UUID(str(service.tenant_id)),
+            user_id=service.user_id,
+            explicit_history=payload.conversation_history,
+        )
         new_svc = NewDBService(db=db, tenant_id=str(service.tenant_id))
         query_res = await new_svc.query_database(
             kb_id=id,
             user_query=payload.query,
             resolved_entities=payload.resolved_entities,
             selected_tables=payload.selected_tables,
+            conversation_history=conv_history,
         )
         disambig_opts = getattr(query_res, "disambiguation_options", None) or getattr(query_res, "disambig_options", None)
         if disambig_opts:
@@ -505,6 +516,16 @@ async def query_database(
     request_id = getattr(request.state, "request_id", None) if hasattr(request, "state") else None
     
     try:
+        from .services.chat_session_service import DBKBChatSessionService
+
+        conv_history = await DBKBChatSessionService.load_recent_conversation_history(
+            db=db,
+            kb_id=id,
+            session_id=payload.session_id,
+            tenant_id=uuid.UUID(str(service.tenant_id)),
+            user_id=service.user_id,
+            explicit_history=payload.conversation_history,
+        )
         answer = await service.query_database(
             kb_id=id,
             user_query=payload.query,
@@ -516,6 +537,8 @@ async def query_database(
             resolved_entities=payload.resolved_entities,
             selected_tables=payload.selected_tables,
             execution_strategy=payload.execution_strategy,
+            session_id=payload.session_id,
+            conversation_history=conv_history,
         )
         return await _attach_visualization(
             answer=answer,
@@ -581,6 +604,8 @@ async def stream_query_database(
             selected_tables=payload.selected_tables,
             execution_strategy=payload.execution_strategy,
             include_visualization=payload.include_visualization,
+            session_id=payload.session_id,
+            conversation_history=payload.conversation_history,
         ),
 
         media_type="text/event-stream",
@@ -1850,6 +1875,227 @@ async def delete_duckdb_table_endpoint(
         return {"success": True, "deleted": True}
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(val_err))
+
+
+@router.get(
+    "/{id}/chat-sessions",
+    summary="List Database Knowledge Chat Sessions",
+)
+async def list_db_kb_chat_sessions(
+    id: uuid.UUID,
+    limit: int = 50,
+    offset: int = 0,
+    include_messages: bool = False,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    sessions = await DBKBChatSessionService.list_sessions(
+        db=db,
+        kb_id=id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+        limit=limit,
+        offset=offset,
+        include_messages=include_messages,
+    )
+    return {
+        "success": True,
+        "sessions": sessions,
+    }
+
+
+@router.post(
+    "/{id}/chat-sessions",
+    summary="Create Session or Save Database Knowledge Chat Turn",
+)
+async def save_db_kb_chat_turn(
+    id: uuid.UUID,
+    payload: Dict[str, Any],
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService, serialize_session
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+
+    if "question" not in payload or payload.get("create_only") is True:
+        sess = await DBKBChatSessionService.create_session(
+            db=db,
+            kb_id=id,
+            tenant_id=tenant_uuid,
+            user_id=user_uuid,
+            title=payload.get("title"),
+        )
+        return {
+            "success": True,
+            "session": serialize_session(sess),
+        }
+
+    try:
+        return await DBKBChatSessionService.save_turn(
+            db=db,
+            kb_id=id,
+            tenant_id=tenant_uuid,
+            user_id=user_uuid,
+            payload=payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get(
+    "/{id}/chat-sessions/{session_id}",
+    summary="Get Database Knowledge Chat Session with Messages",
+)
+async def get_db_kb_chat_session(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import (
+        DBKBChatSessionService,
+        format_turns_as_chat_messages,
+        serialize_session,
+        serialize_turn,
+    )
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    session_obj = await DBKBChatSessionService.get_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    if not session_obj:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    turns = await DBKBChatSessionService.get_session_messages(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    return {
+        "success": True,
+        "session": serialize_session(session_obj),
+        "turns": [serialize_turn(m) for m in turns],
+        "messages": format_turns_as_chat_messages(turns),
+    }
+
+
+@router.patch(
+    "/{id}/chat-sessions/{session_id}",
+    summary="Rename a Database Knowledge Chat Session",
+)
+async def rename_db_kb_chat_session(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    payload: Dict[str, Any],
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService, serialize_session
+
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="title is required")
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    updated = await DBKBChatSessionService.rename_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+        title=title,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    return {
+        "success": True,
+        "session": serialize_session(updated),
+    }
+
+
+@router.get(
+    "/{id}/chat-sessions/{session_id}/messages",
+    summary="Get Messages for a Database Knowledge Chat Session",
+)
+async def get_db_kb_chat_messages(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import (
+        DBKBChatSessionService,
+        format_turns_as_chat_messages,
+        serialize_session,
+        serialize_turn,
+    )
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    session_obj = await DBKBChatSessionService.get_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    msgs = await DBKBChatSessionService.get_session_messages(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    return {
+        "success": True,
+        "session": serialize_session(session_obj) if session_obj else None,
+        "messages": [serialize_turn(m) for m in msgs],
+        "chat_messages": format_turns_as_chat_messages(msgs),
+    }
+
+
+@router.delete(
+    "/{id}/chat-sessions/{session_id}",
+    summary="Delete a Database Knowledge Chat Session",
+)
+async def delete_db_kb_chat_session(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    await DBKBChatSessionService.delete_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    return {"success": True, "deleted": True}
 
 
 from .knowledge.api.admin_router import router as knowledge_admin_router; router.include_router(knowledge_admin_router)

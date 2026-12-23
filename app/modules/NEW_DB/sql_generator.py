@@ -35,6 +35,7 @@ class SQLGenerator:
         target_user: Optional[Dict[str, Any]] = None,
         resolved_users: Optional[List[Dict[str, Any]]] = None,
         resolved_column_values: Optional[List[Dict[str, Any]]] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
         model: Optional[str] = None,
     ) -> str:
         """
@@ -120,6 +121,15 @@ Rules:
             user_content += (
                 "\nUse the EXACT verified DB value(s) above in the WHERE clause instead of the original misspelled or abbreviated user term.\n"
             )
+
+        if conversation_history:
+            from app.modules.database_knowledgebase.services.chat_session_service import (
+                DBKBChatSessionService,
+            )
+
+            history_block = DBKBChatSessionService.format_conversation_history_block(conversation_history)
+            if history_block:
+                user_content += f"\n\n{history_block}"
 
         user_content += "\nSQL:"
 

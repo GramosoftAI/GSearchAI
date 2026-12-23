@@ -43,6 +43,8 @@ async def stream_database_query(
     include_visualization: Optional[bool] = None,
     visualization_service: Optional[Any] = None,
     visualization_timeout_seconds: float = 20.0,
+    session_id: Optional[uuid.UUID] = None,
+    conversation_history: Optional[list] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Asynchronously executes a database query and streams lifecycle events as SSE frames.
@@ -120,6 +122,8 @@ async def stream_database_query(
                 resolved_entities=resolved_entities,
                 selected_tables=selected_tables,
                 execution_strategy=execution_strategy,
+                session_id=session_id,
+                conversation_history=conversation_history,
             )
 
         except DisambiguationRequiredError as exc:

@@ -1223,6 +1223,8 @@ class DatabaseKnowledgebaseService:
         resolved_entities: Optional[list] = None,
         selected_tables: Optional[list] = None,
         execution_strategy: Optional[str] = None,
+        session_id: Optional[uuid.UUID] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
     ) -> GroundedDatabaseAnswer:
         """
         Streamlined, grounded database knowledgebase pipeline inspired by D:\\DB\\main.
@@ -1305,6 +1307,8 @@ class DatabaseKnowledgebaseService:
                             resolved_entities=resolved_entities,
                             selected_tables=[single_table],
                             execution_strategy=None,
+                            session_id=session_id,
+                            conversation_history=conversation_history,
                         )
                         return single_table, sub_ans
                     except Exception as sub_exc:
@@ -1587,13 +1591,37 @@ class DatabaseKnowledgebaseService:
             canonical_schema = DatabaseSchema(**snapshot.schema_data) if snapshot and snapshot.schema_data else None
 
             tenant_uuid = uuid.UUID(str(self.tenant_id)) if isinstance(self.tenant_id, (str, uuid.UUID)) else self.tenant_id
-            
+
+            from .chat_session_service import DBKBChatSessionService
+
+            if conversation_history is None and session_id is not None:
+                conversation_history = await DBKBChatSessionService.load_recent_conversation_history(
+                    db=self.db,
+                    kb_id=kb_id,
+                    session_id=session_id,
+                    tenant_id=tenant_uuid,
+                    user_id=self.user_id,
+                    max_turns=1,
+                )
+
+            followup_res = await DBKBChatSessionService.resolve_followup_with_last_turn(
+                user_query=user_query,
+                history=conversation_history,
+                dialect=effective_dialect,
+            )
+            effective_query = followup_res.effective_query or user_query
+            active_history = (
+                [followup_res.previous_turn]
+                if (followup_res.is_followup and followup_res.previous_turn)
+                else None
+            )
+
             # Fetch all schema docs or retrieve matching docs
             schema_docs = await SchemaDocRetriever.retrieve_schema_docs(
                 session=self.db,
                 tenant_id=tenant_uuid,
                 kb_id=kb_id,
-                user_query=user_query,
+                user_query=effective_query,
                 top_k=top_k_tables,
                 canonical_schema=canonical_schema,
             )
@@ -1674,12 +1702,18 @@ class DatabaseKnowledgebaseService:
                     resolved_table_alias_mappings,
                     resolved_column_alias_mappings,
                 ) = self._match_tables_and_aliases(
-                    user_query=user_query,
+                    user_query=effective_query,
                     all_known_tables=all_known_tables,
                     schema_doc_tables=[d.get("table_name", "") for d in schema_docs if d.get("table_name")],
                     db_table_aliases=db_table_aliases,
                     db_column_aliases=db_column_aliases,
                 )
+                if not explicit_table_found and followup_res.is_followup and followup_res.target_tables:
+                    explicit_table_found = True
+                    matched_alias_tables = list(followup_res.target_tables)
+                    logger.info(
+                        f"[DB_CHAT_MEMORY] Inheriting tables from previous turn SQL: {matched_alias_tables}"
+                    )
                 for _m in resolved_table_alias_mappings:
                     logger.info(f"[TABLE_ALIAS_MATCH] Query matched table alias '{_m['alias']}' -> table '{_m['table']}'")
                 for _m in resolved_column_alias_mappings:
@@ -1865,7 +1899,7 @@ class DatabaseKnowledgebaseService:
                 try:
                     retrieved_candidate_tables = [d.get("table_name") for d in schema_docs if d.get("table_name")]
                     res_outcome = await GroundedEntityResolver.resolve_entities_in_query(
-                        user_query=user_query,
+                        user_query=effective_query,
                         canonical_schema=canonical_schema,
                         conn_config=config,
                         kb_id=str(kb_id),
@@ -2062,7 +2096,7 @@ class DatabaseKnowledgebaseService:
             # CRITICAL: Tables explicitly named by the user in their query must NEVER be
             # dropped during the top-8 cap. Boost them to the highest priority (score 1.1)
             # so entity-resolution-boosted dimension tables cannot push them out.
-            q_lower_for_tbl_match = user_query.lower()
+            q_lower_for_tbl_match = effective_query.lower()
             for d in schema_docs:
                 d_tbl = d.get("table_name", "").lower()
                 if d_tbl and len(d_tbl) >= 4 and d_tbl in q_lower_for_tbl_match:
@@ -2089,9 +2123,9 @@ class DatabaseKnowledgebaseService:
             t_plan_start = time.perf_counter()
             from ..planning.intent_analyzer import QueryIntentAnalyzer
             from ..planning.schema_aware_rephraser import SchemaAwareQueryRephraser
-            intent_analysis = QueryIntentAnalyzer.analyze(user_query)
+            intent_analysis = QueryIntentAnalyzer.analyze(effective_query)
             schema_interpretation = SchemaAwareQueryRephraser.rephrase(
-                user_query=user_query,
+                user_query=effective_query,
                 retrieved_docs=schema_docs,
                 canonical_schema=canonical_schema,
                 resolved_entities=resolved_dimension_entities,
@@ -2208,12 +2242,13 @@ class DatabaseKnowledgebaseService:
             slot_extraction: Optional[QuerySlotExtractionResult] = None
             if use_llm:
                 slot_extraction = await DynamicQueryEnricher.extract_slots_and_enrich(
-                    user_query=user_query,
+                    user_query=effective_query,
                     schema_docs=docs_for_sql,
                     selected_tables=effective_selected_tables,
                     resolved_entities=resolved_dimension_entities,
                     table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
                     column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                    conversation_history=active_history,
                 )
 
             # Pre-SQL Column-Scoped Value Resolution (Hybrid LLM Slots + ILIKE/pg_trgm DB Verifier + KB Cache)
@@ -2277,7 +2312,7 @@ class DatabaseKnowledgebaseService:
                     try:
                         val_outcome = await resolve_column_values_with_disambiguation(
                             kb_id=kb_id,
-                            user_query=user_query,
+                            user_query=effective_query,
                             table_columns=_probe_table_cols,
                             dialect=effective_dialect,
                             query_fn=_readonly_probe_query,
@@ -2345,19 +2380,20 @@ class DatabaseKnowledgebaseService:
                 )
             elif use_llm:
                 enriched_user_query = await DynamicQueryEnricher.enrich_query(
-                    user_query=user_query,
+                    user_query=effective_query,
                     schema_docs=docs_for_sql,
                     selected_tables=effective_selected_tables,
                     resolved_entities=resolved_dimension_entities,
                     table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
                     column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                    conversation_history=active_history,
                 )
             else:
-                enriched_user_query = user_query
+                enriched_user_query = effective_query
 
             candidate_sql_raw = await GroundedSQLGenerator.generate_sql(
                 question=enriched_user_query,
-                original_question=user_query,
+                original_question=effective_query,
                 retrieved_docs=docs_for_sql,
                 resolved_entities=resolved_dimension_entities,
                 intent_analysis=intent_analysis,
@@ -2368,6 +2404,7 @@ class DatabaseKnowledgebaseService:
                 selected_tables=effective_selected_tables,
                 dialect=effective_dialect,
                 available_columns=target_column_names if target_column_names else None,
+                conversation_history=active_history,
             )
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
 
@@ -2873,7 +2910,7 @@ class DatabaseKnowledgebaseService:
             from ..answering.grounded_synthesizer import GroundedAnswerSynthesizer
 
             answer_text = await GroundedAnswerSynthesizer.synthesize_answer(
-                question=user_query,
+                question=effective_query,
                 sql=cand_sql.sanitized_sql,
                 result={
                     "columns": canonical_result.columns,
@@ -3108,6 +3145,8 @@ class DatabaseKnowledgebaseService:
         resolved_entities: Optional[list] = None,
         selected_tables: Optional[list] = None,
         execution_strategy: Optional[str] = None,
+        session_id: Optional[uuid.UUID] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
     ) -> GroundedDatabaseAnswer:
         """
         Complete end-to-end database knowledgebase querying pipeline with Phase 3A observability
@@ -3137,6 +3176,8 @@ class DatabaseKnowledgebaseService:
                 resolved_entities=resolved_entities,
                 selected_tables=selected_tables,
                 execution_strategy=execution_strategy,
+                session_id=session_id,
+                conversation_history=conversation_history,
             )
 
 

@@ -137,6 +137,16 @@ class DatabaseQueryApiRequest(BaseModel):
         alias="includeVisualization",
         description="Optional per-request override to enable/disable chart visualization generation",
     )
+    session_id: Optional[uuid.UUID] = Field(
+        default=None,
+        alias="sessionId",
+        description="Optional database chat session ID to inject recent conversation turns for follow-up queries",
+    )
+    conversation_history: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        alias="conversationHistory",
+        description="Optional explicit recent conversation turns for multi-turn follow-up resolution",
+    )
 
 
 

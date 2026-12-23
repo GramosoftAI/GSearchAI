@@ -284,6 +284,7 @@ class NewDBService:
         model: Optional[str] = None,
         resolved_entities: Optional[List[Dict[str, Any]]] = None,
         selected_tables: Optional[List[str]] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
     ) -> QueryResponse:
         """
         GROUNDED QUERY PIPELINE:
@@ -296,17 +297,39 @@ class NewDBService:
         """
         kb, config = await self.get_connection_config(kb_id)
 
-        # 1. Retrieve top-K table markdown docs from pgvector
+        # 1. Check 1-turn short memory (continue vs different topic) and retrieve schema docs
+        from app.modules.database_knowledgebase.services.chat_session_service import (
+            DBKBChatSessionService,
+        )
+
+        db_type_str = getattr(config.db_type, "value", str(config.db_type or "postgresql")).lower()
+        effective_dialect = "postgres" if "post" in db_type_str else db_type_str
+        followup_res = await DBKBChatSessionService.resolve_followup_with_last_turn(
+            user_query=user_query,
+            history=conversation_history,
+            dialect=effective_dialect,
+            model=model,
+        )
+        effective_query = followup_res.effective_query or user_query
+        active_history = (
+            [followup_res.previous_turn]
+            if (followup_res.is_followup and followup_res.previous_turn)
+            else None
+        )
+
         retrieved_docs = await TableDocRetriever.retrieve_relevant_docs(
             session=self.db,
             tenant_id=self.tenant_id,
             kb_id=kb_id,
-            user_query=user_query,
+            user_query=effective_query,
             top_k=top_k,
         )
 
-        if selected_tables:
-            sel_set = {t.split(".")[-1].strip().lower() for t in selected_tables if t and t.strip()}
+        effective_selected_tables = selected_tables or (
+            followup_res.target_tables if (followup_res.is_followup and followup_res.target_tables) else None
+        )
+        if effective_selected_tables:
+            sel_set = {t.split(".")[-1].strip().lower() for t in effective_selected_tables if t and t.strip()}
             if sel_set:
                 matched_docs = [
                     d for d in (retrieved_docs or [])
@@ -396,7 +419,7 @@ class NewDBService:
         if not resolved_users_list:
             try:
                 users = await EntityResolver.get_all_users(config)
-                resolution_res = EntityResolver.resolve_all_user_entities(user_query, users)
+                resolution_res = EntityResolver.resolve_all_user_entities(effective_query, users)
                 ambiguous = resolution_res.get("ambiguous_entities", [])
                 if ambiguous:
                     first_amb = ambiguous[0]
@@ -458,7 +481,7 @@ class NewDBService:
 
                 val_outcome = await resolve_column_values_with_disambiguation(
                     kb_id=kb_id,
-                    user_query=user_query,
+                    user_query=effective_query,
                     table_columns=probe_table_cols,
                     dialect=db_type_str,
                     query_fn=_newdb_probe_query,
@@ -494,10 +517,11 @@ class NewDBService:
 
         # 3. Grounded SQL Generation
         generated_sql_raw = await SQLGenerator.generate_sql(
-            question=user_query,
+            question=effective_query,
             retrieved_docs=retrieved_docs,
             resolved_users=resolved_users_list,
             resolved_column_values=resolved_col_values if resolved_col_values else None,
+            conversation_history=active_history,
             model=model,
         )
 
@@ -519,7 +543,7 @@ class NewDBService:
 
         # 6. Natural Language Answer Synthesis
         answer_text = await AnswerSynthesizer.synthesize(
-            question=user_query,
+            question=effective_query,
             sql=validated_sql,
             rows=rows,
             columns=columns,

@@ -21,6 +21,7 @@ from .structured_sync import (
     DBStructuredRecord,
 )
 from .duckdb_table import DBDuckDBTable
+from .chat_history import DBKBChatSession, DBKBChatMessage
 
 __all__ = [
     "DatabaseKnowledgebase",
@@ -42,5 +43,7 @@ __all__ = [
     "DBReconcileStage",
     "DBStructuredRecord",
     "DBDuckDBTable",
+    "DBKBChatSession",
+    "DBKBChatMessage",
 ]
 
