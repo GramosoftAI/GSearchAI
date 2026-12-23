@@ -10,15 +10,50 @@ SECURITY RULES:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Tuple
+import math
+from types import MappingProxyType
+from typing import Any, FrozenSet, List, Literal, Optional, Tuple
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from app.modules.privacy_gateway.schemas import PrivacyRequestContext, TrustedOutputReceipt
 
 from .context import validate_model_id, validate_provider_id
+from .exceptions import ProviderConfigurationError
+from .immutability import freeze_json_value, thaw_json_value
+
+ALLOWED_TASK_LABELS: FrozenSet[str] = frozenset(
+    {
+        "chat",
+        "conversation",
+        "query_rewrite",
+        "summarize",
+        "extract",
+        "rag_answer",
+        "graph_rag",
+        "sql_generation",
+        "nl_to_sql",
+        "rerank",
+        "embedding",
+        "vision_ocr",
+        "classification",
+        "routing",
+        "synthesis",
+        "draft",
+        "title_generation",
+        "follow_up",
+        "evaluation",
+        "memory_extract",
+        "general",
+        "unit_test",
+    }
+)
+
+MAX_STOP_SEQUENCES = 64
+MAX_STOP_SEQUENCE_LENGTH = 512
 
 
 class AIOperationType(str, Enum):
@@ -42,9 +77,9 @@ class ProvenanceStatus(str, Enum):
 
 
 class ProviderRequestOptions(BaseModel):
-    """Explicit, validated provider/model inference options (no unvalidated arbitrary objects)."""
+    """Explicit, validated, deeply immutable provider/model inference options."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     temperature: Optional[float] = Field(None, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(None, ge=1, le=262_144)
@@ -52,32 +87,77 @@ class ProviderRequestOptions(BaseModel):
     presence_penalty: Optional[float] = Field(None, ge=-2.0, le=2.0)
     frequency_penalty: Optional[float] = Field(None, ge=-2.0, le=2.0)
     seed: Optional[int] = None
-    stop: Optional[Tuple[str, ...]] = None
+    stop: Optional[Tuple[str, ...]] = Field(default=None, repr=False)
     enable_thinking: Optional[bool] = False
     reasoning_effort: Optional[Literal["none", "low", "medium", "high"]] = "none"
     response_format_type: Optional[Literal["text", "json_object", "json_schema"]] = None
-    json_schema: Optional[Dict[str, Any]] = Field(default=None, repr=False)
+    json_schema: Optional[MappingProxyType] = Field(default=None, repr=False)
     strip_think_tags: bool = True
-    task_label: Optional[str] = None
+    task_label: Optional[str] = Field(default=None, repr=False)
     fallback_models: Tuple[str, ...] = ()
+
+    @field_validator("temperature", "top_p", "presence_penalty", "frequency_penalty")
+    @classmethod
+    def _reject_non_finite_float(cls, value: Optional[float]) -> Optional[float]:
+        if value is not None and not math.isfinite(value):
+            raise ValueError("Option float values must be finite.")
+        return value
+
+    @field_validator("stop", mode="before")
+    @classmethod
+    def _validate_and_freeze_stop(cls, value: Any) -> Optional[Tuple[str, ...]]:
+        if value is None:
+            return None
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("stop must be a list or tuple of strings.")
+        if len(value) > MAX_STOP_SEQUENCES:
+            raise ValueError(f"stop cannot contain more than {MAX_STOP_SEQUENCES} sequences.")
+        items: list[str] = []
+        for entry in value:
+            if not isinstance(entry, str):
+                raise ValueError("Every stop sequence must be a string.")
+            if len(entry) > MAX_STOP_SEQUENCE_LENGTH:
+                raise ValueError(f"Each stop sequence must be at most {MAX_STOP_SEQUENCE_LENGTH} characters.")
+            items.append(entry)
+        return tuple(items)
+
+    @field_validator("task_label")
+    @classmethod
+    def _validate_task_label(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str) or value not in ALLOWED_TASK_LABELS:
+            raise ProviderConfigurationError(
+                "task_label is not in the explicit allowlist of non-sensitive metadata tokens."
+            )
+        return value
 
     @field_validator("fallback_models")
     @classmethod
     def _validate_fallbacks(cls, values: Tuple[str, ...]) -> Tuple[str, ...]:
         return tuple(validate_model_id(v) for v in values)
 
-    @field_validator("json_schema")
+    @field_validator("json_schema", mode="before")
     @classmethod
-    def _guard_json_schema_size(cls, value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-        if value is not None and not isinstance(value, dict):
+    def _freeze_json_schema(cls, value: Any) -> Optional[MappingProxyType]:
+        if value is None:
+            return None
+        if not isinstance(value, Mapping):
             raise ValueError("json_schema must be a JSON object mapping.")
-        return value
+        return freeze_json_value(value)
+
+    @field_serializer("json_schema")
+    def _serialize_json_schema(self, value: Optional[MappingProxyType]) -> Optional[dict[str, Any]]:
+        if value is None:
+            return None
+        return thaw_json_value(value)
 
     def __repr__(self) -> str:
         return (
             f"ProviderRequestOptions(temperature={self.temperature!r}, max_tokens={self.max_tokens!r}, "
             f"enable_thinking={self.enable_thinking!r}, response_format_type={self.response_format_type!r}, "
-            f"fallback_count={len(self.fallback_models)})"
+            f"has_json_schema={self.json_schema is not None}, stop_count={len(self.stop) if self.stop else 0}, "
+            f"task_label={self.task_label!r}, fallback_count={len(self.fallback_models)})"
         )
 
     def __str__(self) -> str:
@@ -87,13 +167,20 @@ class ProviderRequestOptions(BaseModel):
 class ProviderTargetConfig(BaseModel):
     """Validated target provider, model, timeout, and retry configuration."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     provider_id: str
     model_id: str
     timeout_seconds: float = Field(60.0, gt=0.0, le=600.0)
     max_retries: int = Field(2, ge=0, le=5)
     options: ProviderRequestOptions = Field(default_factory=ProviderRequestOptions)
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _check_timeout_finite(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("timeout_seconds must be finite.")
+        return value
 
     @field_validator("provider_id")
     @classmethod
@@ -107,14 +194,14 @@ class ProviderTargetConfig(BaseModel):
 
 
 class ChatMessage(BaseModel):
-    """Provider-neutral chat message suppressing raw content from repr()/str()."""
+    """Provider-neutral chat message suppressing raw content, name, and tool_call_id from repr()/str()."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     role: Literal["system", "developer", "user", "assistant", "tool"]
     content: str = Field(..., repr=False)
-    name: Optional[str] = None
-    tool_call_id: Optional[str] = None
+    name: Optional[str] = Field(default=None, repr=False)
+    tool_call_id: Optional[str] = Field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return f"ChatMessage(role={self.role!r}, content_length={len(self.content)})"
@@ -292,11 +379,41 @@ class RerankRequest(_BaseGatewayRequest):
         return self.__repr__()
 
 
+class EgressAttestation(BaseModel):
+    """Gateway-issued HMAC attestation proving a payload exited `PrivacyGatewayEgressEnforcer`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[2] = 2
+    gateway_instance_id: str = Field(..., min_length=1, max_length=128)
+    attestation_id: str = Field(..., min_length=1, max_length=128)
+    request_id: str = Field(..., min_length=1, max_length=128)
+    operation: AIOperationType
+    provider_id: str
+    model_id: str
+    effective_request_sha256: str = Field(..., min_length=64, max_length=64)
+    issued_at: datetime
+    expires_at: datetime
+    signature: str = Field(..., min_length=64, max_length=64, repr=False)
+
+    def __repr__(self) -> str:
+        return (
+            f"EgressAttestation(v={self.version}, attestation_id={self.attestation_id!r}, "
+            f"request_id={self.request_id!r}, operation={self.operation.value!r}, "
+            f"sha256={self.effective_request_sha256[:12]})"
+        )
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
 class VisionOCRRequest(_BaseGatewayRequest):
     """Standardized request for vision/OCR model inference on document images.
 
-    Fail-closed rule: raw image bytes MUST NOT leave GSearchAI unless
-    `allow_external_image_transmission=True` is explicitly set per approved policy.
+    Fail-closed rule: `allow_external_image_transmission=True` is ONLY a caller request flag
+    and MUST NOT independently authorize raw image egress. External image transmission ALWAYS
+    requires an explicit, unexpired, HMAC-verified `ImageTransmissionAuthorization` from the
+    Privacy Gateway policy/approval layer.
     """
 
     image_bytes: bytes = Field(..., min_length=1, repr=False)
@@ -306,6 +423,13 @@ class VisionOCRRequest(_BaseGatewayRequest):
         repr=False,
     )
     allow_external_image_transmission: bool = False
+
+    @field_validator("image_bytes", mode="before")
+    @classmethod
+    def _coerce_immutable_bytes(cls, value: Any) -> bytes:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return bytes(value)
+        raise ValueError("image_bytes must be raw bytes.")
 
     def __repr__(self) -> str:
         return (
@@ -326,7 +450,7 @@ class VisionOCRRequest(_BaseGatewayRequest):
 class _BaseSanitizedPayload(BaseModel):
     """Immutable sanitized egress envelope emitted strictly by PrivacyGatewayEgressEnforcer."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
     request_id: str
     tenant_id: str
@@ -339,6 +463,7 @@ class _BaseSanitizedPayload(BaseModel):
     target: ProviderTargetConfig
     sanitized_request_sha256: str
     egress_summary: EgressSanitizationSummary
+    egress_attestation: EgressAttestation = Field(..., repr=False)
 
 
 class SanitizedTextGenerationPayload(_BaseSanitizedPayload):
@@ -411,17 +536,28 @@ class SanitizedRerankPayload(_BaseSanitizedPayload):
 
 
 class SanitizedVisionOCRPayload(_BaseSanitizedPayload):
-    """Sanitized OCR instruction and explicitly approved image bytes for vision adapters."""
+    """Sanitized OCR instruction and policy-authorized image bytes for vision adapters."""
 
     image_bytes: bytes = Field(..., repr=False)
     mime_type: Literal["image/png", "image/jpeg", "image/webp", "image/tiff"]
     instruction: str = Field(..., repr=False)
+    image_sha256: str = Field(..., min_length=64, max_length=64)
+    image_authorization_id: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("image_bytes", mode="before")
+    @classmethod
+    def _coerce_immutable_bytes(cls, value: Any) -> bytes:
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return bytes(value)
+        raise ValueError("image_bytes must be raw bytes.")
 
     def __repr__(self) -> str:
         return (
             f"SanitizedVisionOCRPayload(request_id={self.request_id!r}, "
             f"provider_id={self.target.provider_id!r}, mime_type={self.mime_type!r}, "
-            f"image_size_bytes={len(self.image_bytes)}, sha256={self.sanitized_request_sha256[:12]})"
+            f"image_size_bytes={len(self.image_bytes)}, "
+            f"image_authorization_id={self.image_authorization_id!r}, "
+            f"sha256={self.sanitized_request_sha256[:12]})"
         )
 
     def __str__(self) -> str:

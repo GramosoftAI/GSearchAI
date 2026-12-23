@@ -1,7 +1,10 @@
 """Public exports for the Universal AI Provider Abstraction & Egress Contract (Stage 3.1).
 
-NOTE: No receipt-signing capability is exported from this package. Receipt issuance remains
-an internal provider-adapter capability reserved for Stages 3.2+.
+NOTE:
+- No receipt-signing capability is exported from this package. Receipt issuance remains
+  an internal provider-adapter capability reserved for Stages 3.2+.
+- Internal dispatch capabilities (`_GATEWAY_DISPATCH_CAPABILITY`) and image authorization
+  signing helpers (`sign_image_transmission_authorization`) are intentionally NOT exported here.
 """
 
 from .adapter import ProviderAdapter
@@ -14,6 +17,7 @@ from .context import (
     validate_provider_id,
 )
 from .contracts import (
+    ALLOWED_TASK_LABELS,
     AIOperationType,
     AdapterEmbeddingResult,
     AdapterRerankResult,
@@ -21,6 +25,7 @@ from .contracts import (
     AdapterTextResult,
     AdapterVisionOCRResult,
     ChatMessage,
+    EgressAttestation,
     EgressSanitizationSummary,
     EmbeddingRequest,
     EmbeddingResponse,
@@ -58,6 +63,19 @@ from .exceptions import (
     ProviderOperationNotSupportedError,
     ProvenanceValidationError,
 )
+from .image_auth import (
+    IMAGE_POLICY_DECISION_SOURCE,
+    IMAGE_TRANSMISSION_ACTION,
+    ImageTransmissionAuthorization,
+    ImageTransmissionAuthorizationRequest,
+    ImageTransmissionAuthorizer,
+)
+from .immutability import (
+    compute_effective_request_digest,
+    compute_payload_digest,
+    freeze_json_value,
+    thaw_json_value,
+)
 from .provenance import PROVENANCE_PRODUCTION_READY, validate_receipt_bindings
 from .registry import ProviderRegistry
 from .telemetry import ALLOWED_GATEWAY_LOG_FIELDS, log_gateway_event, sanitize_log_fields
@@ -66,12 +84,14 @@ __all__ = [
     "AIGatewayError",
     "AIOperationType",
     "ALLOWED_GATEWAY_LOG_FIELDS",
+    "ALLOWED_TASK_LABELS",
     "AdapterEmbeddingResult",
     "AdapterRerankResult",
     "AdapterStreamChunk",
     "AdapterTextResult",
     "AdapterVisionOCRResult",
     "ChatMessage",
+    "EgressAttestation",
     "EgressContextValidationError",
     "EgressEnforcementError",
     "EgressSanitizationSummary",
@@ -79,6 +99,11 @@ __all__ = [
     "EmbeddingResponse",
     "FORBIDDEN_PROVIDER_IDS",
     "GenerationWithUsageResponse",
+    "IMAGE_POLICY_DECISION_SOURCE",
+    "IMAGE_TRANSMISSION_ACTION",
+    "ImageTransmissionAuthorization",
+    "ImageTransmissionAuthorizationRequest",
+    "ImageTransmissionAuthorizer",
     "OutputProvenanceRecord",
     "PROVENANCE_PRODUCTION_READY",
     "PrivacyGatewayEgressEnforcer",
@@ -111,8 +136,12 @@ __all__ = [
     "UsageMetadata",
     "VisionOCRRequest",
     "VisionOCRResponse",
+    "compute_effective_request_digest",
+    "compute_payload_digest",
+    "freeze_json_value",
     "log_gateway_event",
     "sanitize_log_fields",
+    "thaw_json_value",
     "validate_egress_context",
     "validate_model_id",
     "validate_provider_id",

@@ -3,10 +3,11 @@
 Establishes the single standardized outbound AI boundary across:
 - Text generation
 - Generation with guaranteed usage metadata
-- Streaming generation (sanitized before stream opens, incremental SHA-256, safe cancel)
+- Streaming generation (sanitized before stream opens, strict completion state machine,
+  incremental SHA-256, guaranteed `aclose()` on all termination paths, safe cancel/timeout)
 - Embedding generation
 - Document reranking
-- Vision/OCR model inference
+- Vision/OCR model inference (policy-bound `ImageTransmissionAuthorization` required)
 
 Zero direct SDK fallbacks, zero raw prompt/response logging, zero premature receipts.
 """
@@ -16,14 +17,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
-from typing import Any, AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional, Tuple
 
 from app.modules.privacy_gateway.service import PrivacyGateway
 
 from .context import validate_egress_context
 from .contracts import (
     AIOperationType,
+    AdapterStreamChunk,
     EmbeddingRequest,
     EmbeddingResponse,
     GenerationWithUsageResponse,
@@ -44,13 +47,16 @@ from .exceptions import (
     ProviderExecutionError,
     ProviderIdentityMismatchError,
 )
+from .image_auth import ImageTransmissionAuthorizer
 from .provenance import (
     PROVENANCE_PRODUCTION_READY,
     build_pre_adapter_provenance,
     compute_content_sha256,
 )
-from .registry import ProviderRegistry
+from .registry import _GATEWAY_DISPATCH_CAPABILITY, ProviderRegistry
 from .telemetry import log_gateway_event
+
+_SAFE_FINISH_REASON_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 def _verify_response_identity(
@@ -122,9 +128,28 @@ class UniversalAIGatewayClient:
         *,
         privacy_gateway: PrivacyGateway,
         registry: ProviderRegistry,
+        image_authorizer: Optional[ImageTransmissionAuthorizer] = None,
+        image_auth_key: Optional[bytes] = None,
+        attestation_ttl_seconds: int = 60,
     ) -> None:
-        self.egress = PrivacyGatewayEgressEnforcer(privacy_gateway)
-        self.registry = registry
+        self._egress = PrivacyGatewayEgressEnforcer(
+            privacy_gateway,
+            image_authorizer=image_authorizer,
+            image_auth_key=image_auth_key,
+            attestation_ttl_seconds=attestation_ttl_seconds,
+        )
+        self._registry = registry
+        self._registry._bind_to_gateway(
+            self._egress._verify_and_consume_dispatch,
+            gateway_instance_id=self._egress.instance_id,
+        )
+
+    @property
+    def egress(self) -> PrivacyGatewayEgressEnforcer:
+        return self._egress
+
+    def registered_providers(self) -> Tuple[str, ...]:
+        return self._registry.registered_providers()
 
     async def generate_text(
         self,
@@ -134,12 +159,18 @@ class UniversalAIGatewayClient:
     ) -> TextGenerationResponse:
         op = AIOperationType.TEXT_GENERATION
         ctx = validate_egress_context(request.context, operation=op.value)
-        adapter = self.registry.resolve(request.target.provider_id, op, request_id=ctx.request_id)
-        sanitized = await self.egress.sanitize_text_request(request, operation=op, db=db)
+        adapter = self._registry._resolve_for_gateway(
+            request.target.provider_id,
+            op,
+            _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
+            request_id=ctx.request_id,
+        )
+        sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db)
 
         t0 = time.perf_counter()
         try:
-            raw_result = await adapter.generate_text(sanitized)
+            with self._egress._authorize_dispatch(sanitized):
+                raw_result = await adapter.generate_text(sanitized)
         except AIGatewayError:
             raise
         except (asyncio.CancelledError, TimeoutError):
@@ -217,12 +248,18 @@ class UniversalAIGatewayClient:
     ) -> GenerationWithUsageResponse:
         op = AIOperationType.TEXT_GENERATION_WITH_USAGE
         ctx = validate_egress_context(request.context, operation=op.value)
-        adapter = self.registry.resolve(request.target.provider_id, op, request_id=ctx.request_id)
-        sanitized = await self.egress.sanitize_text_request(request, operation=op, db=db)
+        adapter = self._registry._resolve_for_gateway(
+            request.target.provider_id,
+            op,
+            _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
+            request_id=ctx.request_id,
+        )
+        sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db)
 
         t0 = time.perf_counter()
         try:
-            raw_result = await adapter.generate_with_usage(sanitized)
+            with self._egress._authorize_dispatch(sanitized):
+                raw_result = await adapter.generate_with_usage(sanitized)
         except AIGatewayError:
             raise
         except (asyncio.CancelledError, TimeoutError):
@@ -306,146 +343,256 @@ class UniversalAIGatewayClient:
         *,
         db: Optional[Any] = None,
     ) -> AsyncIterator[StreamEvent]:
-        """Sanitize complete outbound request BEFORE opening stream; preserve cancel & errors."""
+        """Sanitize complete outbound request BEFORE opening stream; enforce strict completion."""
         op = AIOperationType.STREAM_GENERATION
         ctx = validate_egress_context(request.context, operation=op.value)
-        adapter = self.registry.resolve(request.target.provider_id, op, request_id=ctx.request_id)
-        sanitized = await self.egress.sanitize_stream_request(request, db=db)
+        adapter = self._registry._resolve_for_gateway(
+            request.target.provider_id,
+            op,
+            _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
+            request_id=ctx.request_id,
+        )
+        sanitized = await self._egress.sanitize_stream_request(request, db=db)
 
         stream_hasher = hashlib.sha256()
         last_meta: Optional[ProviderResponseMetadata] = None
         last_usage = None
-        last_finish_reason: Optional[str] = None
+        final_finish_reason: Optional[str] = None
+        saw_usage = False
         completed = False
         cancelled = False
+        failed = False
         t0 = time.perf_counter()
+        inner_stream: Optional[AsyncIterator[AdapterStreamChunk]] = None
 
-        inner_stream = adapter.stream_text(sanitized)
-        try:
-            async for chunk in inner_stream:
-                if chunk.metadata is not None:
-                    _verify_response_identity(
-                        chunk.metadata,
-                        target=request.target,
-                        operation=op,
-                        request_id=ctx.request_id,
-                    )
-                    last_meta = chunk.metadata
-                if chunk.usage is not None:
-                    last_usage = chunk.usage
-                if chunk.finish_reason is not None:
-                    last_finish_reason = chunk.finish_reason
+        with self._egress._authorize_dispatch(sanitized):
+            try:
+                inner_stream = adapter.stream_text(sanitized)
+                async for chunk in inner_stream:
+                    if not isinstance(chunk, AdapterStreamChunk):
+                        raise ProviderExecutionError(
+                            "Provider stream emitted a malformed chunk object.",
+                            request_id=ctx.request_id,
+                            provider_id=request.target.provider_id,
+                            model_id=request.target.model_id,
+                            operation=op.value,
+                        )
+                    if completed:
+                        msg = (
+                            "Provider stream emitted duplicate completion event."
+                            if chunk.kind == "complete"
+                            else "Provider stream emitted event after completion."
+                        )
+                        raise ProviderExecutionError(
+                            msg,
+                            request_id=ctx.request_id,
+                            provider_id=request.target.provider_id,
+                            model_id=request.target.model_id,
+                            operation=op.value,
+                        )
 
-                if chunk.kind == "delta":
-                    if chunk.text_delta:
-                        stream_hasher.update(chunk.text_delta.encode("utf-8"))
-                    yield StreamEvent(
+                    if chunk.metadata is not None:
+                        _verify_response_identity(
+                            chunk.metadata,
+                            target=request.target,
+                            operation=op,
+                            request_id=ctx.request_id,
+                        )
+                        last_meta = chunk.metadata
+
+                    if chunk.kind == "delta":
+                        if saw_usage:
+                            raise ProviderExecutionError(
+                                "Provider stream emitted delta after usage event.",
+                                request_id=ctx.request_id,
+                                provider_id=request.target.provider_id,
+                                model_id=request.target.model_id,
+                                operation=op.value,
+                            )
+                        if chunk.usage is not None or chunk.finish_reason is not None:
+                            raise ProviderExecutionError(
+                                "Provider stream delta event cannot carry usage or finish_reason.",
+                                request_id=ctx.request_id,
+                                provider_id=request.target.provider_id,
+                                model_id=request.target.model_id,
+                                operation=op.value,
+                            )
+                        if chunk.text_delta:
+                            stream_hasher.update(chunk.text_delta.encode("utf-8"))
+                        yield StreamEvent(
+                            request_id=ctx.request_id,
+                            kind="delta",
+                            text_delta=chunk.text_delta,
+                            metadata=chunk.metadata,
+                        )
+                    elif chunk.kind == "usage":
+                        if chunk.usage is None or chunk.text_delta != "" or chunk.finish_reason is not None:
+                            raise ProviderExecutionError(
+                                "Provider stream emitted malformed usage event.",
+                                request_id=ctx.request_id,
+                                provider_id=request.target.provider_id,
+                                model_id=request.target.model_id,
+                                operation=op.value,
+                            )
+                        saw_usage = True
+                        last_usage = chunk.usage
+                        yield StreamEvent(
+                            request_id=ctx.request_id,
+                            kind="usage",
+                            usage=chunk.usage,
+                            metadata=chunk.metadata,
+                        )
+                    elif chunk.kind == "complete":
+                        if chunk.text_delta != "":
+                            raise ProviderExecutionError(
+                                "Provider stream completion event cannot carry text_delta.",
+                                request_id=ctx.request_id,
+                                provider_id=request.target.provider_id,
+                                model_id=request.target.model_id,
+                                operation=op.value,
+                            )
+                        if chunk.metadata is None:
+                            raise ProviderExecutionError(
+                                "Provider stream completion event requires verified metadata.",
+                                request_id=ctx.request_id,
+                                provider_id=request.target.provider_id,
+                                model_id=request.target.model_id,
+                                operation=op.value,
+                            )
+                        if (
+                            not isinstance(chunk.finish_reason, str)
+                            or not _SAFE_FINISH_REASON_RE.fullmatch(chunk.finish_reason.strip())
+                        ):
+                            raise ProviderExecutionError(
+                                "Provider stream completion event requires a valid finish_reason token.",
+                                request_id=ctx.request_id,
+                                provider_id=request.target.provider_id,
+                                model_id=request.target.model_id,
+                                operation=op.value,
+                            )
+                        if chunk.usage is not None:
+                            last_usage = chunk.usage
+                        completed = True
+                        final_finish_reason = chunk.finish_reason.strip()
+                        provenance = build_pre_adapter_provenance(
+                            sanitized_request_sha256=sanitized.sanitized_request_sha256,
+                            response_content_sha256=stream_hasher.hexdigest(),
+                            metadata=chunk.metadata,
+                        )
+                        yield StreamEvent(
+                            request_id=ctx.request_id,
+                            kind="complete",
+                            usage=last_usage,
+                            metadata=chunk.metadata,
+                            finish_reason=final_finish_reason,
+                            egress=sanitized.egress_summary,
+                            provenance=provenance,
+                        )
+                    else:
+                        raise ProviderExecutionError(
+                            "Provider stream emitted unknown event kind.",
+                            request_id=ctx.request_id,
+                            provider_id=request.target.provider_id,
+                            model_id=request.target.model_id,
+                            operation=op.value,
+                        )
+
+                if not completed:
+                    failed = True
+                    log_gateway_event(
+                        "stream_incomplete",
+                        level=logging.ERROR,
                         request_id=ctx.request_id,
-                        kind="delta",
-                        text_delta=chunk.text_delta,
-                        metadata=chunk.metadata,
-                    )
-                elif chunk.kind == "usage":
-                    yield StreamEvent(
-                        request_id=ctx.request_id,
-                        kind="usage",
-                        usage=chunk.usage,
-                        metadata=chunk.metadata,
-                    )
-                elif chunk.kind == "complete":
-                    completed = True
-                    final_meta = last_meta or ProviderResponseMetadata(
                         provider_id=request.target.provider_id,
                         model_id=request.target.model_id,
-                        operation=op,
-                        finish_reason=last_finish_reason,
-                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        operation=op.value,
+                        error_code="provider_execution_error",
+                        stream_completed=False,
+                        outcome="error",
                     )
-                    provenance = build_pre_adapter_provenance(
-                        sanitized_request_sha256=sanitized.sanitized_request_sha256,
-                        response_content_sha256=stream_hasher.hexdigest(),
-                        metadata=final_meta,
-                    )
-                    yield StreamEvent(
+                    raise ProviderExecutionError(
+                        "Provider stream ended prematurely without a valid completion event.",
                         request_id=ctx.request_id,
-                        kind="complete",
-                        usage=last_usage,
-                        metadata=final_meta,
-                        finish_reason=last_finish_reason,
-                        egress=sanitized.egress_summary,
-                        provenance=provenance,
+                        provider_id=request.target.provider_id,
+                        model_id=request.target.model_id,
+                        operation=op.value,
                     )
-        except asyncio.CancelledError:
-            cancelled = True
-            log_gateway_event(
-                "stream_cancelled",
-                level=logging.INFO,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                stream_cancelled=True,
-                stream_completed=False,
-                outcome="cancelled",
-            )
-            raise
-        except TimeoutError:
-            log_gateway_event(
-                "stream_timeout",
-                level=logging.WARNING,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                stream_completed=False,
-                outcome="timeout",
-            )
-            raise
-        except AIGatewayError:
-            raise
-        except Exception as exc:
-            wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
-            log_gateway_event(
-                "stream_error",
-                level=logging.ERROR,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                error_code=wrapped.code,
-                error_type=wrapped.upstream_error_type,
-                status_code=wrapped.status_code,
-                retryable=wrapped.retryable,
-                stream_completed=False,
-                outcome="error",
-            )
-            raise wrapped from None
-        finally:
-            aclose = getattr(inner_stream, "aclose", None)
-            if callable(aclose):
-                try:
-                    await aclose()
-                except Exception:
-                    pass
-            if completed and not cancelled:
+            except asyncio.CancelledError:
+                cancelled = True
                 log_gateway_event(
-                    "stream_completed",
+                    "stream_cancelled",
+                    level=logging.INFO,
                     request_id=ctx.request_id,
-                    tenant_id=ctx.tenant_id,
-                    user_id=ctx.user_id,
-                    session_id=ctx.session_id,
-                    agent_id=ctx.agent_id,
-                    provider_id=(last_meta.provider_id if last_meta else request.target.provider_id),
-                    model_id=(last_meta.model_id if last_meta else request.target.model_id),
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
                     operation=op.value,
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
-                    egress_latency_ms=sanitized.egress_summary.egress_latency_ms,
-                    stream_completed=True,
-                    stream_cancelled=False,
-                    provenance_status="unavailable_pre_adapter",
-                    production_ready=PROVENANCE_PRODUCTION_READY,
-                    outcome="ok",
+                    stream_cancelled=True,
+                    stream_completed=False,
+                    outcome="cancelled",
                 )
+                raise
+            except TimeoutError:
+                failed = True
+                log_gateway_event(
+                    "stream_timeout",
+                    level=logging.WARNING,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    stream_completed=False,
+                    outcome="timeout",
+                )
+                raise
+            except AIGatewayError:
+                failed = True
+                raise
+            except Exception as exc:
+                failed = True
+                wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
+                log_gateway_event(
+                    "stream_error",
+                    level=logging.ERROR,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    error_code=wrapped.code,
+                    error_type=wrapped.upstream_error_type,
+                    status_code=wrapped.status_code,
+                    retryable=wrapped.retryable,
+                    stream_completed=False,
+                    outcome="error",
+                )
+                raise wrapped from None
+            finally:
+                if inner_stream is not None:
+                    aclose = getattr(inner_stream, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            await aclose()
+                        except Exception:
+                            pass
+                if completed and not failed and not cancelled:
+                    log_gateway_event(
+                        "stream_completed",
+                        request_id=ctx.request_id,
+                        tenant_id=ctx.tenant_id,
+                        user_id=ctx.user_id,
+                        session_id=ctx.session_id,
+                        agent_id=ctx.agent_id,
+                        provider_id=(last_meta.provider_id if last_meta else request.target.provider_id),
+                        model_id=(last_meta.model_id if last_meta else request.target.model_id),
+                        operation=op.value,
+                        finish_reason=final_finish_reason,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        egress_latency_ms=sanitized.egress_summary.egress_latency_ms,
+                        stream_completed=True,
+                        stream_cancelled=False,
+                        provenance_status="unavailable_pre_adapter",
+                        production_ready=PROVENANCE_PRODUCTION_READY,
+                        outcome="ok",
+                    )
 
     async def generate_embeddings(
         self,
@@ -455,11 +602,17 @@ class UniversalAIGatewayClient:
     ) -> EmbeddingResponse:
         op = AIOperationType.EMBEDDING
         ctx = validate_egress_context(request.context, operation=op.value)
-        adapter = self.registry.resolve(request.target.provider_id, op, request_id=ctx.request_id)
-        sanitized = await self.egress.sanitize_embedding_request(request, db=db)
+        adapter = self._registry._resolve_for_gateway(
+            request.target.provider_id,
+            op,
+            _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
+            request_id=ctx.request_id,
+        )
+        sanitized = await self._egress.sanitize_embedding_request(request, db=db)
 
         try:
-            raw_result = await adapter.generate_embeddings(sanitized)
+            with self._egress._authorize_dispatch(sanitized):
+                raw_result = await adapter.generate_embeddings(sanitized)
         except AIGatewayError:
             raise
         except (asyncio.CancelledError, TimeoutError):
@@ -537,11 +690,17 @@ class UniversalAIGatewayClient:
     ) -> RerankResponse:
         op = AIOperationType.RERANKING
         ctx = validate_egress_context(request.context, operation=op.value)
-        adapter = self.registry.resolve(request.target.provider_id, op, request_id=ctx.request_id)
-        sanitized = await self.egress.sanitize_rerank_request(request, db=db)
+        adapter = self._registry._resolve_for_gateway(
+            request.target.provider_id,
+            op,
+            _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
+            request_id=ctx.request_id,
+        )
+        sanitized = await self._egress.sanitize_rerank_request(request, db=db)
 
         try:
-            raw_result = await adapter.rerank_documents(sanitized)
+            with self._egress._authorize_dispatch(sanitized):
+                raw_result = await adapter.rerank_documents(sanitized)
         except AIGatewayError:
             raise
         except (asyncio.CancelledError, TimeoutError):
@@ -611,11 +770,17 @@ class UniversalAIGatewayClient:
     ) -> VisionOCRResponse:
         op = AIOperationType.VISION_OCR
         ctx = validate_egress_context(request.context, operation=op.value)
-        adapter = self.registry.resolve(request.target.provider_id, op, request_id=ctx.request_id)
-        sanitized = await self.egress.sanitize_vision_ocr_request(request, db=db)
+        adapter = self._registry._resolve_for_gateway(
+            request.target.provider_id,
+            op,
+            _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
+            request_id=ctx.request_id,
+        )
+        sanitized = await self._egress.sanitize_vision_ocr_request(request, db=db)
 
         try:
-            raw_result = await adapter.extract_vision_ocr(sanitized)
+            with self._egress._authorize_dispatch(sanitized):
+                raw_result = await adapter.extract_vision_ocr(sanitized)
         except AIGatewayError:
             raise
         except (asyncio.CancelledError, TimeoutError):
