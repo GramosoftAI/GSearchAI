@@ -5,8 +5,8 @@ SECURITY RULES:
   flag and MUST NEVER independently authorize raw image bytes to leave GSearchAI.
 - Every external image transmission MUST be backed by a valid, unexpired, HMAC-verified
   `ImageTransmissionAuthorization` emitted by the Privacy Gateway policy/approval layer and
-  bound to tenant, user, session, agent, request, provider, model, operation, purpose, action,
-  and image SHA-256.
+  bound to tenant, user, session, agent, request, provider, model, operation, purpose,
+  source_module, action, mime_type, image_size_bytes, and image SHA-256.
 - Default-deny when the authorizer or signing key is absent, invalid, expired, or mismatched.
 - NOTE: `sign_image_transmission_authorization` is intentionally NOT exported from
   `app.core.llm.gateway.__init__`. In-process Python conventions are defense-in-depth, not
@@ -80,7 +80,10 @@ class ImageTransmissionAuthorization(BaseModel):
     model_id: str
     operation: str
     purpose: str
+    source_module: str
+    mime_type: Literal["image/png", "image/jpeg", "image/webp", "image/tiff"]
     image_sha256: str = Field(..., min_length=64, max_length=64)
+    image_size_bytes: int = Field(..., ge=1)
     policy_id: Optional[str] = None
     policy_version: Optional[int] = Field(default=None, ge=1)
     issued_at: datetime
@@ -123,7 +126,10 @@ def _canonical_image_auth_message(
     model_id: str,
     operation: str,
     purpose: str,
+    source_module: str,
+    mime_type: str,
     image_sha256: str,
+    image_size_bytes: int,
     policy_id: Optional[str],
     policy_version: Optional[int],
     issued_at: datetime,
@@ -131,7 +137,7 @@ def _canonical_image_auth_message(
 ) -> bytes:
     return canonical_json_bytes(
         {
-            "v": 1,
+            "v": 2,
             "kind": "image_transmission_auth",
             "authorization_id": authorization_id,
             "decision": decision,
@@ -146,7 +152,10 @@ def _canonical_image_auth_message(
             "model_id": model_id,
             "operation": operation,
             "purpose": purpose,
+            "source_module": source_module,
+            "mime_type": mime_type,
             "image_sha256": image_sha256,
+            "image_size_bytes": image_size_bytes,
             "policy_id": policy_id,
             "policy_version": policy_version,
             "issued_at": _as_utc(issued_at).isoformat(),
@@ -203,7 +212,10 @@ def sign_image_transmission_authorization(
         model_id=request.model_id,
         operation=request.operation,
         purpose=request.purpose,
+        source_module=request.source_module,
+        mime_type=request.mime_type,
         image_sha256=request.image_sha256,
+        image_size_bytes=request.image_size_bytes,
         policy_id=policy_id,
         policy_version=policy_version,
         issued_at=issued,
@@ -224,7 +236,10 @@ def sign_image_transmission_authorization(
         model_id=request.model_id,
         operation=request.operation,
         purpose=request.purpose,
+        source_module=request.source_module,
+        mime_type=request.mime_type,
         image_sha256=request.image_sha256,
+        image_size_bytes=request.image_size_bytes,
         policy_id=policy_id,
         policy_version=policy_version,
         issued_at=issued,
@@ -288,6 +303,8 @@ def verify_image_transmission_authorization(
         ("model_id", decision.model_id, expected.model_id),
         ("operation", decision.operation, expected.operation),
         ("purpose", decision.purpose, expected.purpose),
+        ("source_module", decision.source_module, expected.source_module),
+        ("mime_type", decision.mime_type, expected.mime_type),
     ):
         if not hmac.compare_digest(actual.encode("utf-8"), want.encode("utf-8")):
             _deny(
@@ -300,6 +317,17 @@ def verify_image_transmission_authorization(
         _deny(
             "external_image_policy_mismatch",
             "Image transmission authorization digest does not match outbound image.",
+            policy_id=decision.policy_id,
+        )
+
+    if (
+        isinstance(decision.image_size_bytes, bool)
+        or not isinstance(decision.image_size_bytes, int)
+        or decision.image_size_bytes != expected.image_size_bytes
+    ):
+        _deny(
+            "external_image_policy_mismatch",
+            "Image transmission authorization image_size_bytes does not match outbound image.",
             policy_id=decision.policy_id,
         )
 
@@ -339,7 +367,10 @@ def verify_image_transmission_authorization(
         model_id=decision.model_id,
         operation=decision.operation,
         purpose=decision.purpose,
+        source_module=decision.source_module,
+        mime_type=decision.mime_type,
         image_sha256=decision.image_sha256,
+        image_size_bytes=decision.image_size_bytes,
         policy_id=decision.policy_id,
         policy_version=decision.policy_version,
         issued_at=issued,

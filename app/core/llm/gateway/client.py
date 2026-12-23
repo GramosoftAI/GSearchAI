@@ -426,6 +426,14 @@ class UniversalAIGatewayClient:
                             metadata=chunk.metadata,
                         )
                     elif chunk.kind == "usage":
+                        if saw_usage:
+                            raise ProviderExecutionError(
+                                "Provider stream emitted duplicate usage event.",
+                                request_id=ctx.request_id,
+                                provider_id=request.target.provider_id,
+                                model_id=request.target.model_id,
+                                operation=op.value,
+                            )
                         if chunk.usage is None or chunk.text_delta != "" or chunk.finish_reason is not None:
                             raise ProviderExecutionError(
                                 "Provider stream emitted malformed usage event.",
@@ -471,6 +479,15 @@ class UniversalAIGatewayClient:
                                 operation=op.value,
                             )
                         if chunk.usage is not None:
+                            if saw_usage:
+                                raise ProviderExecutionError(
+                                    "Provider stream completion event cannot supply duplicate usage.",
+                                    request_id=ctx.request_id,
+                                    provider_id=request.target.provider_id,
+                                    model_id=request.target.model_id,
+                                    operation=op.value,
+                                )
+                            saw_usage = True
                             last_usage = chunk.usage
                         completed = True
                         final_finish_reason = chunk.finish_reason.strip()

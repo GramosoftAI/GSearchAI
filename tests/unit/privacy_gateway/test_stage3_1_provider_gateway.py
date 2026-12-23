@@ -1043,7 +1043,10 @@ async def test_image_transmission_requires_policy_authorization(gateway: Privacy
         ("model_id", "other/model-v2"),
         ("operation", "text_generation"),
         ("purpose", "other_purpose"),
+        ("source_module", "other_module"),
+        ("mime_type", "image/png"),
         ("image_sha256", "0" * 64),
+        ("image_size_bytes", len(img_bytes) + 1),
     ):
         mismatch_auth = _StubPolicyImageAuthorizer(key, override_fields={field_name: bad_val})
         c, ad = _build_client(gateway, image_authorizer=mismatch_auth, image_auth_key=key)
@@ -1051,6 +1054,44 @@ async def test_image_transmission_requires_policy_authorization(gateway: Privacy
             await c.extract_vision_ocr(_req())
         assert exc_info.value.privacy_code == "external_image_policy_mismatch", f"field={field_name}"
         assert ad.received_payloads == []
+
+    # Tampering with newly bound fields on an otherwise validly signed decision fails signature check
+    sample_auth_req = ImageTransmissionAuthorizationRequest(
+        tenant_id="t-1",
+        user_id="u-1",
+        session_id="s-1",
+        agent_id="a-1",
+        request_id="r-1",
+        provider_id="mock_llm",
+        model_id="mock/test-model-v1",
+        operation=AIOperationType.VISION_OCR.value,
+        purpose="llm_egress_test",
+        source_module="unit_test",
+        action=IMAGE_TRANSMISSION_ACTION,
+        mime_type="image/jpeg",
+        image_sha256=img_sha,
+        image_size_bytes=len(img_bytes),
+    )
+    signed_ok = sign_image_transmission_authorization(sample_auth_req, signing_key=key)
+    assert signed_ok.source_module == "unit_test"
+    assert signed_ok.mime_type == "image/jpeg"
+    assert signed_ok.image_size_bytes == len(img_bytes)
+    from app.core.llm.gateway.image_auth import verify_image_transmission_authorization
+
+    for field_name, tampered_val in (
+        ("source_module", "tampered_module"),
+        ("mime_type", "image/png"),
+        ("image_size_bytes", len(img_bytes) + 10),
+    ):
+        tampered_decision = signed_ok.model_copy(update={field_name: tampered_val})
+        tampered_expected = sample_auth_req.model_copy(update={field_name: tampered_val})
+        with pytest.raises(EgressEnforcementError) as sig_exc:
+            verify_image_transmission_authorization(
+                tampered_decision,
+                expected=tampered_expected,
+                verification_key=key,
+            )
+        assert sig_exc.value.privacy_code == "external_image_policy_signature_invalid", f"field={field_name}"
 
     # Valid policy-layer decision succeeds and binds image_sha256 + authorization_id
     ok_auth = _StubPolicyImageAuthorizer(key)
@@ -1347,6 +1388,23 @@ async def test_streaming_strict_completion_validation(gateway: PrivacyGateway):
             [AdapterStreamChunk(kind="complete", text_delta="oops", metadata=meta, finish_reason="stop")],
         ),
         (
+            "duplicate_usage",
+            [
+                AdapterStreamChunk(kind="delta", text_delta="ok"),
+                AdapterStreamChunk(kind="usage", usage=usage),
+                AdapterStreamChunk(kind="usage", usage=usage),
+                AdapterStreamChunk(kind="complete", metadata=meta, finish_reason="stop"),
+            ],
+        ),
+        (
+            "usage_duplicated_on_complete",
+            [
+                AdapterStreamChunk(kind="delta", text_delta="ok"),
+                AdapterStreamChunk(kind="usage", usage=usage),
+                AdapterStreamChunk(kind="complete", usage=usage, metadata=meta, finish_reason="stop"),
+            ],
+        ),
+        (
             "malformed_chunk_type",
             ["not-a-chunk"],
         ),
@@ -1359,6 +1417,35 @@ async def test_streaming_strict_completion_validation(gateway: PrivacyGateway):
             async for _ in c.stream_text(req):
                 pass
         assert ad.stream_closed is True, f"inner stream not closed for case={case_name}"
+
+    # Valid stream with ZERO usage events succeeds cleanly
+    ad_zero_usage = _RecordingMockAdapter(
+        "mock_llm",
+        stream_chunks=[
+            AdapterStreamChunk(kind="delta", text_delta="no "),
+            AdapterStreamChunk(kind="delta", text_delta="usage"),
+            AdapterStreamChunk(kind="complete", metadata=meta, finish_reason="stop"),
+        ],
+    )
+    c_zero, _ = _build_client(gateway, ad_zero_usage)
+    zero_events = [ev async for ev in c_zero.stream_text(req)]
+    assert [e.kind for e in zero_events] == ["delta", "delta", "complete"]
+    assert zero_events[-1].usage is None
+    assert ad_zero_usage.stream_closed is True
+
+    # Valid stream with usage supplied ONLY on complete succeeds cleanly
+    ad_complete_usage = _RecordingMockAdapter(
+        "mock_llm",
+        stream_chunks=[
+            AdapterStreamChunk(kind="delta", text_delta="done"),
+            AdapterStreamChunk(kind="complete", usage=usage, metadata=meta, finish_reason="stop"),
+        ],
+    )
+    c_comp, _ = _build_client(gateway, ad_complete_usage)
+    comp_events = [ev async for ev in c_comp.stream_text(req)]
+    assert [e.kind for e in comp_events] == ["delta", "complete"]
+    assert comp_events[-1].usage == usage
+    assert ad_complete_usage.stream_closed is True
 
     # Early consumer break closes underlying iterator cleanly without raising
     ad_early = _RecordingMockAdapter(
