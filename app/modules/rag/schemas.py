@@ -3,7 +3,7 @@ RAG API schemas - Pydantic models for request/response validation
 """
 
 from uuid import UUID
-from typing import Any, List, Optional, Dict
+from typing import Any, List, Optional, Dict, Union
 from pydantic import BaseModel, Field
 
 
@@ -47,7 +47,7 @@ class SourceChunk(BaseModel):
 class RAGContextInfo(BaseModel):
     """Context metadata"""
 
-    kb_id: str
+    kb_id: Union[str, List[str]]
     kb_name: str
     chunks_used: int
     entities_mentioned: List[str]
@@ -76,6 +76,7 @@ class RAGQueryResponse(BaseModel):
     confidence: float = Field(default=0.0, ge=0.0, le=1.0, description="Overall answer confidence")
     nodes_used: int = Field(default=0, description="Total nodes (chunks+entities) used")
     reasoning_path: str = Field(default="", description="Human-readable summary of retrieval logic")
+    session_id: Optional[str] = Field(None, description="Verified persisted session ID")
 
     class Config:
         example = {
@@ -103,6 +104,7 @@ class RAGErrorResponse(BaseModel):
     error: str = Field(..., description="Error message")
     answer: Optional[str] = Field(None, description="Fallback answer if available")
     sources: List[SourceChunk] = Field(default_factory=list)
+    session_id: Optional[str] = Field(None, description="Verified persisted session ID")
 
 
 class RAGFeedbackRequest(BaseModel):

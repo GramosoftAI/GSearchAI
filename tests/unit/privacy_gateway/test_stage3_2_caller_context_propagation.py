@@ -852,3 +852,425 @@ def test_14_startup_probe_skips_external_calls_without_inventing_identity():
                 pytest.fail("app/main.py must not invoke EmbeddingGenerator.generate_embedding at startup")
             if node.func.attr == "AsyncClient" and isinstance(node.func.value, ast.Name) and node.func.value.id == "httpx":
                 pytest.fail("app/main.py must not instantiate direct httpx.AsyncClient for startup warmup")
+
+
+# ---------------------------------------------------------------------------
+# Stage 3.2 Final Correction: Nested ContextVar Reset & REST RAG Route Lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_16_nested_contextvar_restores_parent_and_propagates_reset_errors():
+    from app.core.llm.deepinfra_runtime import bind_privacy_context, reset_privacy_context
+
+    assert get_active_privacy_context() is None
+    ctx_outer = build_trusted_privacy_context(
+        request_id="req-outer",
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        session_id=str(uuid.uuid4()),
+        agent_id=str(uuid.uuid4()),
+        source_module="unit_test",
+        purpose="outer_scope",
+    )
+    ctx_inner = build_trusted_privacy_context(
+        request_id="req-inner",
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        session_id=str(uuid.uuid4()),
+        agent_id=str(uuid.uuid4()),
+        source_module="unit_test",
+        purpose="inner_scope",
+    )
+
+    # Normal nested scopes restore parent, then clear completely
+    with privacy_request_context(ctx_outer):
+        assert get_active_privacy_context() == ctx_outer
+        with privacy_request_context(ctx_inner):
+            assert get_active_privacy_context() == ctx_inner
+        assert get_active_privacy_context() == ctx_outer
+    assert get_active_privacy_context() is None
+
+    # Exception inside nested scope restores parent in outer block and clears on outer exit
+    with privacy_request_context(ctx_outer):
+        with pytest.raises(ValueError, match="inner_boom"):
+            with privacy_request_context(ctx_inner):
+                assert get_active_privacy_context() == ctx_inner
+                raise ValueError("inner_boom")
+        assert get_active_privacy_context() == ctx_outer
+    assert get_active_privacy_context() is None
+
+    # Uncaught exception escaping both scopes clears all state cleanly
+    with pytest.raises(ValueError, match="outer_boom"):
+        with privacy_request_context(ctx_outer):
+            with privacy_request_context(ctx_inner):
+                raise ValueError("outer_boom")
+    assert get_active_privacy_context() is None
+
+    # reset_privacy_context must NOT silently swallow invalid or double-reset errors
+    tok = bind_privacy_context(ctx_outer)
+    reset_privacy_context(tok)
+    assert get_active_privacy_context() is None
+    with pytest.raises(RuntimeError):
+        reset_privacy_context(tok)
+    with pytest.raises(TypeError):
+        reset_privacy_context("not-a-token")  # type: ignore[arg-type]
+
+
+def _build_rest_rag_test_app(
+    monkeypatch,
+    *,
+    agents_by_key: Dict[tuple[str, str], Any],
+    kbs_by_agent: Dict[tuple[str, str], List[Any]],
+    sessions_by_id: Dict[str, Any],
+):
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from app.core.database import get_db
+    from app.modules.rag import routes as rag_routes
+    from app.modules.rag.pipeline import RAGContext, RAGPipeline, RetrievedChunk
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def _test_auth_middleware(request, call_next):
+        hdr_t = request.headers.get("X-Test-Tenant-ID")
+        hdr_u = request.headers.get("X-Test-User-ID")
+        hdr_r = request.headers.get("X-Test-Request-ID")
+        if hdr_t is not None:
+            request.state.tenant_id = hdr_t
+        if hdr_u is not None:
+            request.state.user_id = hdr_u
+        if hdr_r is not None:
+            request.state.request_id = hdr_r
+        return await call_next(request)
+
+    app.include_router(rag_routes.router)
+
+    fake_db = MagicMock()
+    fake_db.expunge = MagicMock()
+    fake_db.commit = AsyncMock(return_value=None)
+    fake_db.rollback = AsyncMock(return_value=None)
+    fake_db.add = MagicMock()
+    fake_db.execute = AsyncMock(return_value=MagicMock(scalars=lambda: MagicMock(all=lambda: [])))
+
+    async def _override_get_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+
+    created_sessions: List[Any] = []
+
+    class _FakeAgentRepo:
+        def __init__(self, _db, tenant_id: str) -> None:
+            self.tenant_id = str(tenant_id)
+
+        async def get_by_id(self, agent_id: str, user_id: Optional[str] = None):
+            ag = agents_by_key.get((self.tenant_id, str(agent_id)))
+            if ag is None:
+                return None
+            if user_id and str(ag.user_id) != str(user_id):
+                return None
+            return ag
+
+    class _FakeChatRepo:
+        def __init__(self, _db, tenant_id: str) -> None:
+            self.tenant_id = str(tenant_id)
+
+        async def get_session_by_id(self, session_id: str):
+            sess = sessions_by_id.get(str(session_id))
+            if sess is None or str(sess.tenant_id) != self.tenant_id:
+                return None
+            return sess
+
+        async def create_session(
+            self,
+            agent_id: str,
+            user_id: str,
+            title: str = "New Conversation",
+            session_id: Optional[str] = None,
+        ):
+            new_id = str(session_id or uuid.uuid4())
+            sess = SimpleNamespace(
+                id=uuid.UUID(new_id),
+                tenant_id=uuid.UUID(self.tenant_id),
+                user_id=uuid.UUID(str(user_id)),
+                agent_id=uuid.UUID(str(agent_id)),
+                title=title,
+                is_active=True,
+                message_count=0,
+            )
+            sessions_by_id[new_id] = sess
+            created_sessions.append(sess)
+            return sess
+
+    class _FakeKBRepo:
+        def __init__(self, _db, tenant_id: str) -> None:
+            self.tenant_id = str(tenant_id)
+
+        async def list_by_agent(self, agent_id: str, limit: int = 10):
+            items = kbs_by_agent.get((self.tenant_id, str(agent_id)), [])
+            return items[:limit], len(items)
+
+        async def get_by_id(self, kb_id: str):
+            for (t_id, _), kbs in kbs_by_agent.items():
+                if t_id != self.tenant_id:
+                    continue
+                for kb in kbs:
+                    if str(kb.id) == str(kb_id):
+                        return kb
+            return None
+
+    async def _fake_pipeline_query(self, *, query, agent_id, kb_id, user_id=None, top_k=15, max_depth=2, analysis=None, query_embedding_tuple=None):
+        chunk = RetrievedChunk(
+            chunk_id=str(uuid.uuid4()),
+            text="Quarterly notice period is 30 days.",
+            kb_id=str(kb_id[0] if isinstance(kb_id, list) else kb_id),
+            position=0,
+            embedding_similarity=0.92,
+            graph_score=0.9,
+            hybrid_score=0.91,
+            reason="Seed",
+            source="policy.pdf",
+        )
+        return RAGContext(
+            query=query,
+            chunks=[chunk],
+            entity_mentions={"Policy": [chunk.chunk_id]},
+            total_tokens=24,
+            search_type="VECTOR",
+        )
+
+    monkeypatch.setattr("app.modules.agents.repository.AgentRepository", _FakeAgentRepo)
+    monkeypatch.setattr("app.modules.chats.repository.ChatRepository", _FakeChatRepo)
+    monkeypatch.setattr("app.modules.knowledge_bases.repository.KnowledgeBaseRepository", _FakeKBRepo)
+    monkeypatch.setattr("app.modules.rag.service.AgentRepository", _FakeAgentRepo)
+    monkeypatch.setattr("app.modules.rag.service.KnowledgeBaseRepository", _FakeKBRepo)
+    monkeypatch.setattr(
+        "app.modules.database_knowledgebase.structured_records.hybrid_orchestrator.AgentSourceInventory.list_agent_db_kbs",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        "app.modules.database_knowledgebase.structured_records.hybrid_orchestrator.AgentSourceInventory.has_structured_sources",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(RAGPipeline, "query", _fake_pipeline_query)
+    return app, fake_db, created_sessions
+
+
+@pytest.mark.asyncio
+async def test_17_rest_rag_query_session_lifecycle_and_fail_closed_security(monkeypatch):
+    wire, ctxs, llm_http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from app.modules.rag import service as rag_service_mod
+
+        rag_service_mod._rag_cache.clear()
+        rag_service_mod._CACHE_INSERTION_ORDER.clear()
+
+        tenant_id = str(uuid.uuid4())
+        other_tenant_id = str(uuid.uuid4())
+        user_id = str(uuid.uuid4())
+        other_user_id = str(uuid.uuid4())
+        agent_id = str(uuid.uuid4())
+        other_agent_id = str(uuid.uuid4())
+        kb_id = uuid.uuid4()
+
+        agent_obj = SimpleNamespace(
+            id=uuid.UUID(agent_id),
+            tenant_id=uuid.UUID(tenant_id),
+            user_id=uuid.UUID(user_id),
+            name="Policy Assistant",
+            personality="Helpful",
+            personality_id=None,
+            system_prompt="Answer concisely.",
+            agent_type="platform",
+            is_active=True,
+        )
+        kb_obj = SimpleNamespace(
+            id=kb_id,
+            tenant_id=uuid.UUID(tenant_id),
+            agent_id=uuid.UUID(agent_id),
+            user_id=uuid.UUID(user_id),
+            name="Policy KB",
+            description="document",
+            source="upload",
+            total_chunks=1,
+            is_active=True,
+        )
+
+        authorized_session_id = str(uuid.uuid4())
+        other_user_session_id = str(uuid.uuid4())
+        other_agent_session_id = str(uuid.uuid4())
+        sessions_by_id = {
+            authorized_session_id: SimpleNamespace(
+                id=uuid.UUID(authorized_session_id),
+                tenant_id=uuid.UUID(tenant_id),
+                user_id=uuid.UUID(user_id),
+                agent_id=uuid.UUID(agent_id),
+                title="Existing Session",
+                is_active=True,
+            ),
+            other_user_session_id: SimpleNamespace(
+                id=uuid.UUID(other_user_session_id),
+                tenant_id=uuid.UUID(tenant_id),
+                user_id=uuid.UUID(other_user_id),
+                agent_id=uuid.UUID(agent_id),
+                title="Other User Session",
+                is_active=True,
+            ),
+            other_agent_session_id: SimpleNamespace(
+                id=uuid.UUID(other_agent_session_id),
+                tenant_id=uuid.UUID(tenant_id),
+                user_id=uuid.UUID(user_id),
+                agent_id=uuid.UUID(other_agent_id),
+                title="Other Agent Session",
+                is_active=True,
+            ),
+        }
+
+        app, fake_db, created_sessions = _build_rest_rag_test_app(
+            monkeypatch,
+            agents_by_key={(tenant_id, agent_id): agent_obj},
+            kbs_by_agent={(tenant_id, agent_id): [kb_obj]},
+            sessions_by_id=sessions_by_id,
+        )
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as api_client:
+            # 1. Missing session_id -> creates persisted session, reaches DeepInfra, returns persisted session_id
+            req1 = f"req-create-{uuid.uuid4().hex[:8]}"
+            r1 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={"query": "What is the notice period policy?", "Memory": "False"},
+                headers={
+                    "X-Test-Tenant-ID": tenant_id,
+                    "X-Test-User-ID": user_id,
+                    "X-Test-Request-ID": req1,
+                },
+            )
+            assert r1.status_code == 200, r1.text
+            body1 = r1.json()
+            assert len(created_sessions) == 1
+            persisted_sid = str(created_sessions[0].id)
+            assert body1["session_id"] == persisted_sid
+            assert "Verified answer." in body1["answer"]
+            assert fake_db.commit.await_count >= 1
+            assert len(wire) == 1
+            assert ctxs[-1].tenant_id == tenant_id
+            assert ctxs[-1].user_id == user_id
+            assert ctxs[-1].agent_id == agent_id
+            assert ctxs[-1].session_id == persisted_sid
+            assert ctxs[-1].request_id == req1
+            assert ctxs[-1].source_module == "rag_routes"
+
+            # 2. Existing authorized session_id -> reuses session (no new session), reaches DeepInfra, returns session_id
+            req2 = f"req-reuse-{uuid.uuid4().hex[:8]}"
+            rag_service_mod._rag_cache.clear()
+            rag_service_mod._CACHE_INSERTION_ORDER.clear()
+            r2 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={
+                    "query": "Explain the 30 day notice clause in detail",
+                    "session_id": authorized_session_id,
+                    "Memory": "False",
+                },
+                headers={
+                    "X-Test-Tenant-ID": tenant_id,
+                    "X-Test-User-ID": user_id,
+                    "X-Test-Request-ID": req2,
+                },
+            )
+            assert r2.status_code == 200, r2.text
+            body2 = r2.json()
+            assert len(created_sessions) == 1  # No extra session created
+            assert body2["session_id"] == authorized_session_id
+            assert len(wire) == 2
+            assert ctxs[-1].session_id == authorized_session_id
+            assert ctxs[-1].request_id == req2
+
+            wire_count_before_rejects = len(wire)
+
+            # 3a. Session belonging to another user -> rejected 403 before provider dispatch
+            r3 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={
+                    "query": "What is the notice period policy?",
+                    "session_id": other_user_session_id,
+                    "Memory": "False",
+                },
+                headers={
+                    "X-Test-Tenant-ID": tenant_id,
+                    "X-Test-User-ID": user_id,
+                    "X-Test-Request-ID": "req-cross-user",
+                },
+            )
+            assert r3.status_code == 403
+
+            # 3b. Session belonging to another agent -> rejected 403 before provider dispatch
+            r4 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={
+                    "query": "What is the notice period policy?",
+                    "session_id": other_agent_session_id,
+                    "Memory": "False",
+                },
+                headers={
+                    "X-Test-Tenant-ID": tenant_id,
+                    "X-Test-User-ID": user_id,
+                    "X-Test-Request-ID": "req-cross-agent",
+                },
+            )
+            assert r4.status_code == 403
+
+            # 3c. Cross-tenant / nonexistent agent -> rejected 404 before provider dispatch
+            r5 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={"query": "What is the notice period policy?", "Memory": "False"},
+                headers={
+                    "X-Test-Tenant-ID": other_tenant_id,
+                    "X-Test-User-ID": user_id,
+                    "X-Test-Request-ID": "req-cross-tenant",
+                },
+            )
+            assert r5.status_code == 404
+
+            # 4a. Missing authenticated user -> rejected 401 before provider dispatch
+            r6 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={"query": "What is the notice period policy?", "Memory": "False"},
+                headers={
+                    "X-Test-Tenant-ID": tenant_id,
+                    "X-Test-Request-ID": "req-no-user",
+                },
+            )
+            assert r6.status_code == 401
+
+            # 4b. Missing authenticated tenant -> rejected 401 before provider dispatch
+            r7 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={"query": "What is the notice period policy?", "Memory": "False"},
+                headers={
+                    "X-Test-User-ID": user_id,
+                    "X-Test-Request-ID": "req-no-tenant",
+                },
+            )
+            assert r7.status_code == 401
+
+            # 4c. Missing request_id -> rejected 401 before provider dispatch
+            r8 = await api_client.post(
+                f"/api/v1/rag/{agent_id}/query",
+                json={"query": "What is the notice period policy?", "Memory": "False"},
+                headers={
+                    "X-Test-Tenant-ID": tenant_id,
+                    "X-Test-User-ID": user_id,
+                },
+            )
+            assert r8.status_code == 401
+
+            # 5. Every rejected case resulted in ZERO provider wire requests & no extra created sessions
+            assert len(wire) == wire_count_before_rejects
+            assert len(created_sessions) == 1
+            assert get_active_privacy_context() is None
+    finally:
+        await llm_http_client.aclose()

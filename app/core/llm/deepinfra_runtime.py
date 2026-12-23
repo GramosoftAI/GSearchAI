@@ -137,11 +137,8 @@ def bind_privacy_context(context: PrivacyRequestContext, *, operation: str | Non
 
 
 def reset_privacy_context(token: Token) -> None:
-    """Safely detach a previously bound `PrivacyRequestContext` token."""
-    try:
-        _active_privacy_context.reset(token)
-    except Exception:
-        pass
+    """Reset the active `PrivacyRequestContext` ContextVar using its bound token."""
+    _active_privacy_context.reset(token)
 
 
 def get_active_privacy_context() -> Optional[PrivacyRequestContext]:

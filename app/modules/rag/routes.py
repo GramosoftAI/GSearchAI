@@ -58,6 +58,26 @@ router.include_router(ws_router)
 
 
 
+def _validate_uuid_token(raw: object, detail: str, *, status_code: int = status.HTTP_400_BAD_REQUEST) -> str:
+    """Validate a required non-sentinel UUID identifier."""
+    import uuid as _uuid
+
+    from ...core.llm.deepinfra_runtime import _FORBIDDEN_IDENTITY_SENTINELS
+
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=status_code, detail=detail)
+    cleaned = raw.strip()
+    if not cleaned or cleaned.lower() in _FORBIDDEN_IDENTITY_SENTINELS:
+        raise HTTPException(status_code=status_code, detail=detail)
+    try:
+        parsed = _uuid.UUID(cleaned)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=status_code, detail=detail) from None
+    if parsed == _uuid.UUID(int=0):
+        raise HTTPException(status_code=status_code, detail=detail)
+    return str(parsed)
+
+
 def get_tenant_and_user(request: Request) -> tuple[str, str]:
 
     """
@@ -96,9 +116,10 @@ def get_tenant_and_user(request: Request) -> tuple[str, str]:
 
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-
-
-    return str(tenant_id), str(user_id)
+    return (
+        _validate_uuid_token(str(tenant_id), "Unauthorized", status_code=status.HTTP_401_UNAUTHORIZED),
+        _validate_uuid_token(str(user_id), "Unauthorized", status_code=status.HTTP_401_UNAUTHORIZED),
+    )
 
 
 
@@ -293,13 +314,73 @@ async def rag_query(
 
     try:
 
-        # AUTO-RESOLVE KBs: Fetch all knowledge bases owned by this agent
+        # 0. Verify trusted request correlation ID before creating any DB session
+        from ...core.llm.deepinfra_runtime import (
+            _FORBIDDEN_IDENTITY_SENTINELS,
+            build_trusted_privacy_context,
+        )
+        from ...core.llm.gateway.exceptions import EgressContextValidationError
 
+        request_id = getattr(request.state, "request_id", None)
+        if (
+            not isinstance(request_id, str)
+            or not request_id.strip()
+            or request_id.strip().lower() in _FORBIDDEN_IDENTITY_SENTINELS
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Unauthorized: Missing or invalid request_id context",
+            )
+        clean_request_id = request_id.strip()
+
+        # 1. Verify agent_id format and tenant ownership BEFORE any KB/session/AI call
+        clean_agent_id = _validate_uuid_token(
+            agent_id,
+            "Invalid agent_id",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+        from ..agents.repository import AgentRepository
+        from ..chats.repository import ChatRepository
         from ..knowledge_bases.repository import KnowledgeBaseRepository
+
+        agent_repo = AgentRepository(db, tenant_id)
+        agent = await agent_repo.get_by_id(clean_agent_id)
+        if not agent or str(agent.tenant_id) != str(tenant_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent not found")
+
+        chat_repo = ChatRepository(db, tenant_id)
+        active_session_id: Optional[str] = None
+        if query_request.session_id is not None:
+            clean_session_id = _validate_uuid_token(
+                query_request.session_id,
+                "Invalid session_id",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+            existing_session = await chat_repo.get_session_by_id(clean_session_id)
+            if not existing_session:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
+            if (
+                str(existing_session.tenant_id) != str(tenant_id)
+                or str(existing_session.user_id) != str(user)
+                or str(existing_session.agent_id) != str(clean_agent_id)
+            ):
+                logger.warning(
+                    "[SECURITY_ALERT] Unauthorized session access blocked for agent=%s tenant=%s",
+                    clean_agent_id,
+                    tenant_id,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Unauthorized session access",
+                )
+            active_session_id = str(existing_session.id)
+
+        # AUTO-RESOLVE KBs: Fetch all knowledge bases owned by this agent
 
         kb_repo = KnowledgeBaseRepository(db, tenant_id)
 
-        kbs, _ = await kb_repo.list_by_agent(agent_id, limit=10)
+        kbs, _ = await kb_repo.list_by_agent(clean_agent_id, limit=10)
 
         
 
@@ -313,29 +394,67 @@ async def rag_query(
 
         if query_request.target_kb_id and query_request.target_kb_id not in kb_ids:
             logger.warning(
-                f"[SECURITY_ALERT] Unauthorized target_kb_id '{query_request.target_kb_id}' rejected for agent {agent_id}, tenant {tenant_id}"
+                f"[SECURITY_ALERT] Unauthorized target_kb_id '{query_request.target_kb_id}' rejected for agent {clean_agent_id}, tenant {tenant_id}"
             )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Unauthorized target_kb_id: Knowledge base does not belong to this agent"
             )
 
+        # 2. If session_id was omitted, create and persist a real ChatSession owned by (tenant, user, agent)
+        if active_session_id is None:
+            created_session = await chat_repo.create_session(
+                agent_id=clean_agent_id,
+                user_id=user,
+                title="RAG Query Session",
+            )
+            await db.commit()
+            if (
+                not created_session
+                or str(created_session.tenant_id) != str(tenant_id)
+                or str(created_session.user_id) != str(user)
+                or str(created_session.agent_id) != str(clean_agent_id)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Failed to persist authorized session",
+                )
+            active_session_id = str(created_session.id)
+
+        # 3. Build PrivacyRequestContext ONLY after persisted session and ownership are established
+        try:
+            pgw_ctx = build_trusted_privacy_context(
+                request_id=clean_request_id,
+                tenant_id=tenant_id,
+                user_id=user,
+                session_id=active_session_id,
+                agent_id=clean_agent_id,
+                source_module="rag_routes",
+                purpose="rag_generate_answer",
+            )
+        except EgressContextValidationError as ctx_err:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Unauthorized: {ctx_err}",
+            ) from ctx_err
+
         response = await rag_service.generate_answer(
             query=query_request.query,
-            agent_id=agent_id,
+            agent_id=clean_agent_id,
             kb_id=kb_ids,
             user_id=user,
-            session_id=query_request.session_id,
+            session_id=active_session_id,
             top_k=query_request.top_k or 15,
             max_depth=query_request.max_depth or 2,
             reasoning_enabled=(str(query_request.Reasoning).strip().lower() in ("true", "1", "yes")),
             memory_enabled=(str(query_request.Memory).strip().lower() in ("true", "1", "yes")),
             target_kb_id=query_request.target_kb_id,
-            request_id=getattr(request.state, "request_id", None),
+            request_id=clean_request_id,
+            privacy_context=pgw_ctx,
         )
 
         if isinstance(response, dict) and response.get("type") == "clarification_needed":
-            return response
+            return {**response, "session_id": active_session_id}
 
 
 
@@ -353,6 +472,8 @@ async def rag_query(
 
                 sources=response.get("sources", []),
 
+                session_id=active_session_id,
+
             )
 
 
@@ -367,10 +488,12 @@ async def rag_query(
 
         )
 
-        return RAGQueryResponse(**response)
+        return RAGQueryResponse(**{**response, "session_id": active_session_id})
 
 
 
+    except HTTPException:
+        raise
     except Exception as e:
 
         logger.error(f" RAG pipeline failed: {e}", exc_info=True)
