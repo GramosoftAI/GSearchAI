@@ -26,8 +26,21 @@ async def rerank_node(state: GraphState) -> GraphState:
         # Just apply the noise filter thresholds on the existing scores
         scored_chunks = chunks
     else:
+        from app.core.llm.gateway.exceptions import AIGatewayError
+
         try:
             from app.core.llm.deepinfra_llm import get_llm_client
+            from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+
+            pgw_ctx = build_trusted_privacy_context(
+                request_id=state.get("request_id"),
+                tenant_id=state.get("tenant_id"),
+                user_id=state.get("user_id"),
+                session_id=state.get("session_id"),
+                agent_id=state.get("agent_id"),
+                source_module=state.get("source_module") or "rag_graph",
+                purpose="rag_rerank",
+            )
             llm = await get_llm_client()
 
             doc_texts = [getattr(c, "text", "") for c in chunks]
@@ -39,7 +52,8 @@ async def rerank_node(state: GraphState) -> GraphState:
                     top_n=min(len(doc_texts), 10),
                     model=model_reranker,
                     tenant_id=state["tenant_id"],
-                    user_id=state.get("user_id")
+                    user_id=state.get("user_id"),
+                    privacy_context=pgw_ctx,
                 ),
                 timeout=10.0
             )
@@ -65,6 +79,8 @@ async def rerank_node(state: GraphState) -> GraphState:
                     chunk.reason = "LLM_RERANKED"
                     scored_chunks.append(chunk)
 
+        except AIGatewayError:
+            raise
         except Exception as e:
             logger.error(f"[RERANK_NODE] Reranker failed: {e}")
             return {"reranked_chunks": chunks}

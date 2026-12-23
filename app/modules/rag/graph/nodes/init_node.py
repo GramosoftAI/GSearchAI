@@ -13,17 +13,33 @@ async def init_node(state: GraphState) -> GraphState:
     """
     query = state["query"]
     
+    from app.core.llm.deepinfra_runtime import (
+        build_trusted_privacy_context,
+        privacy_request_context,
+    )
+
+    pgw_ctx = build_trusted_privacy_context(
+        request_id=state.get("request_id"),
+        tenant_id=state.get("tenant_id"),
+        user_id=state.get("user_id"),
+        session_id=state.get("session_id"),
+        agent_id=state.get("agent_id"),
+        source_module=state.get("source_module") or "rag_graph",
+        purpose="rag_query_analysis",
+    )
+
     # 2. Query Analysis
     # In full implementation, kb_context will be injected from state after KBs are loaded.
     analyzer = QueryAnalyzer()
-    analysis = await analyzer.analyze_query(
-        query=query, 
-        kb_context="", # Will map from state["doc_kbs"] + state["excel_kbs"] in full implementation
-        chat_history=state.get("chat_history"), 
-        tenant_id=state["tenant_id"], 
-        user_id=state.get("user_id"), 
-        session_id=state.get("session_id")
-    )
+    with privacy_request_context(pgw_ctx):
+        analysis = await analyzer.analyze_query(
+            query=query,
+            kb_context="", # Will map from state["doc_kbs"] + state["excel_kbs"] in full implementation
+            chat_history=state.get("chat_history"),
+            tenant_id=state["tenant_id"],
+            user_id=state.get("user_id"),
+            session_id=state.get("session_id")
+        )
     
     # Extract intent safely
     intent_name = getattr(analysis, "intent", "UNKNOWN") if analysis and getattr(analysis, "intent", None) else "UNKNOWN"

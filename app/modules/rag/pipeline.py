@@ -1595,6 +1595,9 @@ class RAGPipeline:
                                 final_chunks = new_final_chunks
                                 logger.info(f"[RERANK] Successfully reranked top {len(final_chunks)} chunks using LLM (Narrative Preserved).")
                             except Exception as e:
+                                from app.core.llm.gateway.exceptions import AIGatewayError
+                                if isinstance(e, AIGatewayError):
+                                    raise
                                 logger.error(f"[RERANK] LLM Reranking failed, falling back to pure RRF: {e}")
                 
                     # Check and incorporate parallel SQL results if parallel branch was executed

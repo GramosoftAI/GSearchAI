@@ -69,6 +69,7 @@ class ConversationPDFAdapter:
         enable_observability: bool = True,
         keep_trace_open: bool = False,
         conversation_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> EphemeralRetrievalResult:
         """Retrieve ranked ephemeral PDF evidence to merge with Knowledge Base RAG."""
         from ..observability.tracing import (
@@ -112,6 +113,7 @@ class ConversationPDFAdapter:
                 session_id=session_id,
                 doc_ids=ephemeral_doc_ids,
                 agent_id=agent_id,
+                request_id=request_id,
             )
             ws_sources = [c.to_ws_source() for c in citations]
             top_score = max((c.score for c in citations), default=0.0)
@@ -179,6 +181,7 @@ class ConversationPDFAdapter:
         on_error: Callable[[str], Awaitable[None]],
         agent_id: Optional[str] = None,
         enable_observability: bool = True,
+        request_id: Optional[str] = None,
     ) -> AdapterStreamResult:
         from ..observability.sanitization import sanitize_text_for_trace, summarize_sources
         from ..observability.tracing import (
@@ -210,6 +213,8 @@ class ConversationPDFAdapter:
                 session_id=session_id,
                 doc_ids=ephemeral_doc_ids,
                 chat_history=chat_history,
+                agent_id=agent_id,
+                request_id=request_id,
             )
             try:
                 async for tok in token_stream:

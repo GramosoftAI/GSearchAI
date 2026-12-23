@@ -1584,7 +1584,22 @@ class KnowledgeBaseService:
 
 
 
-            embeddings, emb_tokens = await EmbeddingGenerator.generate_embeddings_batch_with_usage(embedding_inputs)
+            from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+
+            kb_embed_ctx = build_trusted_privacy_context(
+                request_id=f"kb-ingest-{kb.id}",
+                tenant_id=str(kb.tenant_id),
+                user_id=str(kb.user_id) if kb.user_id is not None else None,
+                session_id=f"ingestion-{kb.id}",
+                agent_id=str(kb.agent_id) if kb.agent_id is not None else None,
+                source_module="knowledge_base_service",
+                purpose="kb_chunk_embedding",
+            )
+
+            embeddings, emb_tokens = await EmbeddingGenerator.generate_embeddings_batch_with_usage(
+                embedding_inputs,
+                privacy_context=kb_embed_ctx,
+            )
 
             audit_run.embedding_tokens = emb_tokens
 

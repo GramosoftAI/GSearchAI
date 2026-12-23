@@ -18,6 +18,7 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.llm.gateway import (
+    EgressContextValidationError,
     ImageTransmissionAuthorizer,
     ProviderRegistry,
     UniversalAIGatewayClient,
@@ -27,6 +28,97 @@ from app.modules.privacy_gateway import PrivacyGateway, PrivacyGatewayConfig
 from app.modules.privacy_gateway.schemas import PrivacyRequestContext
 
 from .deepinfra_adapter import DeepInfraProviderAdapter
+
+_FORBIDDEN_IDENTITY_SENTINELS = frozenset(
+    {
+        "default",
+        "ephemeral",
+        "unknown",
+        "anonymous",
+        "system",
+        "none",
+        "null",
+        "n/a",
+        "00000000-0000-0000-0000-000000000000",
+    }
+)
+
+
+def _normalize_required_identity(value: Any, field_name: str, *, operation: str | None = None) -> str:
+    """Validate and normalize one trusted identity field without inventing defaults."""
+    if value is None or isinstance(value, bool):
+        raise EgressContextValidationError(
+            f"PrivacyRequestContext missing required identity field(s): {field_name}.",
+            missing_fields=(field_name,),
+            operation=operation,
+        )
+    cleaned = str(value).strip()
+    if not cleaned or cleaned.lower() in _FORBIDDEN_IDENTITY_SENTINELS:
+        raise EgressContextValidationError(
+            f"PrivacyRequestContext missing or forbidden placeholder value for: {field_name}.",
+            missing_fields=(field_name,),
+            operation=operation,
+        )
+    return cleaned
+
+
+def build_trusted_privacy_context(
+    *,
+    request_id: Any,
+    tenant_id: Any,
+    user_id: Any,
+    session_id: Any,
+    agent_id: Any,
+    source_module: str,
+    purpose: str,
+    operation: str | None = None,
+) -> PrivacyRequestContext:
+    """Build and strictly validate a `PrivacyRequestContext` from verified caller identity.
+
+    Rejects missing, blank, or placeholder/sentinel identifiers (such as `'default'`,
+    `'ephemeral'`, `'unknown'`, or the all-zero UUID) and NEVER invents ownership values.
+    """
+    missing: list[str] = []
+    values: dict[str, str] = {}
+    raw_fields = {
+        "request_id": request_id,
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "session_id": session_id,
+        "agent_id": agent_id,
+    }
+    for name, raw in raw_fields.items():
+        if raw is None or isinstance(raw, bool):
+            missing.append(name)
+            continue
+        cleaned = str(raw).strip()
+        if not cleaned or cleaned.lower() in _FORBIDDEN_IDENTITY_SENTINELS:
+            missing.append(name)
+            continue
+        values[name] = cleaned
+
+    if missing:
+        req_id = values.get("request_id")
+        raise EgressContextValidationError(
+            f"PrivacyRequestContext missing or forbidden placeholder field(s): {', '.join(missing)}.",
+            missing_fields=tuple(missing),
+            request_id=req_id,
+            operation=operation,
+        )
+
+    clean_source = _normalize_required_identity(source_module, "source_module", operation=operation)
+    clean_purpose = _normalize_required_identity(purpose, "purpose", operation=operation)
+
+    candidate = PrivacyRequestContext(
+        request_id=values["request_id"],
+        tenant_id=values["tenant_id"],
+        user_id=values["user_id"],
+        session_id=values["session_id"],
+        agent_id=values["agent_id"],
+        source_module=clean_source,
+        purpose=clean_purpose,
+    )
+    return validate_egress_context(candidate, operation=operation)
 
 _active_privacy_context: ContextVar[Optional[PrivacyRequestContext]] = ContextVar(
     "gsearchai_active_privacy_context",

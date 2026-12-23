@@ -11,6 +11,8 @@ class GraphState(TypedDict):
     agent_id: str
     session_id: Optional[str]
     user_id: Optional[str]
+    request_id: Optional[str]
+    source_module: Optional[str]
     kb_ids: List[str]
     chat_history: Optional[str]
     skip_search: bool

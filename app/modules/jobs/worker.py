@@ -423,15 +423,30 @@ async def run_pdf_ingestion_job(
             async def _update_ingest_progress(prog: int, step: str):
                 await job_service.update_job_progress(job_id, status="processing", progress=prog, current_step=step)
 
-            ingest_result = await kb_service.ingest_document(
-                kb_id, 
-                document_text, 
-                source=s3_url, 
-                s3_path=s3_url,
-                parsed_path=parsed_url,
-                structured_records=structured_records,
-                progress_callback=_update_ingest_progress
+            from app.core.llm.deepinfra_runtime import (
+                build_trusted_privacy_context,
+                privacy_request_context,
             )
+
+            job_pgw_ctx = build_trusted_privacy_context(
+                request_id=f"job-{job_id}",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=f"job-{job_id}",
+                agent_id=agent_id,
+                source_module="jobs_worker",
+                purpose="pdf_document_ingestion",
+            )
+            with privacy_request_context(job_pgw_ctx):
+                ingest_result = await kb_service.ingest_document(
+                    kb_id, 
+                    document_text, 
+                    source=s3_url, 
+                    s3_path=s3_url,
+                    parsed_path=parsed_url,
+                    structured_records=structured_records,
+                    progress_callback=_update_ingest_progress
+                )
 
             t_ingest_end = time.time()
             logger.info(f"Job {job_id}: Ingestion completed in {t_ingest_end - t_ingest_start:.1f}s")
@@ -641,12 +656,27 @@ async def run_excel_ingestion_job(
 
                 if chunks_text_list:
                     combined_text = "\n\n---\n\n".join(chunks_text_list)
-                    await kb_service.ingest_document(
-                        kb_id=kb_id,
-                        document_text=combined_text,
-                        source=filename,
-                        parsed_path=output_path
+                    from app.core.llm.deepinfra_runtime import (
+                        build_trusted_privacy_context,
+                        privacy_request_context,
                     )
+
+                    excel_pgw_ctx = build_trusted_privacy_context(
+                        request_id=f"job-{job_id}",
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        session_id=f"job-{job_id}",
+                        agent_id=agent_id,
+                        source_module="jobs_worker",
+                        purpose="excel_document_ingestion",
+                    )
+                    with privacy_request_context(excel_pgw_ctx):
+                        await kb_service.ingest_document(
+                            kb_id=kb_id,
+                            document_text=combined_text,
+                            source=filename,
+                            parsed_path=output_path
+                        )
                     logger.info(f"Dual-Ingestion successfully generated {len(chunks_text_list)} text chunks for job {job_id}.")
             except Exception as dual_err:
                 logger.warning(f"Dual-Ingestion text chunking failed for job {job_id}: {dual_err}")
@@ -755,11 +785,26 @@ async def run_url_ingestion_job(
             # Step 3: Ingest Document (Chunking + Embeddings + Neo4j)
             await job_service.update_job_progress(job_id, status="processing", progress=60, current_step="Chunking and Graph Extraction")
             
-            ingest_result = await kb_service.ingest_document(
-                kb_id=kb_id, 
-                document_text="", 
-                documents_list=documents
+            from app.core.llm.deepinfra_runtime import (
+                build_trusted_privacy_context,
+                privacy_request_context,
             )
+
+            url_pgw_ctx = build_trusted_privacy_context(
+                request_id=f"job-{job_id}",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=f"job-{job_id}",
+                agent_id=agent_id,
+                source_module="jobs_worker",
+                purpose="url_document_ingestion",
+            )
+            with privacy_request_context(url_pgw_ctx):
+                ingest_result = await kb_service.ingest_document(
+                    kb_id=kb_id, 
+                    document_text="", 
+                    documents_list=documents
+                )
 
             if not ingest_result.get("success"):
                 error_msg = ingest_result.get("error", "Unknown ingestion error")

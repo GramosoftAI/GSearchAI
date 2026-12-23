@@ -325,11 +325,13 @@ async def rag_query(
             agent_id=agent_id,
             kb_id=kb_ids,
             user_id=user,
+            session_id=query_request.session_id,
             top_k=query_request.top_k or 15,
             max_depth=query_request.max_depth or 2,
             reasoning_enabled=(str(query_request.Reasoning).strip().lower() in ("true", "1", "yes")),
             memory_enabled=(str(query_request.Memory).strip().lower() in ("true", "1", "yes")),
             target_kb_id=query_request.target_kb_id,
+            request_id=getattr(request.state, "request_id", None),
         )
 
         if isinstance(response, dict) and response.get("type") == "clarification_needed":

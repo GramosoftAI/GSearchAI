@@ -439,6 +439,18 @@ async def generation_node(state: GraphState) -> dict:
         if isinstance(u, dict):
             usage_payload.update(u)
 
+    from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+
+    pgw_ctx = build_trusted_privacy_context(
+        request_id=state.get("request_id"),
+        tenant_id=state.get("tenant_id"),
+        user_id=state.get("user_id"),
+        session_id=state.get("session_id"),
+        agent_id=state.get("agent_id"),
+        source_module=state.get("source_module") or "rag_graph",
+        purpose="rag_stream_answer",
+    )
+
     stream_kwargs = {
         "query": query,
         "context": context_text,
@@ -446,6 +458,7 @@ async def generation_node(state: GraphState) -> dict:
         "agent_id": state.get("agent_id"),
         "agent_persona": agent_persona,
         "enable_thinking": False,
+        "privacy_context": pgw_ctx,
     }
     if ephem_trace_active:
         stream_kwargs["on_usage_callback"] = _on_ephem_usage

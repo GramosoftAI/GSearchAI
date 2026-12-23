@@ -22,14 +22,33 @@ async def embedding_job(ctx: Dict[Any, Any], kb_id: str, tenant_id: str, chunks:
         res = await db.execute(select(KnowledgeBase).filter(KnowledgeBase.id == uuid.UUID(kb_id)))
         kb = res.scalar_one_or_none()
         
-        if kb:
-            kb_name = kb.name or "Unknown Document"
-            global_identifiers = (kb.metadata_json or {}).get("global_identifiers", [])
-            
-            context_parts = [f"[Document Title: {kb_name}]"]
-            if global_identifiers:
-                context_parts.append(f"[Document Context: {', '.join(global_identifiers)}]")
-            context_header = "\n".join(context_parts)
+        if not kb:
+            raise ValueError(f"KnowledgeBase {kb_id} not found for embedding job")
+        if str(kb.tenant_id) != str(tenant_id):
+            raise PermissionError(
+                f"Tenant mismatch for KnowledgeBase {kb_id} in embedding job"
+            )
+
+        from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+
+        job_corr_id = ctx.get("job_id") if isinstance(ctx, dict) else None
+        pgw_ctx = build_trusted_privacy_context(
+            request_id=f"embjob-{job_corr_id or kb.id}",
+            tenant_id=str(kb.tenant_id),
+            user_id=str(kb.user_id) if kb.user_id is not None else None,
+            session_id=f"ingestion-{kb.id}",
+            agent_id=str(kb.agent_id) if kb.agent_id is not None else None,
+            source_module="embedding_worker",
+            purpose="kb_chunk_embedding",
+        )
+
+        kb_name = kb.name or "Unknown Document"
+        global_identifiers = (kb.metadata_json or {}).get("global_identifiers", [])
+        
+        context_parts = [f"[Document Title: {kb_name}]"]
+        if global_identifiers:
+            context_parts.append(f"[Document Context: {', '.join(global_identifiers)}]")
+        context_header = "\n".join(context_parts)
 
         texts_for_embedding = []
         for chunk in chunks:
@@ -45,7 +64,10 @@ async def embedding_job(ctx: Dict[Any, Any], kb_id: str, tenant_id: str, chunks:
                 texts_for_embedding.append(chunk["text"])
 
         # Generate embeddings in batch
-        embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts_for_embedding)
+        embeddings = await EmbeddingGenerator.generate_embeddings_batch(
+            texts_for_embedding,
+            privacy_context=pgw_ctx,
+        )
         
         for i, chunk in enumerate(chunks):
             chunk_id = uuid.uuid4()

@@ -110,7 +110,7 @@ class ProcessingManager:
 
         has_embeddings = False
         if chunks and self.config.privacy.can_use_external_embeddings():
-            has_embeddings = await self._compute_ephemeral_embeddings(chunks)
+            has_embeddings = await self._compute_ephemeral_embeddings(chunks, doc_ctx=ctx, doc_id=doc_id)
 
         await self.context_manager.update_context(
             doc_id,
@@ -127,18 +127,31 @@ class ProcessingManager:
         )
 
     @staticmethod
-    async def _compute_ephemeral_embeddings(chunks) -> bool:
+    async def _compute_ephemeral_embeddings(chunks, *, doc_ctx=None, doc_id: Optional[str] = None) -> bool:
         try:
             from app.core.llm.deepinfra import DeepInfraEmbeddingClient
+            from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
 
+            pgw_ctx = build_trusted_privacy_context(
+                request_id=f"instant-pdf-ingest-{doc_id or getattr(doc_ctx, 'doc_id', '')}",
+                tenant_id=getattr(doc_ctx, "tenant_id", None),
+                user_id=getattr(doc_ctx, "user_id", None),
+                session_id=getattr(doc_ctx, "session_id", None),
+                agent_id=getattr(doc_ctx, "agent_id", None),
+                source_module="instant_pdf_ingestion",
+                purpose="ephemeral_pdf_embedding",
+            )
             client = DeepInfraEmbeddingClient()
             texts = [c.content for c in chunks]
-            vectors = await client.generate_embeddings_batch(texts)
+            vectors = await client.generate_embeddings_batch(texts, privacy_context=pgw_ctx)
             if vectors and len(vectors) == len(chunks):
                 for chunk, vec in zip(chunks, vectors):
                     chunk.embedding = vec
                 return True
         except Exception as exc:
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(exc, AIGatewayError):
+                raise
             logger.warning(f"[INSTANT_PDF_PROC] Ephemeral embedding failed; using BM25-only fallback: {exc}")
         return False
 

@@ -79,15 +79,30 @@ async def generate_kb_summary_embedding(kb_id: str, db) -> None:
         Summary:
         """
         
+        from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+
+        pgw_ctx = build_trusted_privacy_context(
+            request_id=f"kb-summary-{kb.id}",
+            tenant_id=str(kb.tenant_id),
+            user_id=str(kb.user_id) if kb.user_id is not None else None,
+            session_id=f"kb-summary-{kb.id}",
+            agent_id=str(kb.agent_id) if kb.agent_id is not None else None,
+            source_module="kb_summary",
+            purpose="kb_summary_embedding",
+        )
+
         logger.info(f"Generating summary for KB: {kb.name} ({kb.id})")
         llm = DeepInfraLLMClient()
-        summary = await llm.generate(prompt, temperature=0.0)
+        summary = await llm.generate(prompt, temperature=0.0, privacy_context=pgw_ctx)
         
         logger.info(f"Generated Summary: {summary.strip()}")
         
         # Generate the semantic centroid embedding
         logger.info(f"Generating embedding for KB summary...")
-        embedding, _ = await EmbeddingGenerator.generate_embedding_with_usage(f"Title: {kb.name}\nSummary: {summary.strip()}")
+        embedding, _ = await EmbeddingGenerator.generate_embedding_with_usage(
+            f"Title: {kb.name}\nSummary: {summary.strip()}",
+            privacy_context=pgw_ctx,
+        )
         
         # Save to DB
         kb.summary_embedding = embedding

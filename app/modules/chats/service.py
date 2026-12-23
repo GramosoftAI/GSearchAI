@@ -352,6 +352,7 @@ class ChatService:
         top_k: int = 10,
         max_depth: int = 2,
         memory_window: int = DEFAULT_MEMORY_WINDOW,
+        request_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Send a message to an agent and get a response.
@@ -511,8 +512,10 @@ class ChatService:
                 agent_id=agent_id,
                 kb_id=kb_ids,
                 user_id=user_id,
+                session_id=session_id,
                 top_k=top_k,
                 max_depth=max_depth,
+                request_id=request_id,
             )
         except Exception as e:
             logger.error(f" RAG generation failed: {e}")

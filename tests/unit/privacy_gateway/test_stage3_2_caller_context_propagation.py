@@ -1,0 +1,854 @@
+"""Integration tests for Stage 3.2 Follow-up: Trusted DeepInfra Caller Context Propagation.
+
+Covers all 15 required scenarios:
+1. Valid authenticated RAG context reaches mocked DeepInfra transport.
+2. Valid WebSocket context reaches mocked DeepInfra transport.
+3. Valid Instant PDF context reaches mocked DeepInfra transport.
+4. Valid embedding ingestion context reaches mocked DeepInfra transport.
+5. Background jobs use actual KB tenant/user/agent ownership (and reject mismatches).
+6–10. Missing/blank/sentinel tenant_id, user_id, session_id, agent_id, request_id rejected.
+11. Concurrent requests with distinct tenant/user identities never leak context.
+12. ContextVar is reset after success.
+13. ContextVar is reset after exceptions.
+14. Startup probes do not invent identity or bypass enforcement.
+15. All failed-context cases result in zero DeepInfra transport calls.
+
+Zero real network calls or credentials; all transport goes through `httpx.MockTransport`.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock, MagicMock, patch
+import uuid
+
+import httpx
+import pytest
+
+from app.core import embeddings as embeddings_mod
+from app.core.llm import deepinfra as deepinfra_embed_mod
+from app.core.llm import deepinfra_llm as deepinfra_llm_mod
+from app.core.llm.deepinfra import DeepInfraEmbeddingClient
+from app.core.llm.deepinfra_adapter import DeepInfraProviderAdapter
+from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+from app.core.llm import deepinfra_runtime as rt_mod
+from app.core.llm.deepinfra_runtime import (
+    build_trusted_privacy_context,
+    get_active_privacy_context,
+    privacy_request_context,
+    resolve_privacy_context,
+)
+from app.core.llm.gateway import (
+    EgressContextValidationError,
+    ProviderRegistry,
+    UniversalAIGatewayClient,
+)
+from app.modules.privacy_gateway import PrivacyGateway, PrivacyGatewayConfig, PrivacyRequestContext
+
+MOCK_BASE_URL = "https://mock.deepinfra.local/v1/openai"
+MOCK_API_KEY = "di-synth-caller-prop-key-000"
+
+
+class _SSEBytes(httpx.AsyncByteStream):
+    def __init__(self, lines: List[str]) -> None:
+        self._lines = lines
+
+    async def __aiter__(self):
+        for line in self._lines:
+            yield (line + "\n").encode("utf-8")
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _RecordingGatewayClient(UniversalAIGatewayClient):
+    """Real UniversalAIGatewayClient that records validated caller PrivacyRequestContexts."""
+
+    def __init__(self, *args, recorded_contexts: List[PrivacyRequestContext], **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._recorded_contexts = recorded_contexts
+
+    async def generate_text(self, request, *, db=None):
+        self._recorded_contexts.append(request.context)
+        return await super().generate_text(request, db=db)
+
+    async def generate_with_usage(self, request, *, db=None):
+        self._recorded_contexts.append(request.context)
+        return await super().generate_with_usage(request, db=db)
+
+    async def stream_text(self, request, *, db=None):
+        self._recorded_contexts.append(request.context)
+        async for ev in super().stream_text(request, db=db):
+            yield ev
+
+    async def generate_embeddings(self, request, *, db=None):
+        self._recorded_contexts.append(request.context)
+        return await super().generate_embeddings(request, db=db)
+
+    async def rerank_documents(self, request, *, db=None):
+        self._recorded_contexts.append(request.context)
+        return await super().rerank_documents(request, db=db)
+
+
+def _install_mock_gateway(monkeypatch):
+    """Install a real UniversalAIGatewayClient backed by httpx.MockTransport globally."""
+    wire_requests: List[httpx.Request] = []
+    recorded_contexts: List[PrivacyRequestContext] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        wire_requests.append(request)
+        path = request.url.path
+        body = json.loads((await request.aread()).decode("utf-8") or "{}")
+
+        if path.endswith("/embeddings"):
+            inp = body.get("input", [])
+            items = inp if isinstance(inp, list) else [inp]
+            dim = int(getattr(embeddings_mod.settings, "embedding_dimension", 1024))
+            vec = [0.1 if j % 2 == 0 else 0.2 for j in range(dim)]
+            data = [
+                {"object": "embedding", "index": i, "embedding": vec}
+                for i in range(len(items))
+            ]
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": data, "model": body.get("model"), "usage": {"prompt_tokens": 5}},
+            )
+
+        if "rerank" in path:
+            docs = body.get("documents", [])
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"index": i, "relevance_score": 0.9 - (i * 0.1)}
+                        for i in range(len(docs))
+                    ],
+                    "usage": {"prompt_tokens": 7},
+                },
+            )
+
+        if body.get("stream"):
+            model_name = body.get("model", "mock-model")
+            sse_lines = [
+                f'data: {json.dumps({"id": "chatcmpl-s", "model": model_name, "choices": [{"index": 0, "delta": {"content": "Hello "}, "finish_reason": None}]})}',
+                f'data: {json.dumps({"id": "chatcmpl-s", "model": model_name, "choices": [{"index": 0, "delta": {"content": "grounded."}, "finish_reason": "stop"}]})}',
+                f'data: {json.dumps({"id": "chatcmpl-s", "model": model_name, "choices": [], "usage": {"prompt_tokens": 6, "completion_tokens": 2, "total_tokens": 8}})}',
+                "data: [DONE]",
+                "",
+            ]
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=_SSEBytes(sse_lines),
+            )
+
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "model": body.get("model", "mock-model"),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Verified answer."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 6, "completion_tokens": 2, "total_tokens": 8},
+            },
+        )
+
+    transport = httpx.MockTransport(_handler)
+    shared_async_client = httpx.AsyncClient(transport=transport)
+
+    async def _get_llm_client():
+        return shared_async_client
+
+    def _get_embed_client(_timeout: float):
+        return shared_async_client
+
+    gw = PrivacyGateway(PrivacyGatewayConfig(enabled=True, persistent_mappings_enabled=False))
+    adapter = DeepInfraProviderAdapter(
+        api_key_provider=lambda: MOCK_API_KEY,
+        base_url_provider=lambda: MOCK_BASE_URL,
+        http_client_getter=_get_llm_client,
+        embedding_http_client_getter=_get_embed_client,
+    )
+    registry = ProviderRegistry()
+    registry.register(adapter)
+    client = _RecordingGatewayClient(
+        privacy_gateway=gw,
+        registry=registry,
+        recorded_contexts=recorded_contexts,
+    )
+
+    monkeypatch.setattr(rt_mod, "_shared_deepinfra_gateway_client", client)
+    monkeypatch.setattr(rt_mod, "get_deepinfra_gateway_client", lambda: client)
+    monkeypatch.setattr(embeddings_mod.settings, "use_real_embeddings", True, raising=False)
+    embeddings_mod.EmbeddingGenerator._query_cache.clear()
+    # Prevent background DB usage logging tasks in unit tests
+    monkeypatch.setattr(DeepInfraLLMClient, "_log_usage_to_db", AsyncMock(return_value=None))
+    # Clear singleton client cache so patched runtime is always picked up
+    deepinfra_llm_mod._client = None
+    DeepInfraLLMClient._instance = None
+    embeddings_mod._deepinfra_client = None
+    return wire_requests, recorded_contexts, shared_async_client
+
+
+# ---------------------------------------------------------------------------
+# Tests 1–5: Valid caller context reaches mocked DeepInfra transport
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_1_valid_authenticated_rag_context_reaches_transport(monkeypatch):
+    wire, ctxs, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from app.modules.rag.graph.nodes import generation_node as gen_mod
+        from app.modules.rag.graph.nodes import retrieval_node as ret_mod
+        from app.modules.rag.service import RAGService
+
+        tenant_id = str(uuid.uuid4())
+        user_id = str(uuid.uuid4())
+        agent_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+        req_id = f"req-{uuid.uuid4().hex[:10]}"
+
+        # Direct _generate_answer_llm with explicit privacy_context
+        svc = RAGService.__new__(RAGService)
+        svc.tenant_id = tenant_id
+        svc.llm_client = DeepInfraLLMClient()
+        rag_ctx = build_trusted_privacy_context(
+            request_id=req_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            source_module="rag_service",
+            purpose="rag_generate_answer",
+        )
+        llm_resp = await svc._generate_answer_llm(
+            query="What is the policy?",
+            context="Policy states 30 days notice.",
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            privacy_context=rag_ctx,
+        )
+        assert "Verified answer." in llm_resp.answer
+        assert len(wire) == 1
+        assert ctxs[-1].tenant_id == tenant_id
+        assert ctxs[-1].user_id == user_id
+        assert ctxs[-1].session_id == session_id
+        assert ctxs[-1].agent_id == agent_id
+        assert ctxs[-1].request_id == req_id
+
+        # generation_node streaming with GraphState containing verified identity + request_id
+        state = {
+            "query": "Summarize attached notes",
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "request_id": req_id,
+            "source_module": "rag_websocket",
+            "system_prompt": "Be concise.",
+            "retrieved_chunks": [],
+        }
+        monkeypatch.setattr(gen_mod, "build_system_prompt", AsyncMock(return_value=("Be concise.", "Helpful")))
+        res = await gen_mod.generation_node(state)
+        assert "Hello grounded." in res["final_answer"]
+        assert len(wire) == 2
+        assert ctxs[-1].tenant_id == tenant_id
+        assert ctxs[-1].user_id == user_id
+        assert ctxs[-1].session_id == session_id
+        assert ctxs[-1].agent_id == agent_id
+        assert ctxs[-1].request_id == req_id
+        assert ctxs[-1].source_module == "rag_websocket"
+
+        # retrieval_node embedding with GraphState
+        monkeypatch.setattr(ret_mod, "RAGPipeline", MagicMock())
+        fake_db_cm = MagicMock()
+        fake_db_cm.__aenter__ = AsyncMock(return_value=MagicMock())
+        fake_db_cm.__aexit__ = AsyncMock(return_value=None)
+        with patch("app.core.database.get_db_with_tenant", return_value=fake_db_cm):
+            await embeddings_mod.EmbeddingGenerator.generate_embedding_with_usage(
+                "search policy",
+                is_query=True,
+                privacy_context=build_trusted_privacy_context(
+                    request_id=req_id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_id=agent_id,
+                    source_module="rag_graph",
+                    purpose="rag_query_embedding",
+                ),
+            )
+        assert len(wire) == 3
+        assert ctxs[-1].purpose == "rag_query_embedding"
+        assert get_active_privacy_context() is None
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_2_valid_websocket_context_reaches_transport(monkeypatch):
+    wire, ctxs, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from app.modules.rag import websocket_core as ws_core
+        from app.modules.rag.graph.nodes import generation_node as gen_mod
+
+        tenant_id = str(uuid.uuid4())
+        user_id = str(uuid.uuid4())
+        agent_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+
+        sent_events = []
+        raw_messages = iter([{"query": "Hello from WS", "session_id": session_id}])
+
+        class _FakeAdapter:
+            channel = "websocket"
+
+            async def receive(self, _ws):
+                try:
+                    return next(raw_messages)
+                except StopIteration:
+                    from fastapi import WebSocketDisconnect
+                    raise WebSocketDisconnect()
+
+            async def send(self, _ws, event):
+                sent_events.append(event)
+
+            async def send_error(self, _ws, msg):
+                sent_events.append(SimpleNamespace(type="error", error_detail=msg))
+
+        class _FakeGraph:
+            async def ainvoke(self, initial_state):
+                # Inside LangGraph task, generation_node must see valid identity & ContextVar
+                active = get_active_privacy_context()
+                assert active is not None
+                assert active.tenant_id == tenant_id
+                assert active.user_id == user_id
+                assert active.session_id == session_id
+                assert active.agent_id == agent_id
+                assert initial_state["request_id"].startswith("ws-")
+                monkeypatch.setattr(gen_mod, "build_system_prompt", AsyncMock(return_value=("Sys", "Help")))
+                out = await gen_mod.generation_node({**initial_state, "system_prompt": "Sys", "retrieved_chunks": []})
+                return {"final_answer": out["final_answer"], "sources": []}
+
+        class _FakeBuilder:
+            def compile(self):
+                return _FakeGraph()
+
+        chat_repo = MagicMock()
+        chat_repo.add_message = AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4()))
+        chat_repo.get_recent_messages = AsyncMock(return_value=[])
+        chat_service = SimpleNamespace(chat_repo=chat_repo, _format_memory_context=lambda **_kw: None)
+        rag_service = SimpleNamespace(llm_client=DeepInfraLLMClient())
+        db = MagicMock()
+        db.commit = AsyncMock(return_value=None)
+        db.rollback = AsyncMock(return_value=None)
+
+        with (
+            patch("app.modules.instant_pdf.integration.conversation_adapter.ConversationPDFAdapter.should_handle", AsyncMock(return_value=False)),
+            patch("app.modules.rag.graph.workflow.build_rag_graph", return_value=_FakeBuilder()),
+            patch("app.modules.analytics.repository.AnalyticsRepository", side_effect=RuntimeError("skip analytics")),
+        ):
+            await ws_core.run_unified_rag_websocket_loop(
+                websocket=MagicMock(),
+                db=db,
+                agent_id=agent_id,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                kb_ids=[],
+                adapter=_FakeAdapter(),
+                chat_service=chat_service,
+                rag_service=rag_service,
+                session_id=session_id,
+            )
+
+        assert len(wire) == 1
+        assert len(ctxs) == 1
+        assert ctxs[0].tenant_id == tenant_id
+        assert ctxs[0].user_id == user_id
+        assert ctxs[0].session_id == session_id
+        assert ctxs[0].agent_id == agent_id
+        assert ctxs[0].source_module == "rag_websocket"
+        assert ctxs[0].request_id.startswith("ws-")
+        assert get_active_privacy_context() is None
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_3_valid_instant_pdf_context_reaches_transport(monkeypatch):
+    wire, ctxs, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from app.modules.instant_pdf.config import InstantPDFConfig, PrivacyPolicyConfig
+        from app.modules.instant_pdf.context.lifecycle import EphemeralChunk, EphemeralDocumentContext
+        from app.modules.instant_pdf.intelligence.qa_engine import EphemeralQAEngine
+        from app.modules.instant_pdf.processing.manager import ProcessingManager
+
+        tenant_id = str(uuid.uuid4())
+        user_id = str(uuid.uuid4())
+        agent_id = str(uuid.uuid4())
+        session_id = str(uuid.uuid4())
+        doc_id = f"ephem-{uuid.uuid4().hex[:8]}"
+        req_id = f"pdf-req-{uuid.uuid4().hex[:8]}"
+
+        dim = int(getattr(embeddings_mod.settings, "embedding_dimension", 1024))
+        expected_vec = [0.1 if j % 2 == 0 else 0.2 for j in range(dim)]
+        chunk = EphemeralChunk(
+            chunk_id="c1",
+            doc_id=doc_id,
+            filename="policy.pdf",
+            page_number=1,
+            chunk_index=0,
+            content="Quarterly budget cap is 50000 USD.",
+            tokens=["quarterly", "budget", "cap", "50000", "usd"],
+            embedding=list(expected_vec),
+        )
+        doc = EphemeralDocumentContext(
+            doc_id=doc_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            filename="policy.pdf",
+            file_size_bytes=1234,
+            page_count=1,
+            chunks=[chunk],
+            has_embeddings=True,
+        )
+
+        # Processing manager batch embedding uses real doc ownership
+        ok = await ProcessingManager._compute_ephemeral_embeddings([chunk], doc_ctx=doc, doc_id=doc_id)
+        assert ok is True
+        assert chunk.embedding == expected_vec
+        assert ctxs[-1].tenant_id == tenant_id
+        assert ctxs[-1].user_id == user_id
+        assert ctxs[-1].session_id == session_id
+        assert ctxs[-1].agent_id == agent_id
+        assert ctxs[-1].source_module == "instant_pdf_ingestion"
+
+        # QA engine streaming answer with explicit request_id + real doc agent_id
+        cfg = InstantPDFConfig(
+            privacy=PrivacyPolicyConfig(
+                strict_local_only=False,
+                allow_external_embeddings=True,
+                allow_external_reranking=False,
+            )
+        )
+        qa = EphemeralQAEngine(config=cfg)
+        token_stream, citations, _ = await qa.stream_answer(
+            query="budget cap",
+            docs=[doc],
+            request_id=req_id,
+        )
+        assert citations
+        tokens = [t async for t in token_stream]
+        assert "".join(tokens) == "Hello grounded."
+        # Embedding call + stream_answer call both recorded with exact real identity
+        assert ctxs[-2].source_module == "instant_pdf"
+        assert ctxs[-2].purpose == "instant_pdf_query_embedding"
+        assert ctxs[-2].request_id == req_id
+        assert ctxs[-1].source_module == "instant_pdf"
+        assert ctxs[-1].purpose == "instant_pdf_stream_answer"
+        assert ctxs[-1].request_id == req_id
+        assert ctxs[-1].agent_id == agent_id
+        assert len(wire) == 3
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_4_valid_embedding_ingestion_context_reaches_transport(monkeypatch):
+    wire, ctxs, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from app.modules.knowledge_bases.kb_summary import generate_kb_summary_embedding
+
+        kb_id = uuid.uuid4()
+        tenant_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        agent_id = uuid.uuid4()
+
+        kb_obj = SimpleNamespace(
+            id=kb_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            name="HR Handbook",
+            dataset_schema=None,
+            summary_embedding=None,
+        )
+
+        exec_results = [
+            MagicMock(scalar_one_or_none=lambda: kb_obj),
+            MagicMock(scalars=lambda: MagicMock(all=lambda: ["Annual leave policy is 24 days."])),
+        ]
+        db = MagicMock()
+        db.execute = AsyncMock(side_effect=exec_results)
+        db.add = MagicMock()
+        db.commit = AsyncMock(return_value=None)
+        db.rollback = AsyncMock(return_value=None)
+
+        await generate_kb_summary_embedding(str(kb_id), db)
+
+        dim = int(getattr(embeddings_mod.settings, "embedding_dimension", 1024))
+        assert kb_obj.summary_embedding == [0.1 if j % 2 == 0 else 0.2 for j in range(dim)]
+        assert len(wire) == 2
+        for c in ctxs:
+            assert c.tenant_id == str(tenant_id)
+            assert c.user_id == str(user_id)
+            assert c.agent_id == str(agent_id)
+            assert c.session_id == f"kb-summary-{kb_id}"
+            assert c.request_id == f"kb-summary-{kb_id}"
+            assert c.source_module == "kb_summary"
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_5_background_embedding_job_uses_real_ownership_and_rejects_mismatch(monkeypatch):
+    wire, ctxs, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from app.worker.jobs import embedding as emb_job_mod
+
+        kb_id = uuid.uuid4()
+        tenant_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        agent_id = uuid.uuid4()
+        kb_obj = SimpleNamespace(
+            id=kb_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            name="Ops Guide",
+            metadata_json={},
+        )
+
+        db = MagicMock()
+        db.execute = AsyncMock(return_value=MagicMock(scalar_one_or_none=lambda: kb_obj))
+        db.add = MagicMock()
+        db.commit = AsyncMock(return_value=None)
+
+        db_cm = MagicMock()
+        db_cm.__aenter__ = AsyncMock(return_value=db)
+        db_cm.__aexit__ = AsyncMock(return_value=None)
+        redis = MagicMock()
+        redis.enqueue_job = AsyncMock(return_value=None)
+
+        monkeypatch.setattr(emb_job_mod, "AsyncSessionLocal", lambda: db_cm)
+
+        result = await emb_job_mod.embedding_job(
+            {"redis": redis, "job_id": "arq-job-42"},
+            str(kb_id),
+            str(tenant_id),
+            [{"text": "Service SLA is 99.9%", "chunk_index": 0}],
+        )
+        assert result["embedded_chunks"] == 1
+        assert len(wire) == 1
+        assert ctxs[0].tenant_id == str(tenant_id)
+        assert ctxs[0].user_id == str(user_id)
+        assert ctxs[0].agent_id == str(agent_id)
+        assert ctxs[0].session_id == f"ingestion-{kb_id}"
+        assert ctxs[0].request_id == "embjob-arq-job-42"
+        assert ctxs[0].source_module == "embedding_worker"
+
+        # Tenant mismatch must fail closed with zero additional transport calls
+        with pytest.raises(PermissionError, match="Tenant mismatch"):
+            await emb_job_mod.embedding_job(
+                {"redis": redis, "job_id": "arq-job-99"},
+                str(kb_id),
+                str(uuid.uuid4()),
+                [{"text": "Cross-tenant attempt", "chunk_index": 0}],
+            )
+        assert len(wire) == 1
+    finally:
+        await http_client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Tests 6–10 & 15: Missing/sentinel identity fields rejected (0 transport calls)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    ["tenant_id", "user_id", "session_id", "agent_id", "request_id"],
+)
+@pytest.mark.asyncio
+async def test_6_to_10_missing_identity_field_rejected_zero_transport_calls(monkeypatch, missing_field):
+    wire, _, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        fields = {
+            "request_id": f"req-{uuid.uuid4().hex[:8]}",
+            "tenant_id": str(uuid.uuid4()),
+            "user_id": str(uuid.uuid4()),
+            "session_id": str(uuid.uuid4()),
+            "agent_id": str(uuid.uuid4()),
+            "source_module": "unit_test",
+            "purpose": "negative_check",
+        }
+        fields[missing_field] = None
+
+        with pytest.raises(EgressContextValidationError) as exc_info:
+            build_trusted_privacy_context(**fields)
+        assert missing_field in exc_info.value.missing_fields
+
+        # Direct DeepInfra calls without bound context also fail closed with 0 wire calls
+        llm = DeepInfraLLMClient()
+        with pytest.raises(EgressContextValidationError):
+            await llm.generate_cloud("hello")
+        with pytest.raises(EgressContextValidationError):
+            await embeddings_mod.EmbeddingGenerator.generate_embedding("hello", is_query=True)
+
+        assert len(wire) == 0
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "",
+        "   ",
+        "default",
+        "DEFAULT",
+        "ephemeral",
+        "unknown",
+        "anonymous",
+        "system",
+        "00000000-0000-0000-0000-000000000000",
+    ],
+)
+@pytest.mark.asyncio
+async def test_15_forbidden_sentinels_and_default_agent_rejected_zero_transport_calls(monkeypatch, bad_value):
+    wire, _, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        with pytest.raises(EgressContextValidationError):
+            build_trusted_privacy_context(
+                request_id="req-1",
+                tenant_id=str(uuid.uuid4()),
+                user_id=str(uuid.uuid4()),
+                session_id=str(uuid.uuid4()),
+                agent_id=bad_value,
+                source_module="unit_test",
+                purpose="sentinel_check",
+            )
+
+        # Default EphemeralDocumentContext.agent_id == "default" MUST fail closed on external embedding
+        from app.modules.instant_pdf.context.lifecycle import EphemeralChunk, EphemeralDocumentContext
+        from app.modules.instant_pdf.processing.manager import ProcessingManager
+
+        doc = EphemeralDocumentContext(
+            doc_id="d1",
+            tenant_id=str(uuid.uuid4()),
+            user_id=str(uuid.uuid4()),
+            session_id=str(uuid.uuid4()),
+            filename="a.pdf",
+            file_size_bytes=10,
+            page_count=1,
+            # agent_id intentionally left at dataclass default "default"
+        )
+        chunk = EphemeralChunk(chunk_id="c1", doc_id="d1", filename="a.pdf", page_number=1, chunk_index=0, content="x")
+        with pytest.raises(EgressContextValidationError):
+            await ProcessingManager._compute_ephemeral_embeddings([chunk], doc_ctx=doc, doc_id="d1")
+
+        # execute_rag with no user_id and no agent.user_id must NOT use all-zero UUID
+        from app.modules.rag.service import execute_rag
+
+        fake_agent = SimpleNamespace(id=uuid.uuid4(), user_id=None)
+        fake_kb = SimpleNamespace(id=uuid.uuid4(), agent_id=fake_agent.id)
+        fake_session = SimpleNamespace(id=uuid.uuid4(), message_count=0)
+        fake_msg = SimpleNamespace(id=uuid.uuid4())
+        db = MagicMock()
+        db.commit = AsyncMock(return_value=None)
+
+        with (
+            patch("app.modules.rag.service.AgentRepository") as mock_ar,
+            patch("app.modules.rag.service.KnowledgeBaseRepository") as mock_kr,
+            patch("app.modules.chats.repository.ChatRepository") as mock_cr,
+        ):
+            mock_ar.return_value.get_by_id = AsyncMock(return_value=fake_agent)
+            mock_kr.return_value.list_by_agent = AsyncMock(return_value=([fake_kb], 1))
+            mock_cr.return_value.get_session_by_id = AsyncMock(return_value=fake_session)
+            mock_cr.return_value.add_message = AsyncMock(return_value=fake_msg)
+            mock_cr.return_value.get_recent_messages = AsyncMock(return_value=[])
+            with pytest.raises(EgressContextValidationError):
+                await execute_rag(
+                    db=db,
+                    tenant_id=str(uuid.uuid4()),
+                    agent_id=str(fake_agent.id),
+                    query="Tell me about the revenue numbers",
+                    session_id=str(fake_session.id),
+                    user_id=None,
+                    enable_memory=False,
+                    request_id="req-exec-1",
+                )
+
+        assert len(wire) == 0
+    finally:
+        await http_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_15_ai_gateway_errors_are_not_swallowed_in_callers(monkeypatch):
+    wire, _, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        from app.modules.instant_pdf.intelligence.reranker import EphemeralReranker
+        from app.modules.instant_pdf.intelligence.retriever import EphemeralHybridRetriever, RetrievedCandidate
+        from app.modules.instant_pdf.context.lifecycle import EphemeralChunk
+        from app.modules.instant_pdf.config import InstantPDFConfig, PrivacyPolicyConfig
+        from app.modules.rag.service import RAGService
+
+        # _generate_answer_llm must re-raise EgressContextValidationError instead of template fallback
+        svc = RAGService.__new__(RAGService)
+        svc.tenant_id = str(uuid.uuid4())
+        svc.llm_client = DeepInfraLLMClient()
+        with pytest.raises(EgressContextValidationError):
+            await svc._generate_answer_llm(
+                query="secret?",
+                context="Some context.",
+                tenant_id=svc.tenant_id,
+                agent_id=str(uuid.uuid4()),
+            )
+
+        # Retriever must re-raise AIGatewayError instead of BM25-only fallback
+        ret = EphemeralHybridRetriever()
+        with pytest.raises(EgressContextValidationError):
+            await ret._embed_query("query", privacy_context=None)
+
+        # Reranker must re-raise AIGatewayError instead of RRF fallback
+        cfg = InstantPDFConfig(privacy=PrivacyPolicyConfig(strict_local_only=False, allow_external_reranking=True))
+        reranker = EphemeralReranker(config=cfg)
+        c1 = RetrievedCandidate(chunk=EphemeralChunk("1", "d", "f.pdf", 1, 0, "a"), doc_page_count=1)
+        c2 = RetrievedCandidate(chunk=EphemeralChunk("2", "d", "f.pdf", 1, 1, "b"), doc_page_count=1)
+        with patch("app.core.config.get_settings", return_value=SimpleNamespace(model_reranker="Qwen/Qwen3-Reranker-4B")):
+            with pytest.raises(EgressContextValidationError):
+                await reranker.rerank("query", [c1, c2], privacy_context=None)
+
+        assert len(wire) == 0
+    finally:
+        await http_client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Test 11: Concurrent requests with distinct tenant/user never leak context
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_11_concurrent_distinct_tenant_user_contexts_never_leak(monkeypatch):
+    wire, ctxs, http_client = _install_mock_gateway(monkeypatch)
+    try:
+        llm = DeepInfraLLMClient()
+        barrier = asyncio.Event()
+        observed_in_task: Dict[str, PrivacyRequestContext] = {}
+
+        async def _run_tenant(label: str, tenant_id: str, user_id: str, session_id: str, agent_id: str):
+            ctx = build_trusted_privacy_context(
+                request_id=f"req-{label}",
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                source_module="concurrency_test",
+                purpose="tenant_isolation",
+            )
+            with privacy_request_context(ctx):
+                if label == "A":
+                    await barrier.wait()
+                else:
+                    await asyncio.sleep(0.01)
+                    barrier.set()
+                await llm.generate_cloud(f"Query from {label}")
+                await embeddings_mod.EmbeddingGenerator.generate_embedding(f"embed {label}", is_query=True)
+                active = get_active_privacy_context()
+                assert active is not None
+                observed_in_task[label] = active
+            assert get_active_privacy_context() is None
+
+        t_a, u_a, s_a, a_a = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        t_b, u_b, s_b, a_b = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+
+        await asyncio.gather(
+            _run_tenant("A", t_a, u_a, s_a, a_a),
+            _run_tenant("B", t_b, u_b, s_b, a_b),
+        )
+
+        assert observed_in_task["A"].tenant_id == t_a
+        assert observed_in_task["A"].user_id == u_a
+        assert observed_in_task["B"].tenant_id == t_b
+        assert observed_in_task["B"].user_id == u_b
+
+        by_req = {}
+        for c in ctxs:
+            by_req.setdefault(c.request_id, set()).add((c.tenant_id, c.user_id, c.session_id, c.agent_id))
+        assert by_req["req-A"] == {(t_a, u_a, s_a, a_a)}
+        assert by_req["req-B"] == {(t_b, u_b, s_b, a_b)}
+        assert len(wire) == 4
+        assert get_active_privacy_context() is None
+    finally:
+        await http_client.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Tests 12 & 13: ContextVar reset after success and after exceptions
+# ---------------------------------------------------------------------------
+
+
+def test_12_and_13_contextvar_reset_after_success_and_exception():
+    assert get_active_privacy_context() is None
+    ctx = build_trusted_privacy_context(
+        request_id="req-ok",
+        tenant_id=str(uuid.uuid4()),
+        user_id=str(uuid.uuid4()),
+        session_id=str(uuid.uuid4()),
+        agent_id=str(uuid.uuid4()),
+        source_module="unit_test",
+        purpose="reset_check",
+    )
+
+    with privacy_request_context(ctx) as active:
+        assert active == ctx
+        assert get_active_privacy_context() == ctx
+    assert get_active_privacy_context() is None
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with privacy_request_context(ctx):
+            assert get_active_privacy_context() == ctx
+            raise RuntimeError("boom")
+    assert get_active_privacy_context() is None
+
+    with pytest.raises(EgressContextValidationError):
+        resolve_privacy_context(None)
+
+
+# ---------------------------------------------------------------------------
+# Test 14: Startup probes do not invent identity or bypass enforcement
+# ---------------------------------------------------------------------------
+
+
+def test_14_startup_probe_skips_external_calls_without_inventing_identity():
+    main_path = Path("app/main.py")
+    src = main_path.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    # Confirm no EmbeddingGenerator warmup probe or direct httpx keep-warm POST remains in app/main.py
+    assert "embedding warmup probe at startup" not in src
+    assert "keep_warm_embedding_model" not in src
+    assert "keep-warm ping" not in src
+    assert "Skipping external startup embedding warmup probe" in src
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "generate_embedding":
+                pytest.fail("app/main.py must not invoke EmbeddingGenerator.generate_embedding at startup")
+            if node.func.attr == "AsyncClient" and isinstance(node.func.value, ast.Name) and node.func.value.id == "httpx":
+                pytest.fail("app/main.py must not instantiate direct httpx.AsyncClient for startup warmup")

@@ -21,6 +21,8 @@ class EphemeralReranker:
         query: str,
         candidates: List[RetrievedCandidate],
         top_n: Optional[int] = None,
+        *,
+        privacy_context=None,
     ) -> List[RetrievedCandidate]:
         from ..observability.sanitization import summarize_candidates
         from ..observability.tracing import get_active_instant_pdf_trace
@@ -77,7 +79,13 @@ class EphemeralReranker:
                 llm = DeepInfraLLMClient.get_instance()
                 docs_text = [c.chunk.content for c in candidates]
                 reranked = await asyncio.wait_for(
-                    llm.rerank_documents(query=query, documents=docs_text, model=model_reranker, top_n=limit),
+                    llm.rerank_documents(
+                        query=query,
+                        documents=docs_text,
+                        model=model_reranker,
+                        top_n=limit,
+                        privacy_context=privacy_context,
+                    ),
                     timeout=10.0,
                 )
                 if not reranked:
@@ -114,6 +122,11 @@ class EphemeralReranker:
                     )
                 return result
             except Exception as exc:
+                from app.core.llm.gateway.exceptions import AIGatewayError
+                if isinstance(exc, AIGatewayError):
+                    if rerank_span is not None:
+                        rerank_span.set_error(exc, metadata={"fallback": "none", "degraded": False})
+                    raise
                 logger.debug(f"[INSTANT_PDF_RERANK] Reranker fallback to RRF: {exc}")
                 result = candidates[:limit]
                 if rerank_span is not None:

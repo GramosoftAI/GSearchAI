@@ -88,6 +88,9 @@ class EphemeralHybridRetriever:
         query: str,
         docs: Sequence[EphemeralDocumentContext],
         top_k: Optional[int] = None,
+        *,
+        request_id: Optional[str] = None,
+        privacy_context=None,
     ) -> List[RetrievedCandidate]:
         from ..observability.sanitization import (
             sanitize_text_for_trace,
@@ -163,7 +166,27 @@ class EphemeralHybridRetriever:
             ) if trace is not None else _NullContext() as vec_span:
                 if any_embeddings and external_emb_allowed:
                     self._last_embed_error = None
-                    q_vec = await self._embed_query(query)
+                    embed_ctx = privacy_context
+                    if embed_ctx is None:
+                        from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+                        from app.core.llm.gateway import EgressContextValidationError
+                        owners = {(d.tenant_id, d.user_id, d.session_id, d.agent_id) for d in docs}
+                        if len(owners) != 1:
+                            raise EgressContextValidationError(
+                                "Mixed document ownership detected; refusing to share privacy context for query embedding.",
+                                operation="instant_pdf_query_embedding",
+                            )
+                        t_id, u_id, s_id, a_id = next(iter(owners))
+                        embed_ctx = build_trusted_privacy_context(
+                            request_id=request_id,
+                            tenant_id=t_id,
+                            user_id=u_id,
+                            session_id=s_id,
+                            agent_id=a_id,
+                            source_module="instant_pdf",
+                            purpose="instant_pdf_query_embedding",
+                        )
+                    q_vec = await self._embed_query(query, privacy_context=embed_ctx)
                     if q_vec:
                         vec_scores = [
                             _cosine_similarity(q_vec, c.embedding) if c.embedding else 0.0
@@ -284,13 +307,16 @@ class EphemeralHybridRetriever:
             if ret_span is not None:
                 ret_span.end()
 
-    async def _embed_query(self, query: str) -> Optional[List[float]]:
+    async def _embed_query(self, query: str, *, privacy_context=None) -> Optional[List[float]]:
         try:
             from app.core.llm.deepinfra import DeepInfraEmbeddingClient
 
             client = DeepInfraEmbeddingClient()
-            return await client.generate_embedding(query)
+            return await client.generate_embedding(query, privacy_context=privacy_context)
         except Exception as exc:
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(exc, AIGatewayError):
+                raise
             from ..observability.sanitization import sanitize_error
 
             self._last_embed_error = sanitize_error(exc)

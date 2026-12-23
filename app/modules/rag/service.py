@@ -730,9 +730,32 @@ class RAGService:
         skip_search: bool = False,
         memory_task: Optional['asyncio.Task'] = None,
         target_kb_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        privacy_context: Optional[Any] = None,
     ):
         logger.info(f" RAG Service: Streaming answer for agent={agent_id}, kb={kb_id}")
-        
+
+        from app.core.llm.deepinfra_runtime import (
+            build_trusted_privacy_context,
+            privacy_request_context,
+        )
+        from app.core.llm.gateway import validate_egress_context
+        from app.core.llm.gateway.exceptions import AIGatewayError
+
+        pgw_ctx = (
+            validate_egress_context(privacy_context, operation="rag_stream_answer")
+            if privacy_context is not None
+            else build_trusted_privacy_context(
+                request_id=request_id,
+                tenant_id=self.tenant_id,
+                user_id=user_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                source_module="rag_service",
+                purpose="rag_stream_answer",
+            )
+        )
+
         import time
         trace_start_time = time.time()
         # Ensure query length is safe for logging
@@ -926,9 +949,27 @@ class RAGService:
             
             logger.info(f"[TRACE_E2E] [ENTRY] QueryAnalyzer.analyze_query - Input: '{short_query}'")
             # Step 2 Latency Fix: Gather QueryAnalyzer and original Query Embedding concurrently
-            analysis_task = asyncio.create_task(analyzer.analyze_query(query, kb_context=kb_context, chat_history=chat_history, tenant_id=self.tenant_id, user_id=user_id, session_id=session_id))
-            embed_task = asyncio.create_task(EmbeddingGenerator.generate_embedding_with_usage(query, is_query=True))
-            
+            # Bind ContextVar strictly around create_task (Python copies context into each child task);
+            # token is reset in `finally` before any `await` or `yield`.
+            with privacy_request_context(pgw_ctx):
+                analysis_task = asyncio.create_task(
+                    analyzer.analyze_query(
+                        query,
+                        kb_context=kb_context,
+                        chat_history=chat_history,
+                        tenant_id=self.tenant_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                    )
+                )
+                embed_task = asyncio.create_task(
+                    EmbeddingGenerator.generate_embedding_with_usage(
+                        query,
+                        is_query=True,
+                        privacy_context=pgw_ctx,
+                    )
+                )
+
             analysis, embed_res = await asyncio.gather(analysis_task, embed_task)
             analyzer_latency = time.time() - analyzer_start
             logger.info(f"[TRACE_E2E] [EXIT] QueryAnalyzer + Embed (Concurrent) - Output: {getattr(analysis, 'intent', 'Unknown')} - Latency: {analyzer_latency:.2f}s")
@@ -1341,8 +1382,16 @@ class RAGService:
                 gather_start = time.time()
                 try:
                     # 1. Concurrently run the 2 primary legs: vector subquery + tabular SQL engine
+                    with privacy_request_context(pgw_ctx):
+                        vec_leg_task = asyncio.create_task(
+                            asyncio.wait_for(run_vector_leg(vector_subquery, "Vector-Only Subq"), timeout=_RAG_TIMEOUT_SECONDS)
+                        )
+                        tab_leg_task = asyncio.create_task(
+                            asyncio.wait_for(run_tabular_leg(), timeout=_RAG_TIMEOUT_SECONDS)
+                        )
                     res = await asyncio.gather(
-                        asyncio.wait_for(run_vector_leg(vector_subquery, "Vector-Only Subq"), timeout=_RAG_TIMEOUT_SECONDS),
+                        vec_leg_task,
+                        tab_leg_task,
                         asyncio.wait_for(run_tabular_leg(), timeout=30.0),
                         return_exceptions=True
                     )
@@ -1417,24 +1466,30 @@ class RAGService:
                 logger.info(f"[TRACE_E2E] [ENTRY] RAGPipeline.query - Input: '{short_query}'")
                 vec_start = time.time()
                 try:
+                    with privacy_request_context(pgw_ctx):
+                        single_pipe_task = asyncio.create_task(
+                            self.pipeline.query(
+                                query=query,
+                                agent_id=agent_id,
+                                kb_id=kb_ids,
+                                user_id=user_id,
+                                session_id=session_id,
+                                top_k=top_k,
+                                max_depth=max_depth,
+                                kb_context=kb_context,
+                                analysis=analysis,
+                                query_embedding_tuple=embed_res
+                            )
+                        )
                     res = await asyncio.wait_for(
-                        self.pipeline.query(
-                            query=query,
-                            agent_id=agent_id,
-                            kb_id=kb_ids,
-                            user_id=user_id,
-                            session_id=session_id,
-                            top_k=top_k,
-                            max_depth=max_depth,
-                            kb_context=kb_context,
-                            analysis=analysis,
-                            query_embedding_tuple=embed_res
-                        ),
+                        single_pipe_task,
                         timeout=_RAG_TIMEOUT_SECONDS
                     )
                     vec_latency = time.time() - vec_start
                     logger.info(f"[TRACE_E2E] [EXIT] RAGPipeline.query - Output: {len(res.chunks) if res and res.chunks else 0} chunks - Latency: {vec_latency:.2f}s")
                     context = res
+                except AIGatewayError:
+                    raise
                 except Exception as e:
                     logger.error(f"Vector query failed: {e}")
                     context = None
@@ -1635,18 +1690,22 @@ class RAGService:
                 try:
                     logger.info(f"[TRACE_E2E] [ENTRY] RAGPipeline.query - Input: '{short_query}'")
                     pipeline_start = time.time()
+                    with privacy_request_context(pgw_ctx):
+                        fallback_pipe_task = asyncio.create_task(
+                            self.pipeline.query(
+                                query=query,
+                                agent_id=agent_id,
+                                kb_id=kb_ids,
+                                user_id=user_id,
+                                session_id=session_id,
+                                top_k=top_k,
+                                max_depth=max_depth,
+                                analysis=analysis,
+                                query_embedding_tuple=embed_res if 'embed_res' in locals() else None,
+                            )
+                        )
                     context = await asyncio.wait_for(
-                        self.pipeline.query(
-                            query=query,
-                            agent_id=agent_id,
-                            kb_id=kb_ids,
-                            user_id=user_id,
-                            session_id=session_id,
-                            top_k=top_k,
-                            max_depth=max_depth,
-                            analysis=analysis,
-                            query_embedding_tuple=embed_res if 'embed_res' in locals() else None,
-                        ),
+                        fallback_pipe_task,
                         timeout=_RAG_TIMEOUT_SECONDS,
                     )
                     pipeline_latency = time.time() - pipeline_start
@@ -1883,6 +1942,7 @@ class RAGService:
                 agent_persona=agent_persona,
                 enable_thinking=False,
                 on_usage_callback=handle_usage,
+                privacy_context=pgw_ctx,
             ):
                 full_answer.append(chunk)
                 yield chunk
@@ -1984,6 +2044,8 @@ class RAGService:
         reasoning_enabled: bool = True,
         memory_enabled: bool = True,
         target_kb_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        privacy_context: Optional[Any] = None,
     ) -> dict:
         logger.info(f" RAG Service: Generating answer for agent={agent_id}, kb={kb_id}")
         start_time_total = datetime.now()
@@ -2033,6 +2095,27 @@ class RAGService:
                 "answer": None,
                 "sources": [],
             }
+
+        from app.core.llm.deepinfra_runtime import (
+            build_trusted_privacy_context,
+            privacy_request_context,
+        )
+        from app.core.llm.gateway import validate_egress_context
+        from app.core.llm.gateway.exceptions import AIGatewayError
+
+        pgw_ctx = (
+            validate_egress_context(privacy_context, operation="rag_generate_answer")
+            if privacy_context is not None
+            else build_trusted_privacy_context(
+                request_id=request_id,
+                tenant_id=self.tenant_id,
+                user_id=user_id,
+                session_id=session_id,
+                agent_id=agent_id,
+                source_module="rag_service",
+                purpose="rag_generate_answer",
+            )
+        )
 
         effective_target_kb_id = str(target_kb_id) if target_kb_id else None
         if not effective_target_kb_id and session_id:
@@ -2442,22 +2525,27 @@ RESPONSE FORMAT
         )
         if should_query_docs:
             try:
-                context = await asyncio.wait_for(
-                    self.pipeline.query(
-                        query=query,
-                        agent_id=agent_id,
-                        kb_id=kb_id,
-                        user_id=user_id,
-                        top_k=top_k,
-                        max_depth=max_depth,
-                        analysis=analysis,
-                        query_embedding_tuple=embed_res if 'embed_res' in locals() else None
-                    ),
-                    timeout=_RAG_TIMEOUT_SECONDS,
-                )
+                with privacy_request_context(pgw_ctx):
+                    context = await asyncio.wait_for(
+                        self.pipeline.query(
+                            query=query,
+                            agent_id=agent_id,
+                            kb_id=kb_id,
+                            user_id=user_id,
+                            top_k=top_k,
+                            max_depth=max_depth,
+                            analysis=analysis,
+                            query_embedding_tuple=embed_res if 'embed_res' in locals() else None
+                        ),
+                        timeout=_RAG_TIMEOUT_SECONDS,
+                    )
             except asyncio.TimeoutError:
                 try:
-                    query_embedding = await EmbeddingGenerator.generate_embedding(query, is_query=True)
+                    query_embedding = await EmbeddingGenerator.generate_embedding(
+                        query,
+                        is_query=True,
+                        privacy_context=pgw_ctx,
+                    )
                     seed_chunks = await self.pipeline._retrieve_seed_chunks(
                         kb_ids=kb_ids,
                         query_embedding=query_embedding,
@@ -2501,6 +2589,8 @@ RESPONSE FORMAT
                             "answer": None,
                             "sources": [],
                         }
+            except AIGatewayError:
+                raise
             except Exception as e:
                 if not hybrid_merge_context:
                     return {
@@ -2703,6 +2793,7 @@ RESPONSE FORMAT
             agent_id=agent_id,
             agent_persona=agent_persona,
             model=model_to_use,
+            privacy_context=pgw_ctx,
         )
         answer = llm_response.answer
 
@@ -2980,6 +3071,9 @@ RESPONSE FORMAT
             )
             return llm_response
         except Exception as e:
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
             logger.warning(
                 f"Phase 3 failed ({e}). Falling back to template generation..."
             )
@@ -3139,6 +3233,8 @@ async def execute_rag(
     target_kb_id: Optional[str] = None,
     kb_ids: Optional[List[str]] = None,
     on_event: Optional[Callable[[Any], Any]] = None,
+    request_id: Optional[str] = None,
+    privacy_context: Optional[Any] = None,
 ) -> dict:
     """
     Unified RAG Execution Service.
@@ -3290,6 +3386,25 @@ async def execute_rag(
         chat_history_str = "\n".join(turns)
 
     rag_service = RAGService(db=db, tenant_id=tenant_id)
+    from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+    from app.core.llm.gateway import validate_egress_context
+
+    # SECURITY: Never pass the all-zero DB fallback UUID into PrivacyRequestContext.
+    pgw_user_id = user_id or (str(agent.user_id) if agent and agent.user_id else None)
+    safe_source = "".join(ch if ch.isalnum() or ch in "_.:-" else "_" for ch in str(source or "api"))[:48]
+    pgw_ctx = (
+        validate_egress_context(privacy_context, operation="rag_execute")
+        if privacy_context is not None
+        else build_trusted_privacy_context(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            user_id=pgw_user_id,
+            session_id=active_session_id,
+            agent_id=agent_id,
+            source_module=f"rag_execute_{safe_source}",
+            purpose="rag_chat_turn",
+        )
+    )
     response_buffer = []
     collected_sources = []
     has_error = False
@@ -3309,6 +3424,7 @@ async def execute_rag(
             max_depth=max_depth,
             memory_task=memory_task,
             target_kb_id=target_kb_id,
+            privacy_context=pgw_ctx,
         ):
             if chunk.startswith("{"):
                 try:
@@ -3340,7 +3456,10 @@ async def execute_rag(
                     elif parsed.get("type") == "history_bypass":
                         history_prompt = parsed["history_prompt"]
                         try:
-                            full_response_text = await rag_service.llm_client.generate_cloud(prompt=history_prompt)
+                            full_response_text = await rag_service.llm_client.generate_cloud(
+                                prompt=history_prompt,
+                                privacy_context=pgw_ctx,
+                            )
                             response_buffer.append(full_response_text)
                             await _emit_event(LoopEvent(type="token", text=full_response_text))
                             break

@@ -11,6 +11,7 @@ class RAGQueryRequest(BaseModel):
     """User RAG query request (Hiding IDs in path)"""
 
     query: str = Field(..., min_length=5, max_length=2000, description="User query")
+    session_id: Optional[str] = Field(None, description="Verified conversation session ID for privacy context propagation")
     target_kb_id: Optional[str] = Field(None, description="User-selected KB ID to resolve ambiguous file routing")
     Reasoning: Optional[str] = Field("True", description="Whether to return detailed graph reasoning path")
     Memory: Optional[str] = Field("True", description="Whether to use conversational memory context")

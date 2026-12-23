@@ -32,13 +32,69 @@ class EphemeralQAEngine:
         self.retriever = EphemeralHybridRetriever(self.config)
         self.reranker = EphemeralReranker(self.config)
 
+    @staticmethod
+    def _build_docs_privacy_context(
+        docs: Sequence[EphemeralDocumentContext],
+        *,
+        request_id: Optional[str],
+        purpose: str,
+        privacy_context=None,
+    ):
+        from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+        from app.core.llm.gateway import EgressContextValidationError, validate_egress_context
+
+        if privacy_context is not None:
+            return validate_egress_context(privacy_context, operation=purpose)
+        if not docs:
+            raise EgressContextValidationError(
+                "Ephemeral PDF documents are required to derive trusted privacy context.",
+                operation=purpose,
+            )
+        owners = {(d.tenant_id, d.user_id, d.session_id, d.agent_id) for d in docs}
+        if len(owners) != 1:
+            raise EgressContextValidationError(
+                "Mixed document ownership detected; refusing to share privacy context across owners.",
+                operation=purpose,
+            )
+        tenant_id, user_id, session_id, agent_id = next(iter(owners))
+        return build_trusted_privacy_context(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            session_id=session_id,
+            agent_id=agent_id,
+            source_module="instant_pdf",
+            purpose=purpose,
+        )
+
     async def prepare_evidence(
         self,
         query: str,
         docs: Sequence[EphemeralDocumentContext],
+        *,
+        request_id: Optional[str] = None,
+        privacy_context=None,
     ) -> Tuple[str, List[EphemeralCitation], int]:
-        candidates = await self.retriever.retrieve(query=query, docs=docs)
-        reranked = await self.reranker.rerank(query=query, candidates=candidates)
+        candidates = await self.retriever.retrieve(
+            query=query,
+            docs=docs,
+            request_id=request_id,
+            privacy_context=privacy_context,
+        )
+        rerank_ctx = privacy_context
+        if rerank_ctx is None and self.config.privacy.can_use_external_reranking() and len(candidates) > 1:
+            from app.core.config import get_settings
+            if getattr(get_settings(), "model_reranker", None):
+                rerank_ctx = self._build_docs_privacy_context(
+                    docs,
+                    request_id=request_id,
+                    purpose="instant_pdf_rerank",
+                )
+        reranked = await self.reranker.rerank(
+            query=query,
+            candidates=candidates,
+            privacy_context=rerank_ctx,
+        )
         context_str, citations, doc_max_pages = EvidenceBuilder.build_context_and_citations(
             reranked, max_chunks=self.config.max_context_chunks
         )
@@ -50,6 +106,9 @@ class EphemeralQAEngine:
         query: str,
         docs: Sequence[EphemeralDocumentContext],
         chat_history: Optional[str] = None,
+        *,
+        request_id: Optional[str] = None,
+        privacy_context=None,
     ) -> Tuple[AsyncIterator[str], List[EphemeralCitation], int]:
         from ..observability.sanitization import sanitize_text_for_trace
         from ..observability.tracing import (
@@ -59,7 +118,22 @@ class EphemeralQAEngine:
         )
 
         trace = get_active_instant_pdf_trace()
-        context_str, citations, max_page = await self.prepare_evidence(query=query, docs=docs)
+        context_str, citations, max_page = await self.prepare_evidence(
+            query=query,
+            docs=docs,
+            request_id=request_id,
+            privacy_context=privacy_context,
+        )
+        stream_pgw_ctx = (
+            self._build_docs_privacy_context(
+                docs,
+                request_id=request_id,
+                purpose="instant_pdf_stream_answer",
+                privacy_context=privacy_context,
+            )
+            if citations
+            else None
+        )
 
         async def _token_generator() -> AsyncIterator[str]:
             if not citations:
@@ -113,6 +187,7 @@ class EphemeralQAEngine:
                     agent_persona={"system_prompt": _SYSTEM_PROMPT},
                     enable_thinking=False,
                     on_usage_callback=_on_usage,
+                    privacy_context=stream_pgw_ctx,
                 ):
                     if token:
                         if gen_span is not None:

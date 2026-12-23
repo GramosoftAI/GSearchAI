@@ -524,6 +524,7 @@ async def send_message(
                 session_id=clean_session_id,
                 top_k=body.top_k or 10,
                 max_depth=body.max_depth or 2,
+                request_id=getattr(request.state, "request_id", None),
             )
 
             # ============= KNOWLEDGE FLYWHEEL (Sync Session to Graph) =============

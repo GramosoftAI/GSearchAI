@@ -3,6 +3,7 @@ import logging
 import httpx
 import os
 import time
+import uuid
 from typing import Awaitable, Callable, Optional
 from uuid import UUID
 from fastapi import WebSocket, WebSocketDisconnect
@@ -233,6 +234,27 @@ async def run_unified_rag_websocket_loop(
             ephemeral_trace_session = None
             ephemeral_max_page = 0
 
+            # Build validated per-turn PrivacyRequestContext from verified auth/session ownership.
+            # Note: request_id is a per-turn correlation UUID (matching app/core/middleware.py),
+            # while all ownership fields (tenant_id, user_id, session_id, agent_id) come strictly
+            # from verified WebSocket auth and persisted session/agent ownership.
+            from app.core.llm.deepinfra_runtime import (
+                build_trusted_privacy_context,
+                privacy_request_context,
+            )
+
+            turn_source_module = "embed_websocket" if channel == "embed" else "rag_websocket"
+            turn_request_id = f"ws-{uuid.uuid4().hex}"
+            turn_privacy_ctx = build_trusted_privacy_context(
+                request_id=turn_request_id,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=active_session_id,
+                agent_id=agent_id,
+                source_module=turn_source_module,
+                purpose="rag_websocket_turn",
+            )
+
             if has_ephemeral_pdfs:
                 is_dashboard_obs = channel != "embed"
                 ephem_res = await ConversationPDFAdapter.retrieve_evidence(
@@ -245,6 +267,7 @@ async def run_unified_rag_websocket_loop(
                     enable_observability=is_dashboard_obs,
                     keep_trace_open=is_dashboard_obs,
                     conversation_id=active_session_id,
+                    request_id=turn_request_id,
                 )
                 if ephem_res.error:
                     has_error = True
@@ -273,6 +296,8 @@ async def run_unified_rag_websocket_loop(
                         "agent_id": agent_id,
                         "session_id": active_session_id,
                         "user_id": user_id,
+                        "request_id": turn_request_id,
+                        "source_module": turn_source_module,
                         "kb_ids": kb_ids,
                         "chat_history": chat_history_str,
                         "skip_search": False,
@@ -298,7 +323,8 @@ async def run_unified_rag_websocket_loop(
                         initial_state["target_kb_id"] = effective_target_kb
                         
                     graph = build_rag_graph().compile()
-                    graph_task = asyncio.create_task(graph.ainvoke(initial_state))
+                    with privacy_request_context(turn_privacy_ctx):
+                        graph_task = asyncio.create_task(graph.ainvoke(initial_state))
                     
                     # Watchdog: ensure sentinel None is queued if graph_task dies prematurely
                     def _on_graph_done(t):

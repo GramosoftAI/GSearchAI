@@ -199,6 +199,7 @@ class InstantPDFOrchestrator:
         session_id: Optional[str],
         doc_ids: Optional[List[str]] = None,
         agent_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Tuple[str, List[EphemeralCitation], int, List[str]]:
         """Acquire ready ephemeral documents (session or agent-scoped), retrieve & rerank evidence."""
         from .observability.sanitization import summarize_documents
@@ -299,6 +300,7 @@ class InstantPDFOrchestrator:
             context_str, citations, max_page = await self.qa_engine.prepare_evidence(
                 query=query,
                 docs=acquired_docs,
+                request_id=request_id,
             )
             doc_names = [d.filename for d in acquired_docs]
             return context_str, citations, max_page, doc_names
@@ -326,6 +328,8 @@ class InstantPDFOrchestrator:
         session_id: Optional[str],
         doc_ids: Optional[List[str]] = None,
         chat_history: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Tuple[AsyncIterator[str], List[EphemeralCitation], int]:
         """Acquire all target ready documents with ref-count protection and stream grounded answer."""
         from .observability.sanitization import summarize_documents
@@ -400,6 +404,7 @@ class InstantPDFOrchestrator:
                 query=query,
                 docs=acquired_docs,
                 chat_history=chat_history,
+                request_id=request_id,
             )
 
             async def _managed_stream() -> AsyncIterator[str]:
