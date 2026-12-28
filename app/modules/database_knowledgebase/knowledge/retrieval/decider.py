@@ -14,6 +14,7 @@ import logging
 from typing import Protocol, List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 
+from app.core.llm.gateway import AIGatewayError, GatewayOpenAICompatClient
 from .analyzer import QuestionFrame
 
 logger = logging.getLogger(__name__)
@@ -111,43 +112,39 @@ class LLMDecider:
             for c in candidates[:5]
         ]
 
-        # Call DeepInfra if configured, otherwise fallback gracefully
+        # Call DeepInfra strictly through Privacy Gateway, propagating gateway errors fail-closed
         try:
-            import httpx
             prompt = (
                 f"Question: \"{frame.original_question}\"\n"
                 f"Candidate items: {json.dumps(shortlist)}\n"
                 f"Select the most relevant items from the candidates list only. Return JSON with 'selected': list of items in order."
             )
-            async with httpx.AsyncClient(timeout=4.0) as client:
-                res = await client.post(
-                    "https://api.deepinfra.com/v1/openai/chat/completions",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
-                        "model": self.model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "response_format": {"type": "json_object"},
-                    },
+            client = GatewayOpenAICompatClient(timeout=4.0, max_retries=0)
+            resp = await client.chat.completions.create(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+                timeout=4.0,
+                task_label="routing",
+            )
+            tokens = int(getattr(resp.usage, "total_tokens", 0) or 0)
+            content = json.loads(resp.choices[0].message.content or "{}")
+            selected = content.get("selected", [])
+            valid_selected = [s for s in selected if s in shortlist]
+            if valid_selected:
+                choices = [
+                    DecisionChoice(item_key=s, probability=0.9 - i * 0.1, reason="llm_disambiguation")
+                    for i, s in enumerate(valid_selected)
+                ]
+                return DecisionResult(
+                    backend="llm",
+                    choices=choices,
+                    tokens_used=tokens,
+                    invoked=True,
+                    fallback_used=False,
                 )
-                if res.status_code == 200:
-                    data = res.json()
-                    usage = data.get("usage", {})
-                    tokens = usage.get("total_tokens", 0)
-                    content = json.loads(data["choices"][0]["message"]["content"])
-                    selected = content.get("selected", [])
-                    valid_selected = [s for s in selected if s in shortlist]
-                    if valid_selected:
-                        choices = [
-                            DecisionChoice(item_key=s, probability=0.9 - i * 0.1, reason="llm_disambiguation")
-                            for i, s in enumerate(valid_selected)
-                        ]
-                        return DecisionResult(
-                            backend="llm",
-                            choices=choices,
-                            tokens_used=tokens,
-                            invoked=True,
-                            fallback_used=False,
-                        )
+        except AIGatewayError:
+            raise
         except Exception as e:
             logger.warning(f"LLM Decider invocation failed, falling back: {e}")
 

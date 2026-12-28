@@ -15,9 +15,9 @@ import json
 import logging
 import re
 from typing import Any, Dict, List, Optional
-from openai import AsyncOpenAI
 
 from app.core.config import get_settings
+from app.core.llm.gateway import AIGatewayError, GatewayOpenAICompatClient
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -127,16 +127,11 @@ class ColumnDescriptionDrafter:
     """Uses the LLM (with deterministic fallback) to draft column descriptions & synonyms."""
 
     @classmethod
-    def _get_client(cls) -> Optional[AsyncOpenAI]:
+    def _get_client(cls) -> Optional[GatewayOpenAICompatClient]:
         api_key = getattr(settings, "deepinfra_api_key", None)
         if not api_key:
             return None
-        return AsyncOpenAI(
-            api_key=api_key,
-            base_url=getattr(settings, "deepinfra_api_url", None) or "https://api.deepinfra.com/v1/openai",
-            timeout=45.0,
-            max_retries=1,
-        )
+        return GatewayOpenAICompatClient(timeout=45.0, max_retries=1)
 
     @classmethod
     async def draft_table_columns(
@@ -222,6 +217,8 @@ class ColumnDescriptionDrafter:
                         })
                     else:
                         all_drafts.append(_heuristic_draft_column(table_name, c))
+            except AIGatewayError:
+                raise
             except Exception as llm_err:
                 logger.warning(f"[Drafter] LLM drafting failed for {table_name}, using heuristic fallback: {llm_err}")
                 all_drafts.extend(_heuristic_draft_column(table_name, c) for c in batch)
@@ -314,6 +311,8 @@ class ColumnDescriptionDrafter:
             parsed = json.loads((resp.choices[0].message.content or "").strip())
             items = parsed.get("metrics") or []
             return [m for m in items if isinstance(m, dict) and m.get("name") and m.get("formula_sql")]
+        except AIGatewayError:
+            raise
         except Exception as e:
             logger.warning(f"[Drafter] LLM metric suggestion failed: {e}")
             return []

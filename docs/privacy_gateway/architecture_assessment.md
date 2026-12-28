@@ -239,3 +239,13 @@ Implement strictly in **seven sequential phases**, verifying each gate before ad
 5. **Phase 5 – Response Inspection & Streaming Protection:** Add outbound response PII/secret rescanning, hallucinated/cross-tenant placeholder validation, controlled selective unmasking, and stateful cross-chunk streaming buffer wrapping `DashboardAdapter`, `EmbedAdapter`, `stream_answer`, `stream_qa`, and DB KB SSE streams with fail-closed cancellation/expiry handling.
 6. **Phase 6 – Observability & Admin Configuration:** Remove `[RAW_PROMPT_DUMP]` and raw snippet logs; deploy centralized privacy-safe telemetry across logs, `ErrorHandlingMiddleware`, `LLMStageUsageLog`, `AnalyticsQueryLog`, and Langfuse (`instant_pdf` + global tracing); persist `privacy_audit_logs` and `privacy_detection_metrics`; build tenant/global Admin configuration & privacy testing API endpoints.
 7. **Phase 7 – Security Verification & Production Readiness:** Execute comprehensive unit, integration, E2E, tenant/user isolation, bypass prevention, prompt-injection, false-positive/negative benchmark, latency/streaming benchmark, fail-closed, and rollback/deployment readiness verification.
+
+---
+
+## 11. As-Built Remediation Status (All 7 Phases Complete)
+
+All architectural gaps identified in Section 9 have been remediated:
+- **Zero Direct Provider Bypass Vectors:** `AsyncOpenAI` (DB KB & `NEW_DB`), `ChatOpenAI` (`pandas_engine.py`), raw `httpx` (`decider.py`, `app/memory/app/main.py`), `GdoczaiClient` (`pdf_extractor.py`), and `multi_llm` all route through `UniversalAIGatewayClient` / `DocumentEgressGate` with cryptographically attested `TrustedOutputReceipt` binding (`PROVENANCE_PRODUCTION_READY = True`, `RECEIPT_PROVENANCE_PRODUCTION_READY = True`).
+- **Telemetry & Log Scrubbing:** `[RAG_STREAM_COMPLETE]`, `[RERANKER_DEBUG] snippet=...`, raw extraction dumps, root logging (`PrivacyLogFilter`), `AppErrorLog`, `AnalyticsQueryLog`, `Memory` telemetry, and Langfuse masks are centralized through `app/modules/privacy_gateway/observability/telemetry_sanitizer.py`.
+- **Outbound Stream & Response Enforcement:** `ResponseInspector` & `StreamPrivacyGuard` guard `DeepInfraLLMClient.stream_answer`, RAG WebSocket (`websocket_core.py`), Instant PDF (`qa_engine.py`, `conversation_adapter.py`), and DB KB synthesizers/streams.
+- **Performance & Operational Readiness:** Sorted-interval `overlap_resolver.py` + boundary-chunked `presidio_detector.py` bring 56 KB end-to-end processing well within the <5,000 ms latency gate, backed by `app/modules/privacy_gateway/routes.py` and `docs/privacy_gateway/deployment_and_rollback.md`.

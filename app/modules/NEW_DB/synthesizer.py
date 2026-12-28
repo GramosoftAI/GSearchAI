@@ -8,9 +8,9 @@ Directly implements the design proven in D:\\DB\\main.
 import json
 import logging
 from typing import List, Dict, Any, Optional
-from openai import AsyncOpenAI
 
 from app.core.config import get_settings
+from app.core.llm.gateway import AIGatewayError, GatewayOpenAICompatClient
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -20,12 +20,8 @@ class AnswerSynthesizer:
     """Synthesizes rich, grounded natural language answers from query execution results."""
 
     @classmethod
-    def _get_client(cls) -> AsyncOpenAI:
-        return AsyncOpenAI(
-            api_key=settings.deepinfra_api_key or "anonymous",
-            base_url=settings.deepinfra_api_url or "https://api.deepinfra.com/v1/openai",
-            timeout=60.0,
-        )
+    def _get_client(cls) -> GatewayOpenAICompatClient:
+        return GatewayOpenAICompatClient(timeout=60.0)
 
     @classmethod
     async def synthesize(
@@ -104,7 +100,18 @@ Please provide a clear and concise answer in natural language:"""
                     {"role": "user", "content": user_prompt},
                 ],
             )
-            return (response.choices[0].message.content or "").strip()
+            raw_answer = (response.choices[0].message.content or "").strip()
+            from app.modules.privacy_gateway.enforcement import ResponseInspector
+
+            return ResponseInspector().inspect_text(
+                raw_answer,
+                scrub_leaked_secrets=True,
+                scrub_leaked_pii=False,
+                strict_unowned_placeholders=True,
+                fail_closed_on_error=True,
+            ).inspected_text
+        except AIGatewayError:
+            raise
         except Exception as exc:
             logger.error(f"[NEW_DB] LLM answer generation failed: {exc}")
             return f"Query executed successfully and returned {row_count} records: {json.dumps(sample_records[:3], default=str)}"

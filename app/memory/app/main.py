@@ -8,11 +8,13 @@ async def log_telemetry_to_backend(tenant_id, user_id, usage, task_name, query_t
         "http://host.docker.internal:4915/api/v1/analytics/internal/log-tokens",
     ]
     urls = list(dict.fromkeys(candidate_urls))
+    from app.modules.privacy_gateway.observability import sanitize_telemetry_text
+    safe_query = sanitize_telemetry_text(query_text or "", max_len=200, scrub_secrets=True, scrub_pii=True)
     payload = {
         "tenant_id": tenant_id,
         "user_id": user_id,
         "model_name": usage.get("model_name", "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo"),
-        "query_text": query_text[:200],
+        "query_text": safe_query,
         "input_tokens": usage.get("prompt_tokens", 0),
         "output_tokens": usage.get("completion_tokens", 0),
         "task_name": task_name
@@ -86,6 +88,7 @@ class MemoryProcessRequest(BaseModel):
     agent_id: str
     user_id: str
     tenant_id: str
+    request_id: Optional[str] = None
 
 
 class MemorySaveRequest(BaseModel):
@@ -97,6 +100,7 @@ class MemorySaveRequest(BaseModel):
     tenant_id: str
     metadata: Optional[Dict[str, Any]] = None
     is_feedback_only: bool = False
+    request_id: Optional[str] = None
 
 
 # ============================================================================
@@ -210,7 +214,7 @@ async def _is_no_answer_found(ai_response: str) -> bool:
             "or 'FOUND' if it provided a factual answer."
         )
         try:
-            classifier_resp = await run_llm_completion(system_prompt, ai_response, priority="background")
+            classifier_resp, _ = await run_llm_completion(system_prompt, ai_response, priority="background")
             if "NOT_FOUND" in classifier_resp.upper():
                 return True
         except Exception:
@@ -231,73 +235,75 @@ def strip_think_tags(text: str) -> str:
 async def get_embedding(text: str, priority: str = "live") -> List[float]:
     semaphore = LIVE_SEMAPHORE if priority == "live" else BACKGROUND_SEMAPHORE
     async with semaphore:
+        from app.core.llm.deepinfra import DeepInfraEmbeddingClient
+        from app.core.llm.gateway.exceptions import AIGatewayError
+
         try:
-            llm_base = os.getenv("EMBEDDING_BASE_URL", os.getenv("LLM_BASE_URL", "https://api.deepinfra.com/v1/openai")).rstrip('/')
-            api_key = os.getenv("EMBEDDING_API_KEY", os.getenv("LLM_GATEWAY_API_KEY", os.getenv("DEEPINFRA_API_KEY", "")))
-            embed_model = os.getenv("DEEPINFRA_EMBEDDING_MODEL", "BAAI/bge-large-en-v1.5")
-            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            
-            endpoint = f"{llm_base}/embeddings" if not llm_base.endswith("/embeddings") else llm_base
-            
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    endpoint,
-                    headers=headers,
-                    json={"model": embed_model, "input": text},
-                    timeout=90.0
+            client = DeepInfraEmbeddingClient()
+            embedding = await client.generate_embedding(text)
+            if len(embedding) != EMBED_DIM:
+                logger.warning(
+                    f"Embedding model returned {len(embedding)} dims, expected {EMBED_DIM}."
                 )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    embedding = data["data"][0]["embedding"]
-                    if len(embedding) != EMBED_DIM:
-                        logger.warning(
-                            f"Embedding model '{embed_model}' returned {len(embedding)} dims, "
-                            f"expected {EMBED_DIM}."
-                        )
-                    return embedding[:EMBED_DIM] if len(embedding) >= EMBED_DIM else embedding + [0.0] * (EMBED_DIM - len(embedding))
-                logger.error(f"LLM embed error ({resp.status_code}): {resp.text}")
+            return embedding[:EMBED_DIM] if len(embedding) >= EMBED_DIM else embedding + [0.0] * (EMBED_DIM - len(embedding))
+        except AIGatewayError:
+            raise
         except Exception as e:
-            logger.error(f"Embedding failure: {type(e).__name__}: {e}")
+            logger.error(f"Embedding failure: {type(e).__name__}")
     return [0.0] * EMBED_DIM
 
 
 async def run_llm_completion(system_prompt: str, user_prompt: str, priority: str = "live") -> tuple[str, dict]:
     semaphore = LIVE_SEMAPHORE if priority == "live" else BACKGROUND_SEMAPHORE
     async with semaphore:
+        from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+        from app.core.llm.deepinfra_runtime import get_deepinfra_gateway_client, resolve_privacy_context
+        from app.core.llm.gateway import (
+            AIOperationType,
+            AIGatewayError,
+            ChatMessage,
+            ProviderRequestOptions,
+            ProviderTargetConfig,
+            TextGenerationRequest,
+        )
+
+        chat_model = os.getenv("MEMORY_CHAT_MODEL", os.getenv("MODEL_MEMORY", "meta-llama/Meta-Llama-3.1-8B-Instruct"))
+        max_tokens = int(os.getenv("MAX_TOKENS_MEMORY", "1024"))
         try:
-            llm_base = os.getenv("LLM_BASE_URL", os.getenv("DEEPINFRA_API_URL", "https://api.deepinfra.com/v1/openai")).rstrip('/')
-            api_key = os.getenv("LLM_GATEWAY_API_KEY", os.getenv("DEEPINFRA_API_KEY", ""))
-            chat_model = os.getenv("MEMORY_CHAT_MODEL", os.getenv("MODEL_MEMORY", "meta-llama/Meta-Llama-3.1-8B-Instruct"))
-            max_tokens = int(os.getenv("MAX_TOKENS_MEMORY", "1024"))
-            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            endpoint = f"{llm_base}/chat/completions" if llm_base.endswith("/openai") else f"{llm_base}/v1/chat/completions"
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    endpoint,
-                    headers=headers,
-                    json={
-                        "model": chat_model,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt}
-                        ],
-                        "max_tokens": max_tokens,
-                        "temperature": 0.0,
-                        "stream": False,
-                        "enable_thinking": False,
-                        "reasoning_effort": "none"
-                    },
-                    timeout=90.0
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    content = data["choices"][0]["message"]["content"].strip()
-                    usage = data.get("usage", {})
-                    usage["model_name"] = chat_model
-                    return strip_think_tags(content), usage
-                logger.error(f"LLM chat error ({resp.status_code}): {resp.text}")
+            ctx = resolve_privacy_context(operation=AIOperationType.TEXT_GENERATION_WITH_USAGE.value)
+            req = TextGenerationRequest(
+                context=ctx,
+                target=ProviderTargetConfig(
+                    provider_id="deepinfra",
+                    model_id=chat_model,
+                    timeout_seconds=90.0,
+                    max_retries=1,
+                    options=ProviderRequestOptions(
+                        temperature=0.0,
+                        max_tokens=max_tokens,
+                        enable_thinking=False,
+                        reasoning_effort="none",
+                        task_label="memory_extract",
+                        strip_think_tags=True,
+                    ),
+                ),
+                messages=[
+                    ChatMessage(role="system", content=system_prompt),
+                    ChatMessage(role="user", content=user_prompt),
+                ],
+            )
+            res = await get_deepinfra_gateway_client().generate_with_usage(req)
+            usage = {
+                "prompt_tokens": res.usage.prompt_tokens,
+                "completion_tokens": res.usage.completion_tokens,
+                "total_tokens": res.usage.total_tokens,
+                "model_name": res.metadata.model_id,
+            }
+            return strip_think_tags(res.content), usage
+        except AIGatewayError:
+            raise
         except Exception as e:
-            logger.error(f"LLM failure: {type(e).__name__}: {e}")
+            logger.error(f"LLM failure: {type(e).__name__}")
     return "", {}
 
 
@@ -840,6 +846,23 @@ async def shutdown_event():
 # ============================================================================
 @app.post("/api/v1/memory/process-turn")
 async def process_turn(payload: MemoryProcessRequest):
+    import uuid as _uuid
+    from app.core.llm.deepinfra_runtime import build_trusted_privacy_context, privacy_request_context
+
+    pgw_ctx = build_trusted_privacy_context(
+        request_id=payload.request_id or f"mem-proc-{_uuid.uuid4().hex}",
+        tenant_id=payload.tenant_id,
+        user_id=payload.user_id,
+        session_id=payload.session_id,
+        agent_id=payload.agent_id,
+        source_module="memory_api",
+        purpose="memory_process_turn",
+    )
+    with privacy_request_context(pgw_ctx):
+        return await _process_turn_with_context(payload)
+
+
+async def _process_turn_with_context(payload: MemoryProcessRequest):
     if _is_delete_statement(payload.query):
         is_feedback_only = True
     else:
@@ -1006,6 +1029,23 @@ async def save_turn(payload: MemorySaveRequest, background_tasks: BackgroundTask
 
 
 async def async_ingest_turn(payload: MemorySaveRequest):
+    import uuid as _uuid
+    from app.core.llm.deepinfra_runtime import build_trusted_privacy_context, privacy_request_context
+
+    pgw_ctx = build_trusted_privacy_context(
+        request_id=payload.request_id or f"mem-save-{_uuid.uuid4().hex}",
+        tenant_id=payload.tenant_id,
+        user_id=payload.user_id,
+        session_id=payload.session_id,
+        agent_id=payload.agent_id,
+        source_module="memory_api",
+        purpose="memory_save_turn",
+    )
+    with privacy_request_context(pgw_ctx):
+        return await _async_ingest_turn_with_context(payload)
+
+
+async def _async_ingest_turn_with_context(payload: MemorySaveRequest):
     if payload.is_feedback_only or _is_delete_statement(payload.query):
         await save_user_preference(payload)
         return

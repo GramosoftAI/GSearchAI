@@ -73,6 +73,12 @@ def scrub_secrets(text: str) -> str:
             cleaned = pattern.sub("[REDACTED_DSN]@", cleaned)
         else:
             cleaned = pattern.sub("[REDACTED]", cleaned)
+    try:
+        from app.modules.privacy_gateway.observability import sanitize_telemetry_text
+
+        cleaned = sanitize_telemetry_text(cleaned, scrub_secrets=True, scrub_pii=True)
+    except Exception:
+        pass
     return cleaned
 
 
@@ -247,8 +253,11 @@ def make_langfuse_mask(config: InstantPDFLangfuseConfig) -> Callable[..., Any]:
 
     def _mask(*, data: Any) -> Any:
         try:
+            from app.modules.privacy_gateway.observability import sanitize_telemetry_payload
+
             max_chars = 8000 if config.capture_full_text else max(config.output_preview_chars, 800)
-            return sanitize_value(data, max_str_chars=max_chars)
+            masked = sanitize_value(data, max_str_chars=max_chars)
+            return sanitize_telemetry_payload(masked, max_str_len=max_chars)
         except Exception:
             return "[MASK_ERROR]"
 

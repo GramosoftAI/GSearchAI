@@ -92,6 +92,20 @@ class ProcessingManager:
                 purpose="ephemeral_pdf_embedding",
             )
 
+        ocr_pgw_ctx = None
+        if self.config.privacy.can_use_vision_ocr():
+            from app.core.llm.deepinfra_runtime import build_trusted_privacy_context
+
+            ocr_pgw_ctx = build_trusted_privacy_context(
+                request_id=f"instant-pdf-ocr-{doc_id}",
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.user_id,
+                session_id=ctx.session_id,
+                agent_id=ctx.agent_id,
+                source_module="instant_pdf_ocr",
+                purpose="ephemeral_pdf_ocr",
+            )
+
         pdf_bytes = payload.read_bytes()
         await self.context_manager.save_original_pdf_bytes(
             tenant_id=ctx.tenant_id,
@@ -100,7 +114,7 @@ class ProcessingManager:
             doc_id=doc_id,
             pdf_bytes=pdf_bytes,
         )
-        extracted = await self.extractor.extract(pdf_bytes, payload.filename)
+        extracted = await self.extractor.extract(pdf_bytes, payload.filename, privacy_context=ocr_pgw_ctx)
 
         # Discard raw PDF bytes from RAM as soon as extraction finishes
         payload.discard_raw_bytes()

@@ -39,16 +39,19 @@ from .exceptions import (
 )
 
 EgressVerifierFn = Callable[..., None]
+ReceiptIssuerFn = Callable[..., Optional[Any]]
 
 
 class ProviderAdapter(ABC):
     """Base contract for all external AI provider adapters (Stages 3.2+)."""
 
     supported_operations: FrozenSet[AIOperationType] = frozenset()
+    requires_output_receipt: bool = False
 
     def __init__(self, provider_id: str) -> None:
         self._provider_id = validate_provider_id(provider_id)
         self._egress_verifier: Optional[EgressVerifierFn] = None
+        self._receipt_issuer: Optional[ReceiptIssuerFn] = None
         self._bound_gateway_instance_id: Optional[str] = None
 
     @property
@@ -63,6 +66,7 @@ class ProviderAdapter(ABC):
         verifier: EgressVerifierFn,
         *,
         gateway_instance_id: str,
+        receipt_issuer: Optional[ReceiptIssuerFn] = None,
     ) -> None:
         if self._bound_gateway_instance_id is not None:
             if self._bound_gateway_instance_id != gateway_instance_id:
@@ -70,9 +74,31 @@ class ProviderAdapter(ABC):
                     f"Provider adapter '{self._provider_id}' is already bound to a different gateway instance.",
                     provider_id=self._provider_id,
                 )
+            if receipt_issuer is not None and self._receipt_issuer is None:
+                self._receipt_issuer = receipt_issuer
             return
         self._egress_verifier = verifier
+        self._receipt_issuer = receipt_issuer
         self._bound_gateway_instance_id = gateway_instance_id
+
+    def _issue_response_receipt(
+        self,
+        payload: Any,
+        *,
+        output_text: str,
+        reported_model_id: str,
+        provider_response_id: Optional[str] = None,
+    ) -> Optional[Any]:
+        """Mint a gateway-signed TrustedOutputReceipt immediately after upstream response receipt."""
+        if self._receipt_issuer is None:
+            return None
+        return self._receipt_issuer(
+            payload,
+            provider_id=self._provider_id,
+            model_id=reported_model_id,
+            provider_output_text=output_text,
+            provider_response_id=provider_response_id,
+        )
 
     def _require_verified_egress_payload(
         self,

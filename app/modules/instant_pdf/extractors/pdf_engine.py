@@ -152,7 +152,13 @@ class PDFExtractionEngine:
                 )
         return pages
 
-    async def extract(self, file_bytes: bytes, filename: str) -> ExtractedDocument:
+    async def extract(
+        self,
+        file_bytes: bytes,
+        filename: str,
+        *,
+        privacy_context=None,
+    ) -> ExtractedDocument:
         pages = await asyncio.to_thread(self._extract_digital_pages_sync, file_bytes)
         ocr_pages: List[int] = []
         warnings: List[str] = []
@@ -163,6 +169,7 @@ class PDFExtractionEngine:
                     pdf_bytes=file_bytes,
                     page_number=p.page_number,
                     filename=filename,
+                    privacy_context=privacy_context,
                 )
                 if ocr_md and len(ocr_md) > len(p.markdown):
                     p.markdown = ocr_md

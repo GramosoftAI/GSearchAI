@@ -576,6 +576,7 @@ class AdapterTextResult(BaseModel):
     content: str = Field(..., repr=False)
     metadata: ProviderResponseMetadata
     usage: Optional[UsageMetadata] = None
+    receipt: Optional[TrustedOutputReceipt] = Field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -597,6 +598,7 @@ class AdapterStreamChunk(BaseModel):
     usage: Optional[UsageMetadata] = None
     metadata: Optional[ProviderResponseMetadata] = None
     finish_reason: Optional[str] = None
+    receipt: Optional[TrustedOutputReceipt] = Field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -655,6 +657,7 @@ class AdapterVisionOCRResult(BaseModel):
     extracted_text: str = Field(..., repr=False)
     metadata: ProviderResponseMetadata
     usage: UsageMetadata = Field(default_factory=UsageMetadata)
+    receipt: Optional[TrustedOutputReceipt] = Field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -675,6 +678,7 @@ class TextGenerationResponse(BaseModel):
     content: str = Field(..., repr=False)
     metadata: ProviderResponseMetadata
     usage: Optional[UsageMetadata] = None
+    receipt: Optional[TrustedOutputReceipt] = Field(default=None, repr=False)
     egress: EgressSanitizationSummary
     provenance: OutputProvenanceRecord
 

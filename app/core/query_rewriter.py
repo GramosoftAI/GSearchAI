@@ -5,6 +5,7 @@ from app.core.llm.deepinfra_llm import get_llm_client
 
 logger = logging.getLogger(__name__)
 
+
 class QueryRewriter:
     """
     Modular Query Rewriter using Qwen2.5-72B-Instruct.
@@ -38,20 +39,28 @@ BEHAVIOR CONTRACT:
 """
         )
 
-    async def rewrite_query(self, query: str, history: Optional[list] = None, tenant_id: Optional[str] = None) -> str:
+    async def rewrite_query(
+        self,
+        query: str,
+        history: Optional[list] = None,
+        tenant_id: Optional[str] = None,
+        *,
+        privacy_context=None,
+    ) -> str:
         """
         Takes a user query, enhances it using Qwen-2.5-72B-Instruct,
-        and returns the enhanced query. Falls back to the original query on any failure.
+        and returns the enhanced query. Falls back to the original query on non-security failure,
+        and fails closed on Privacy Gateway egress violations.
         """
         stripped_query = query.strip()
         # Do not rewrite empty or extremely short queries
         if not stripped_query or len(stripped_query) < 3:
             return query
-            
+
         try:
             llm_client = await get_llm_client()
-            logger.debug(f"Rewriting query via Qwen-2.5-72B-Instruct: '{query}'")
-            
+            logger.debug("Rewriting query via configured DeepInfra model (len=%d)", len(stripped_query))
+
             dynamic_system_prompt = self.system_prompt
             if history:
                 history_str = "\n".join([f"{m.role.capitalize()}: {m.content}" for m in history])
@@ -62,15 +71,17 @@ BEHAVIOR CONTRACT:
                 system_prompt=dynamic_system_prompt,
                 temperature=0.1,  # Low temperature for strict adherence
                 max_tokens=256,
-                tenant_id=tenant_id
+                tenant_id=tenant_id,
+                privacy_context=privacy_context,
             )
-            print(f"--------------------Original Query: '{query}' -> Enhanced Query: '{enhanced_query}'-------")
-            import re
             cleaned_query = re.sub(r'<think>.*?</think>', '', enhanced_query, flags=re.DOTALL)
             cleaned_query = cleaned_query.strip().strip('"').strip("'")
             if cleaned_query:
                 return cleaned_query
             return query
-        except Exception as e:
-            logger.error(f" Query rewriting failed: {e}. Falling back to original query.")
-            return query
+        except Exception as e:
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Query rewriting failed (%s). Falling back to original query.", type(e).__name__)
+            return query

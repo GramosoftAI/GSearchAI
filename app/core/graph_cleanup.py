@@ -695,9 +695,9 @@ Return ONLY a pure JSON response in the following format (do not include any com
             reason = data.get("reason", "")
 
             logger.info(
-                f"LLM verification result: same_entity={same_entity}, "
-                f"confidence={llm_confidence}, canonical_name='{canonical_name}', "
-                f"reason='{reason}'"
+                "LLM verification result: same_entity=%s, confidence=%s",
+                same_entity,
+                llm_confidence,
             )
 
             if same_entity and llm_confidence >= 70:
@@ -705,7 +705,10 @@ Return ONLY a pure JSON response in the following format (do not include any com
             return False, ""
 
         except Exception as e:
-            logger.error(f"LLM verification failed: {e}. Raw response: {response!r}", exc_info=True)
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("LLM verification failed (%s)", type(e).__name__)
             return False, ""
 
     async def merge_duplicate_nodes(

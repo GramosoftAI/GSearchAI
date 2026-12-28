@@ -230,6 +230,15 @@ class ConversationPDFAdapter:
 
             raw_answer = "".join(tokens)
             validated_answer = EvidenceBuilder.validate_page_citations(raw_answer, max_page)
+            from app.modules.privacy_gateway.enforcement import ResponseInspector
+
+            validated_answer = ResponseInspector().inspect_text(
+                validated_answer,
+                scrub_leaked_secrets=True,
+                scrub_leaked_pii=False,
+                strict_unowned_placeholders=True,
+                fail_closed_on_error=True,
+            ).inspected_text
             ws_sources = [c.to_ws_source() for c in citations]
             if ws_sources:
                 await on_sources(ws_sources)

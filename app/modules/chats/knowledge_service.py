@@ -32,51 +32,59 @@ class ChatKnowledgeService:
         kb_id: str,
         chunk_id: str,
         user_message: str, 
-        assistant_message: str
+        assistant_message: str,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        request_id: str | None = None,
     ) -> Dict[str, Any]:
         """
         Extract knowledge from a single conversation turn and persist to graph.
-        
-        Args:
-            session_id: The chat session ID
-            user_message: The raw text from the user
-            assistant_message: The raw text response from the assistant
-            
-        Returns:
-            Dict with extraction stats
+        Masks sensitive PII and redacts secrets BEFORE external LLM extraction or Neo4j storage.
         """
         logger.info(f" Syncing chat turn to graph: session={session_id[:8]}")
-        
-        # 1. Prepare the text for extraction
-        # We combine both because the context of the answer often completes the fact
+        from app.core.llm.deepinfra_runtime import (
+            build_trusted_privacy_context,
+            get_shared_privacy_gateway,
+            privacy_request_context,
+        )
+
+        # Sanitize raw turn locally BEFORE any external LLM call or Neo4j graph write
+        pgw = get_shared_privacy_gateway()
+        pgw_ctx = build_trusted_privacy_context(
+            request_id=request_id or f"chat-flywheel-{uuid.uuid4().hex}",
+            tenant_id=self.tenant_id,
+            user_id=user_id or session_id,
+            session_id=session_id,
+            agent_id=agent_id or kb_id,
+            source_module="chat_knowledge_flywheel",
+            purpose="graph_flywheel_sync",
+        )
+        san_user, scope = pgw.sanitize(user_message or "", context=pgw_ctx)
+        san_asst, scope = pgw.sanitize(assistant_message or "", context=pgw_ctx, scope=scope)
+        scope.clear()
+
         combined_text = (
-            f"User context/question: {user_message}\n"
-            f"Assistant fact/answer: {assistant_message}"
+            f"User context/question: {san_user.sanitized_text}\n"
+            f"Assistant fact/answer: {san_asst.sanitized_text}"
         )
         
         try:
-            # 2. Extract Triplets
-            # We ground the triplet in the most relevant chunk from the RAG response
-            result = await self.extractor.extract_from_chunk(
-                chunk_id=chunk_id,
-                chunk_text=combined_text
-            )
+            # Extract Triplets strictly within validated PrivacyRequestContext
+            with privacy_request_context(pgw_ctx):
+                result = await self.extractor.extract_from_chunk(
+                    chunk_id=chunk_id,
+                    chunk_text=combined_text
+                )
             result.kb_id = kb_id  # Ensure the result knows which KB it belongs to
             
             if not result.triplets:
                 logger.debug(f" No clear facts extracted from session turn {session_id[:8]}")
                 return {"success": True, "triplets_created": 0}
-
-            # 3. Add Session Metadata to Triplets
-            # We want to know these came from a conversation
-            for triplet in result.triplets:
-                # We can't easily modify the dataclass without changing core
-                # But TripletGraphWriter takes the extraction results
-                pass
             
-            # 4. Persist to Graph
-            # The TripletGraphWriter handles deduplication and ontology grounding
-            persist_result = await self.writer.persist_triplets([result])
+            # Persist masked/sanitized triplets to Graph
+            with privacy_request_context(pgw_ctx):
+                persist_result = await self.writer.persist_triplets([result])
             
             logger.info(
                 f" Knowledge Flywheel: Extracted {persist_result.get('triplets_created', 0)} "

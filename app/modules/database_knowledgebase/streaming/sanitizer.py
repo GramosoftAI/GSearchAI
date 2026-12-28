@@ -41,13 +41,25 @@ class StreamingSanitizer:
 
     @classmethod
     def sanitize_text(cls, text: Optional[str]) -> str:
-        """Sanitizes text by scrubbing passwords, connection strings, and file paths."""
+        """Sanitizes text by scrubbing passwords, connection strings, secrets, and file paths."""
         if not text:
             return ""
         sanitized = str(text)
         for pattern in SECRET_PATTERNS:
             sanitized = pattern.sub("[REDACTED]", sanitized)
-        return sanitized
+        try:
+            from app.modules.privacy_gateway.enforcement import ResponseInspector
+
+            inspected = ResponseInspector().inspect_text(
+                sanitized,
+                scrub_leaked_secrets=True,
+                scrub_leaked_pii=False,
+                strict_unowned_placeholders=False,
+                fail_closed_on_error=False,
+            )
+            return inspected.inspected_text
+        except Exception:
+            return "[REDACTED_BY_PRIVACY_GATEWAY]"
 
     @classmethod
     def resolve_safe_error_code(cls, exc: Exception) -> str:

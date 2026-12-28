@@ -216,7 +216,7 @@ class UnifiedExtractor:
                 
                 json_match = re.search(r'\{.*\}', response, re.DOTALL)
                 if not json_match:
-                    logger.error(f"RAW RESPONSE: {response}")
+                    logger.error("No JSON block found in unified extraction response (len=%d)", len(response or ""))
                     raise ValueError("No JSON block found in response")
                     
                 raw_json = json_match.group(0)
@@ -381,7 +381,10 @@ class UnifiedExtractor:
                 return result
                 
             except Exception as e:
-                logger.warning(f"Unified extraction failed on attempt {attempt+1} for chunk {chunk_id}: {e}")
+                from app.core.llm.gateway.exceptions import AIGatewayError
+                if isinstance(e, AIGatewayError):
+                    raise
+                logger.warning("Unified extraction failed on attempt %d for chunk %s (%s)", attempt + 1, chunk_id, type(e).__name__)
                 if attempt == 0:
                     # Tier 3: Retry once
                     retry_used = True

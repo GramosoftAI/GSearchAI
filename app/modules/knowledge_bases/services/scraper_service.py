@@ -660,7 +660,13 @@ class ScraperService:
         Returns {'root_url': url, 'total_discovered': len(urls), 'urls': urls}
         If max_pages is None or <= 0, returns all discovered links without restrictions.
         """
+        from app.core.llm.gateway import DocumentEgressGate
+
         validated_url = validate_url(url)
+        DocumentEgressGate.validate_external_url_egress(
+            validated_url,
+            source_module="scraper_service",
+        )
         client = GCrawlClient()
         crawler = WebsiteCrawler(client=client)
         context = CrawlContext()
@@ -683,6 +689,12 @@ class ScraperService:
         Used when GCrawl fails, times out, or returns empty text for a URL.
         """
         try:
+            from app.core.llm.gateway import DocumentEgressGate
+
+            DocumentEgressGate.validate_external_url_egress(
+                url,
+                source_module="scraper_service",
+            )
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",

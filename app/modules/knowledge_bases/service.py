@@ -5285,9 +5285,29 @@ class KnowledgeBaseService:
 
             texts = [c["text"] for c in extracted_chunks]
 
-
-
-            embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts)
+            from contextlib import nullcontext
+            from app.core.llm.deepinfra_runtime import (
+                build_trusted_privacy_context,
+                get_active_privacy_context,
+                privacy_request_context,
+            )
+            ctx_mgr = (
+                nullcontext()
+                if get_active_privacy_context() is not None
+                else privacy_request_context(
+                    build_trusted_privacy_context(
+                        request_id=f"kb-dbsync-{kb.id}",
+                        tenant_id=str(kb.tenant_id),
+                        user_id=str(kb.user_id) if getattr(kb, "user_id", None) is not None else None,
+                        session_id=f"ingestion-{kb.id}",
+                        agent_id=str(kb.agent_id) if getattr(kb, "agent_id", None) is not None else None,
+                        source_module="knowledge_base_service",
+                        purpose="kb_database_sync_embedding",
+                    )
+                )
+            )
+            with ctx_mgr:
+                embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts)
 
 
 
@@ -8775,9 +8795,31 @@ class KnowledgeBaseService:
 
 
 
+                    from contextlib import nullcontext
                     from app.core.embeddings import EmbeddingGenerator
+                    from app.core.llm.deepinfra_runtime import (
+                        build_trusted_privacy_context,
+                        get_active_privacy_context,
+                        privacy_request_context,
+                    )
 
-                    emb = await EmbeddingGenerator.generate_embedding(chunk_text)
+                    outlook_ctx_mgr = (
+                        nullcontext()
+                        if get_active_privacy_context() is not None
+                        else privacy_request_context(
+                            build_trusted_privacy_context(
+                                request_id=f"kb-outlook-{pg_kb.id}",
+                                tenant_id=str(pg_kb.tenant_id),
+                                user_id=str(pg_kb.user_id) if getattr(pg_kb, "user_id", None) is not None else None,
+                                session_id=f"ingestion-{pg_kb.id}",
+                                agent_id=str(pg_kb.agent_id) if getattr(pg_kb, "agent_id", None) is not None else None,
+                                source_module="knowledge_base_service",
+                                purpose="kb_outlook_embedding",
+                            )
+                        )
+                    )
+                    with outlook_ctx_mgr:
+                        emb = await EmbeddingGenerator.generate_embedding(chunk_text)
 
 
 
@@ -9135,13 +9177,33 @@ class KnowledgeBaseService:
 
             if chunk_texts:
 
+                from contextlib import nullcontext
                 from app.core.embeddings import EmbeddingGenerator
+                from app.core.llm.deepinfra_runtime import (
+                    build_trusted_privacy_context,
+                    get_active_privacy_context,
+                    privacy_request_context,
+                )
 
                 from .models import DocumentChunk
 
-                
+                table_ctx_mgr = nullcontext()
+                if get_active_privacy_context() is None:
+                    kb_row = await self.repository.get_by_id(kb_id)
+                    table_ctx_mgr = privacy_request_context(
+                        build_trusted_privacy_context(
+                            request_id=f"kb-table-{kb_id}",
+                            tenant_id=str(getattr(kb_row, "tenant_id", self.tenant_id)),
+                            user_id=str(kb_row.user_id) if getattr(kb_row, "user_id", None) is not None else None,
+                            session_id=f"ingestion-{kb_id}",
+                            agent_id=str(kb_row.agent_id) if getattr(kb_row, "agent_id", None) is not None else None,
+                            source_module="knowledge_base_service",
+                            purpose="kb_table_row_embedding",
+                        )
+                    )
 
-                embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
+                with table_ctx_mgr:
+                    embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
 
                 chunk_rows = []
 

@@ -180,6 +180,15 @@ class EphemeralQAEngine:
                 if isinstance(u, dict):
                     usage_payload.update(u)
 
+            from app.modules.privacy_gateway.enforcement import StreamPrivacyGuard
+
+            pdf_stream_guard = StreamPrivacyGuard(
+                context=stream_pgw_ctx,
+                scrub_leaked_secrets=True,
+                scrub_leaked_pii=False,
+                strict_unowned_placeholders=True,
+            )
+            completed_cleanly = False
             try:
                 async for token in llm.stream_answer(
                     query=full_prompt,
@@ -192,9 +201,17 @@ class EphemeralQAEngine:
                     if token:
                         if gen_span is not None:
                             gen_span.mark_first_token()
-                        chunks.append(token)
-                        yield token
+                        safe_tok = pdf_stream_guard.process_delta(token)
+                        if safe_tok:
+                            chunks.append(safe_tok)
+                            yield safe_tok
+                tail_tok = pdf_stream_guard.finalize()
+                completed_cleanly = True
+                if tail_tok:
+                    chunks.append(tail_tok)
+                    yield tail_tok
             except Exception as exc:
+                pdf_stream_guard.abort()
                 gen_error = exc
                 if gen_span is not None:
                     gen_span.set_error(exc)
@@ -202,6 +219,8 @@ class EphemeralQAEngine:
                     trace.record_stage_error("llm_answer_generation", exc)
                 raise
             finally:
+                if not completed_cleanly:
+                    pdf_stream_guard.abort()
                 if gen_span is not None:
                     answer_text = "".join(chunks)
                     inline_err = detect_inline_llm_error(answer_text)

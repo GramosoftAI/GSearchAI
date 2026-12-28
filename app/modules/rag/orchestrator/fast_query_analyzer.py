@@ -622,7 +622,10 @@ Return strict JSON only:
                 data = json.loads(json_match.group(0))
                 return data
         except Exception as e:
-            logger.warning(f"[FAST_ANALYZER] Compact LLM fallback bypassed or timed out: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.warning("[FAST_ANALYZER] Compact LLM fallback bypassed or timed out (%s)", type(e).__name__)
 
         return None
 
@@ -669,7 +672,10 @@ Return strict JSON only:
                         _DYNAMIC_ACRONYM_CACHE[ac_low] = expanded_list
                         logger.info(f"[FAST_ANALYZER] Dynamically learned acronym '{ac}' -> {expanded_list}")
         except Exception as e:
-            logger.debug(f"[FAST_ANALYZER] Background acronym learning finished or skipped: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.debug("[FAST_ANALYZER] Background acronym learning finished or skipped (%s)", type(e).__name__)
 
     # ----------------------------------------------------------------------
     # MAIN ENTRY POINT (100% Compatible with QueryAnalyzer.analyze_query)

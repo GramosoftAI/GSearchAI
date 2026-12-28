@@ -59,6 +59,7 @@ async def process_slack_event_task(
 
         # 2. Execute RAG
         try:
+            slack_req_id = f"slack-{team_id}-{channel_id}-{message_ts or thread_ts or 'msg'}"
             rag_result = await execute_rag(
                 db=db,
                 tenant_id=str(tenant_id),
@@ -67,6 +68,7 @@ async def process_slack_event_task(
                 session_id=session_id,
                 user_id=valid_user_id,
                 source="slack",
+                request_id=slack_req_id,
                 enable_memory=True,
             )
 

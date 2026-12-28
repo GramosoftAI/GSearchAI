@@ -92,7 +92,10 @@ class StandardTripletWriter:
                 triplet_texts
             )
         except Exception as e:
-            logger.warning(f" Triplet embedding generation failed: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.warning("Triplet embedding generation failed (%s)", type(e).__name__)
             embeddings = [None] * len(triplet_texts)
 
         node_data = []

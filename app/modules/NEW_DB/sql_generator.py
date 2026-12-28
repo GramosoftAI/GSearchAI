@@ -8,9 +8,9 @@ Directly implements the proven design from D:\\DB\\main.
 import re
 import logging
 from typing import List, Dict, Any, Optional
-from openai import AsyncOpenAI
 
 from app.core.config import get_settings
+from app.core.llm.gateway import GatewayOpenAICompatClient
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -20,12 +20,8 @@ class SQLGenerator:
     """Generates accurate PostgreSQL SQL grounded in Markdown schema docs."""
 
     @classmethod
-    def _get_client(cls) -> AsyncOpenAI:
-        return AsyncOpenAI(
-            api_key=settings.deepinfra_api_key or "anonymous",
-            base_url=settings.deepinfra_api_url or "https://api.deepinfra.com/v1/openai",
-            timeout=60.0,
-        )
+    def _get_client(cls) -> GatewayOpenAICompatClient:
+        return GatewayOpenAICompatClient(timeout=60.0)
 
     @classmethod
     async def generate_sql(

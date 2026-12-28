@@ -618,6 +618,15 @@ class DeepInfraLLMClient:
         think_buf = ""
         full_text = ""
         usage_notified = False
+        from app.modules.privacy_gateway.enforcement.stream_guard import StreamPrivacyGuard
+
+        stream_guard = StreamPrivacyGuard(
+            context=ctx,
+            scrub_leaked_secrets=True,
+            scrub_leaked_pii=False,
+            strict_unowned_placeholders=False,
+        )
+        completed_cleanly = False
         stream_gen = self._gw().stream_text(req)
         try:
             async for event in stream_gen:
@@ -674,12 +683,22 @@ class DeepInfraLLMClient:
                     clean_delta = delta
 
                 if clean_delta:
-                    full_text += clean_delta
-                    yield clean_delta
+                    guarded_delta = stream_guard.process_delta(clean_delta)
+                    if guarded_delta:
+                        full_text += guarded_delta
+                        yield guarded_delta
 
             if think_state == 0 and think_buf and not "<think>".startswith(think_buf.lstrip()):
-                full_text += think_buf
-                yield think_buf
+                guarded_tail_think = stream_guard.process_delta(think_buf)
+                if guarded_tail_think:
+                    full_text += guarded_tail_think
+                    yield guarded_tail_think
+
+            flushed_tail = stream_guard.finalize()
+            completed_cleanly = True
+            if flushed_tail:
+                full_text += flushed_tail
+                yield flushed_tail
 
             if "[Source:" in full_text:
                 last_source_idx = full_text.rfind("[Source:")
@@ -687,6 +706,8 @@ class DeepInfraLLMClient:
                 if last_close_idx == -1:
                     yield "]"
         finally:
+            if not completed_cleanly:
+                stream_guard.abort()
             aclose = getattr(stream_gen, "aclose", None)
             if callable(aclose):
                 try:

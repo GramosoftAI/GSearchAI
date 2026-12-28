@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Dict, Optional, Tuple
 
-from .adapter import EgressVerifierFn, ProviderAdapter
+from .adapter import EgressVerifierFn, ProviderAdapter, ReceiptIssuerFn
 from .context import validate_provider_id
 from .contracts import AIOperationType
 from .exceptions import (
@@ -39,6 +39,7 @@ class ProviderRegistry:
     def __init__(self) -> None:
         self._adapters: Dict[str, ProviderAdapter] = {}
         self._egress_verifier: Optional[EgressVerifierFn] = None
+        self._receipt_issuer: Optional[ReceiptIssuerFn] = None
         self._bound_gateway_instance_id: Optional[str] = None
 
     def register(self, adapter: ProviderAdapter, *, replace: bool = False) -> None:
@@ -60,6 +61,7 @@ class ProviderRegistry:
             adapter._bind_egress_verifier(
                 self._egress_verifier,
                 gateway_instance_id=self._bound_gateway_instance_id,
+                receipt_issuer=self._receipt_issuer,
             )
         self._adapters[pid] = adapter
 
@@ -71,6 +73,7 @@ class ProviderRegistry:
         verifier: EgressVerifierFn,
         *,
         gateway_instance_id: str,
+        receipt_issuer: Optional[ReceiptIssuerFn] = None,
     ) -> None:
         if self._bound_gateway_instance_id is not None:
             if self._bound_gateway_instance_id != gateway_instance_id:
@@ -79,8 +82,13 @@ class ProviderRegistry:
                 )
             return
         for adapter in self._adapters.values():
-            adapter._bind_egress_verifier(verifier, gateway_instance_id=gateway_instance_id)
+            adapter._bind_egress_verifier(
+                verifier,
+                gateway_instance_id=gateway_instance_id,
+                receipt_issuer=receipt_issuer,
+            )
         self._egress_verifier = verifier
+        self._receipt_issuer = receipt_issuer
         self._bound_gateway_instance_id = gateway_instance_id
 
     def _resolve_for_gateway(

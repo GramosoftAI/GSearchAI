@@ -532,7 +532,10 @@ class NewDBService:
                 if col_outcome.approved_joins:
                     approved_joins_list = col_outcome.approved_joins
         except Exception as col_res_err:
-            logger.debug(f"[NEW_DB] Column resolution skipped: {col_res_err}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(col_res_err, AIGatewayError):
+                raise
+            logger.debug("[NEW_DB] Column resolution skipped (%s)", type(col_res_err).__name__)
 
         # 2b. Column-Scoped Distinct Value Resolution (Hybrid ILIKE 3-to-max + pg_trgm + KB Cache)
         if not disambig_options:

@@ -245,89 +245,138 @@ class PresidioDetector(BaseDetector):
         def is_enabled(entity_type: str) -> bool:
             return enabled_set is None or entity_type in enabled_set
 
-        try:
-            lang = self.supported_languages[0]
-            # Execute spaCy NLP pipeline ONCE and share NlpArtifacts with Presidio AnalyzerEngine
-            nlp_artifacts = analyzer.nlp_engine.process_text(text, lang)
-            presidio_results = analyzer.analyze(
-                text=text,
-                language=lang,
-                entities=[
-                    "PERSON",
-                    "LOCATION",
-                    "EMAIL_ADDRESS",
-                    "PHONE_NUMBER",
-                    "CREDIT_CARD",
-                    "IBAN_CODE",
-                ],
-                nlp_artifacts=nlp_artifacts,
-            )
-            doc = getattr(nlp_artifacts, "tokens", None)
-            if not isinstance(doc, spacy.tokens.Doc):
-                doc = nlp(text)
-        except Exception as exc:
-            raise PrivacyDetectionError(
-                f"Offline Presidio/spaCy detection failed: {type(exc).__name__}",
-                detector=self.name,
-            ) from exc
+        lang = self.supported_languages[0]
+        target_entities: List[str] = ["PERSON", "LOCATION"]
+        for p_type, mapped in self._PRESIDIO_ENTITY_MAP.items():
+            if p_type not in target_entities and is_enabled(mapped):
+                target_entities.append(p_type)
+        if not target_entities:
+            target_entities = ["PERSON", "LOCATION"]
+
+        chunks: List[Tuple[int, str]] = []
+        max_chunk = 3200
+        min_split = 1200
+        n = len(text)
+        if n <= max_chunk:
+            chunks.append((0, text))
+        else:
+            pos = 0
+            while pos < n:
+                end = min(n, pos + max_chunk)
+                if end < n:
+                    split_at = -1
+                    for sep in ("\n\n", "\n", ". ", "! ", "? "):
+                        idx = text.rfind(sep, pos + min_split, end)
+                        if idx != -1:
+                            split_at = idx + len(sep)
+                            break
+                    if split_at == -1:
+                        ws_idx = text.rfind(" ", pos + min_split, end)
+                        if ws_idx != -1:
+                            split_at = ws_idx + 1
+                    if split_at > pos:
+                        end = split_at
+                chunks.append((pos, text[pos:end]))
+                pos = end
 
         detections: List[EntityDetection] = []
-
-        # 1. Process direct Presidio entities (PERSON, EMAIL, PHONE, CARD, IBAN)
-        for res in presidio_results:
-            mapped_type = self._PRESIDIO_ENTITY_MAP.get(res.entity_type)
-            if not mapped_type or not is_enabled(mapped_type):
+        for chunk_offset, chunk_text in chunks:
+            if not chunk_text or not chunk_text.strip():
                 continue
-
-            span_text = text[res.start : res.end]
-            cleaned = span_text.strip()
-            if not cleaned or res.start >= res.end:
-                continue
-
-            lead_ws = len(span_text) - len(span_text.lstrip())
-            trail_ws = len(span_text) - len(span_text.rstrip())
-            start = res.start + lead_ws
-            end = res.end - trail_ws
-            if start >= end:
-                continue
-            cleaned = text[start:end]
-
-            if mapped_type == CanonicalEntityType.PERSON.value:
-                if not self._is_valid_person_span(cleaned, from_unlabeled_ner=True):
-                    continue
-            elif mapped_type == CanonicalEntityType.CREDIT_CARD.value:
-                digits = re.sub(r"\D", "", cleaned)
-                if not luhn_checksum_valid(digits):
-                    continue
-
-            cat, sens, prio, is_secret = get_entity_profile(mapped_type)
-            detections.append(
-                EntityDetection(
-                    entity_type=mapped_type,
-                    category=cat,
-                    sensitivity=sens,
-                    start=start,
-                    end=end,
-                    confidence=min(1.0, float(res.score)),
-                    source=self.name,
-                    is_secret=is_secret,
-                    priority=prio,
-                    metadata={"presidio_entity": res.entity_type},
+            try:
+                # Execute spaCy NLP pipeline ONCE per bounded chunk so LemmaContextAwareEnhancer
+                # stays linear in document length instead of O(M * N_tokens).
+                nlp_artifacts = analyzer.nlp_engine.process_text(chunk_text, lang)
+                presidio_results = analyzer.analyze(
+                    text=chunk_text,
+                    language=lang,
+                    entities=target_entities,
+                    nlp_artifacts=nlp_artifacts,
                 )
-            )
+                doc = getattr(nlp_artifacts, "tokens", None)
+                if not isinstance(doc, spacy.tokens.Doc):
+                    doc = nlp(chunk_text)
+            except Exception as exc:
+                raise PrivacyDetectionError(
+                    f"Offline Presidio/spaCy detection failed: {type(exc).__name__}",
+                    detector=self.name,
+                ) from exc
 
-        # 2. Context-assisted PERSON fallback (supports mixed-script & labeled fields)
-        if is_enabled(CanonicalEntityType.PERSON.value):
-            existing_person_spans = [
-                (d.start, d.end)
-                for d in detections
-                if d.entity_type == CanonicalEntityType.PERSON.value
-            ]
-            detections.extend(self._detect_labeled_person_with_nlp(text, doc, existing_person_spans))
+            chunk_detections: List[EntityDetection] = []
 
-        # 3. NER-anchored Physical Address assembly using spaCy GPE/LOC/FAC + address cues
-        if is_enabled(CanonicalEntityType.PHYSICAL_ADDRESS.value):
-            detections.extend(self._detect_ner_anchored_addresses(text, doc, presidio_results))
+            # 1. Process direct Presidio entities (PERSON, EMAIL, PHONE, CARD, IBAN)
+            for res in presidio_results:
+                mapped_type = self._PRESIDIO_ENTITY_MAP.get(res.entity_type)
+                if not mapped_type or not is_enabled(mapped_type):
+                    continue
+
+                span_text = chunk_text[res.start : res.end]
+                cleaned = span_text.strip()
+                if not cleaned or res.start >= res.end:
+                    continue
+
+                lead_ws = len(span_text) - len(span_text.lstrip())
+                trail_ws = len(span_text) - len(span_text.rstrip())
+                start = res.start + lead_ws
+                end = res.end - trail_ws
+                if start >= end:
+                    continue
+                cleaned = chunk_text[start:end]
+
+                if mapped_type == CanonicalEntityType.PERSON.value:
+                    if not self._is_valid_person_span(cleaned, from_unlabeled_ner=True):
+                        continue
+                elif mapped_type == CanonicalEntityType.CREDIT_CARD.value:
+                    digits = re.sub(r"\D", "", cleaned)
+                    if not luhn_checksum_valid(digits):
+                        continue
+
+                cat, sens, prio, is_secret = get_entity_profile(mapped_type)
+                chunk_detections.append(
+                    EntityDetection(
+                        entity_type=mapped_type,
+                        category=cat,
+                        sensitivity=sens,
+                        start=start + chunk_offset,
+                        end=end + chunk_offset,
+                        confidence=min(1.0, float(res.score)),
+                        source=self.name,
+                        is_secret=is_secret,
+                        priority=prio,
+                        metadata={"presidio_entity": res.entity_type},
+                    )
+                )
+
+            # 2. Context-assisted PERSON fallback (supports mixed-script & labeled fields)
+            if is_enabled(CanonicalEntityType.PERSON.value):
+                existing_person_spans = [
+                    (d.start - chunk_offset, d.end - chunk_offset)
+                    for d in chunk_detections
+                    if d.entity_type == CanonicalEntityType.PERSON.value
+                ]
+                for pdet in self._detect_labeled_person_with_nlp(chunk_text, doc, existing_person_spans):
+                    chunk_detections.append(
+                        pdet.model_copy(
+                            update={
+                                "start": pdet.start + chunk_offset,
+                                "end": pdet.end + chunk_offset,
+                            }
+                        )
+                    )
+
+            # 3. NER-anchored Physical Address assembly using spaCy GPE/LOC/FAC + address cues
+            if is_enabled(CanonicalEntityType.PHYSICAL_ADDRESS.value):
+                for adet in self._detect_ner_anchored_addresses(chunk_text, doc, presidio_results):
+                    chunk_detections.append(
+                        adet.model_copy(
+                            update={
+                                "start": adet.start + chunk_offset,
+                                "end": adet.end + chunk_offset,
+                            }
+                        )
+                    )
+
+            detections.extend(chunk_detections)
 
         return detections
 

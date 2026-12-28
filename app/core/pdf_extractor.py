@@ -346,6 +346,14 @@ class PDFExtractor:
         # ============= PRIMARY (OCR): GDOCZ SDK =============
         if settings.gdocz_api_key:
             try:
+                from app.core.llm.gateway import DocumentEgressGate
+
+                DocumentEgressGate.assert_external_ocr_allowed(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    filename=filename,
+                    byte_count=len(pdf_bytes),
+                )
                 raw_markdown = await PDFExtractor._extract_gdocz(
                     pdf_bytes, filename
                 )
@@ -1075,7 +1083,6 @@ class PDFExtractor:
                 temperature=0.0,
                 max_tokens=1000
             )
-            print(f"RAW LLM RESPONSE: {response}")
             json_match = re.search(r'\{.*\}', response, re.DOTALL)
             if not json_match:
                 return {"identifiers": [], "sections": []}
@@ -1113,12 +1120,7 @@ class PDFExtractor:
                 
             return results
         except Exception as e:
-            logger.error(f"Structured extraction failed: {e}")
-            # Print raw response for debugging
-            try:
-                print(f"RAW LLM RESPONSE: {response}")
-            except:
-                pass
+            logger.error(f"Structured extraction failed: {type(e).__name__}")
             return {"identifiers": [], "sections": []}
 
     @staticmethod
@@ -1164,7 +1166,10 @@ class PDFExtractor:
                 res = res.strip()
             return res if res else segment
         except Exception as e:
-            logger.error(f"Failed to repair Markdown segment {idx+1}/{total}: {e}")
+            from .llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Failed to repair Markdown segment %d/%d (%s)", idx + 1, total, type(e).__name__)
             return segment
 
     @staticmethod
@@ -1192,7 +1197,10 @@ class PDFExtractor:
                 res = res.strip()
             return res if res else segment
         except Exception as e:
-            logger.error(f"Failed to reconstruct text segment {idx+1}/{total}: {e}")
+            from .llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Failed to reconstruct text segment %d/%d (%s)", idx + 1, total, type(e).__name__)
             return segment
 
     @staticmethod
@@ -1392,7 +1400,10 @@ class PDFExtractor:
                     
                 return repaired_html
         except Exception as e:
-            logger.error(f"Failed to repair HTML with LLM: {e}")
+            from .llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Failed to repair HTML with LLM (%s)", type(e).__name__)
             
         return html_content
 

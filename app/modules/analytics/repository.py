@@ -246,6 +246,15 @@ class AnalyticsRepository:
             log_data["tenant_id"] = self.tenant_id
         if "user_id" not in log_data and self.user_id is not None:
             log_data["user_id"] = self.user_id
+        from app.modules.privacy_gateway.observability import sanitize_telemetry_text
+
+        for text_key in ("query", "error_message", "response_summary"):
+            if text_key in log_data and isinstance(log_data[text_key], str):
+                log_data[text_key] = sanitize_telemetry_text(
+                    log_data[text_key],
+                    scrub_secrets=True,
+                    scrub_pii=True,
+                )
         log = AnalyticsQueryLog(**log_data)
         self.db.add(log)
         await self.db.flush()

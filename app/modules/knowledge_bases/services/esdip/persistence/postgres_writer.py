@@ -55,7 +55,29 @@ class PostgresWriter:
             })
 
         logger.info(f"Generating embeddings for {total_chunks} Business Objects...")
-        embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
+        from contextlib import nullcontext
+        from app.core.llm.deepinfra_runtime import (
+            build_trusted_privacy_context,
+            get_active_privacy_context,
+            privacy_request_context,
+        )
+        ctx_mgr = (
+            nullcontext()
+            if get_active_privacy_context() is not None
+            else privacy_request_context(
+                build_trusted_privacy_context(
+                    request_id=context.request_id or f"esdip-{context.kb_id}",
+                    tenant_id=str(context.tenant_id),
+                    user_id=str(context.user_id) if getattr(context, "user_id", None) else None,
+                    session_id=context.session_id or f"ingestion-{context.kb_id}",
+                    agent_id=str(context.agent_id) if getattr(context, "agent_id", None) else None,
+                    source_module="knowledge_base_esdip",
+                    purpose="kb_business_object_embedding",
+                )
+            )
+        )
+        with ctx_mgr:
+            embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
 
         chunk_ids = [str(uuid.uuid4()) for _ in range(total_chunks)]
         

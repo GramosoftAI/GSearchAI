@@ -23,7 +23,8 @@ class QueryRewriter:
         chat_history: Optional[str] = None, 
         last_intent_context: Optional[dict] = None,
         tenant_id: Optional[str] = None,
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        privacy_context=None,
     ) -> str:
         # If no history or context, don't waste an LLM call
         if not chat_history and not last_intent_context:
@@ -65,17 +66,21 @@ RULES:
                     timeout=3.0,
                     task=LLMTask.INTENT_DETECTION, # Reusing this for fast routing
                     tenant_id=tenant_id,
-                    user_id=user_id
+                    user_id=user_id,
+                    privacy_context=privacy_context,
                 ),
                 timeout=4.0
             )
             rewritten = response.strip().strip('"\'')
             if rewritten and rewritten.lower() != current_query.lower():
-                logger.info(f"[QueryRewriter] Contextualized '{current_query}' -> '{rewritten}'")
+                logger.info("[QueryRewriter] Query contextualized safely.")
                 return rewritten
         except asyncio.TimeoutError:
             logger.warning("[QueryRewriter] Timeout occurred. Falling back to raw query. [REASON: rewrite_timeout]")
         except Exception as e:
-            logger.warning(f"[QueryRewriter] Failed to rewrite query, falling back to original: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.warning(f"[QueryRewriter] Failed to rewrite query ({type(e).__name__}), falling back to original.")
             
         return current_query.strip()

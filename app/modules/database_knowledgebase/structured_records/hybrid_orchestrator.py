@@ -15,12 +15,12 @@ import re
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 import uuid
 
-from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.llm.gateway import GatewayOpenAICompatClient
 from app.modules.database_knowledgebase.models.database_knowledgebase import DatabaseKnowledgebase
 from app.modules.database_knowledgebase.models.duckdb_table import DBDuckDBTable
 from app.modules.database_knowledgebase.security.boundary import wrap_untrusted_metadata
@@ -194,8 +194,7 @@ class SourceRouter:
         if not api_key:
             return None
         model_name = getattr(settings, "model_intent", None) or "meta-llama/Meta-Llama-3.1-8B-Instruct"
-        base_url = getattr(settings, "deepinfra_api_url", None) or "https://api.deepinfra.com/v1/openai"
-        client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=4.5)
+        client = GatewayOpenAICompatClient(timeout=4.5)
         system_msg = (
             "You are a fast query router for a dual-source AI agent with BOTH uploaded documents (DOCUMENT_KB) "
             "and structured database/ticket tables (STRUCTURED_DB).\n"

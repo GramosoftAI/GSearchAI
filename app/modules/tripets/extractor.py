@@ -64,7 +64,10 @@ class TripletExtractor:
             if "NOT_FOUND" in classifier_resp.upper():
                 return True
         except Exception as e:
-            logger.error(f"Semantic classifier failed: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Semantic classifier failed (%s)", type(e).__name__)
             pass
         return False
 
@@ -133,7 +136,7 @@ class TripletExtractor:
                 max_tokens=1024,
             )
 
-            logger.info(f"LLM response received ({len(response_text)} chars): {response_text[:300]}...")
+            logger.info("LLM response received (chars=%d)", len(response_text))
 
             facts = self._parse_triplets(response_text, max_triplets)
 
@@ -143,8 +146,11 @@ class TripletExtractor:
             return TripletExtractionResult(chunk_id=chunk_id, facts=facts)
 
         except Exception as e:
-            logger.error(f"Triplet extraction failed for chunk {chunk_id[:8]}: {e}", exc_info=True)
-            return TripletExtractionResult(chunk_id=chunk_id, error=str(e))
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Triplet extraction failed for chunk %s (%s)", chunk_id[:8], type(e).__name__)
+            return TripletExtractionResult(chunk_id=chunk_id, error=type(e).__name__)
 
     async def extract_from_chunks_batch(
         self,

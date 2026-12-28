@@ -303,6 +303,16 @@ tests/integration/*
 !tests/integration/privacy_gateway/
 !tests/integration/privacy_gateway/*.py
 !tests/integration/privacy_gateway/**/*.py
+!tests/security/
+tests/security/*
+!tests/security/privacy_gateway/
+!tests/security/privacy_gateway/*.py
+!tests/security/privacy_gateway/**/*.py
+!tests/benchmarks/
+tests/benchmarks/*
+!tests/benchmarks/privacy_gateway/
+!tests/benchmarks/privacy_gateway/*.py
+!tests/benchmarks/privacy_gateway/**/*.py
 
 frontend/
 data/parquet/*.parquet

@@ -76,8 +76,20 @@ from .immutability import (
     freeze_json_value,
     thaw_json_value,
 )
-from .provenance import PROVENANCE_PRODUCTION_READY, validate_receipt_bindings
+from .provenance import (
+    PROVENANCE_PRODUCTION_READY,
+    build_verified_adapter_provenance,
+    validate_receipt_bindings,
+)
 from .registry import ProviderRegistry
+from .document_gate import DocumentEgressGate
+from .openai_compat_adapter import (
+    OPENAI_COMPAT_PROVIDER_ID,
+    CompatChatCompletionResponse,
+    GatewayOpenAICompatClient,
+    OpenAICompatibleProviderAdapter,
+)
+from .langchain_adapter import GatewayLangChainChatModel
 from .telemetry import ALLOWED_GATEWAY_LOG_FIELDS, log_gateway_event, sanitize_log_fields
 
 __all__ = [
@@ -91,6 +103,8 @@ __all__ = [
     "AdapterTextResult",
     "AdapterVisionOCRResult",
     "ChatMessage",
+    "CompatChatCompletionResponse",
+    "DocumentEgressGate",
     "EgressAttestation",
     "EgressContextValidationError",
     "EgressEnforcementError",
@@ -98,12 +112,16 @@ __all__ = [
     "EmbeddingRequest",
     "EmbeddingResponse",
     "FORBIDDEN_PROVIDER_IDS",
+    "GatewayLangChainChatModel",
+    "GatewayOpenAICompatClient",
     "GenerationWithUsageResponse",
     "IMAGE_POLICY_DECISION_SOURCE",
     "IMAGE_TRANSMISSION_ACTION",
     "ImageTransmissionAuthorization",
     "ImageTransmissionAuthorizationRequest",
     "ImageTransmissionAuthorizer",
+    "OPENAI_COMPAT_PROVIDER_ID",
+    "OpenAICompatibleProviderAdapter",
     "OutputProvenanceRecord",
     "PROVENANCE_PRODUCTION_READY",
     "PrivacyGatewayEgressEnforcer",
@@ -136,6 +154,7 @@ __all__ = [
     "UsageMetadata",
     "VisionOCRRequest",
     "VisionOCRResponse",
+    "build_verified_adapter_provenance",
     "compute_effective_request_digest",
     "compute_payload_digest",
     "freeze_json_value",

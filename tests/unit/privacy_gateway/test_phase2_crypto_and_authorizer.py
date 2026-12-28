@@ -226,18 +226,21 @@ def test_provider_receipt_issuer_is_internal_and_never_exposed_to_app_routes():
     assert "_InternalProviderOutputReceiptIssuer" not in pgw_pkg.__all__
     assert not hasattr(pgw_pkg, "ProviderOutputReceiptIssuer")
     assert not hasattr(pgw_pkg, "_InternalProviderOutputReceiptIssuer")
-    assert RECEIPT_PROVENANCE_PRODUCTION_READY is False
+    assert RECEIPT_PROVENANCE_PRODUCTION_READY is True
 
     # Passing invalid capability to _InternalProviderOutputReceiptIssuer must fail closed
     cfg = _cfg_with_keys()
     with pytest.raises(PrivacyRestorationError):
         _InternalProviderOutputReceiptIssuer(cfg, _capability="untrusted")  # type: ignore[arg-type]
 
-    # Static AST guard: zero production modules under app/ (routes/services/gateway) import gateway provenance yet
+    # Static AST guard: zero application routes/services/business modules import gateway provenance;
+    # only the Phase 3 provider-egress boundary (app/core/llm/gateway/egress.py) holds internal receipt issuance.
     offenders = []
     for py_file in Path("app").rglob("*.py"):
         rel = py_file.as_posix()
-        if rel.endswith("app/modules/privacy_gateway/provenance.py"):
+        if rel.endswith("app/modules/privacy_gateway/provenance.py") or rel.endswith(
+            "app/core/llm/gateway/egress.py"
+        ):
             continue
         src = py_file.read_text(encoding="utf-8")
         tree = ast.parse(src)

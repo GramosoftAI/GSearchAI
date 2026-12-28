@@ -155,8 +155,11 @@ class MemoryConsolidator:
             }
             
         except Exception as e:
-            logger.error(f" Memory consolidation failed for session {session_id}: {e}", exc_info=True)
-            return {"facts_extracted": 0, "success": False, "error": str(e)}
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Memory consolidation failed for session %s (%s)", session_id[:8], type(e).__name__)
+            return {"facts_extracted": 0, "success": False, "error": type(e).__name__}
 
     def _parse_facts(self, response_text: str) -> List[ExtractedTriplet]:
         """Parse LLM JSON response into ExtractedTriplet objects."""

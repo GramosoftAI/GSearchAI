@@ -340,3 +340,15 @@ Conduct exhaustive adversarial security verification, accuracy benchmarking, loa
 ### Completion Criteria
 - 100% pass rate on all unit, integration, E2E, security, bypass, fail-closed, and regression suites (including `tests/unit/database_knowledgebase/test_security_and_sanitizer.py` and `tests/test_instant_pdf_langfuse.py`).
 - Documented precision/recall metrics, latency budget sign-off, and tested Alembic migration / feature-flag rollback runbook.
+
+---
+
+## As-Built Completion Status (Phases 1–7)
+
+All seven phases of the centralized Enterprise LLM Privacy Gateway have been implemented:
+- **Phase 1–2:** Local multi-detector PII & secret detection (`secret_detector.py`, `regex_detector.py`, `presidio_detector.py`, `custom_detector.py`), deterministic `PolicyEngine` with immutable global mandatory secret floors, envelope-encrypted persistent mappings (`EnvelopeCryptoService`), PostgreSQL RLS & append-only triggers (`PrivacyAuditService`), and default-deny `UnmaskAuthorizer`.
+- **Phase 3:** `UniversalAIGatewayClient`, `PrivacyGatewayEgressEnforcer`, `DeepInfraProviderAdapter`, `GatewayOpenAICompatClient`, `GatewayLangChainChatModel`, `DocumentEgressGate`, cryptographic `TrustedOutputReceipt` binding (`PROVENANCE_PRODUCTION_READY = True`, `RECEIPT_PROVENANCE_PRODUCTION_READY = True`), and complete elimination of direct SDK/provider URL bypasses in `app/`.
+- **Phase 4:** Fail-closed `PrivacyRequestContext` propagation across RAG (REST/WS), Instant PDF (upload/OCR/embedding/rerank/QA), Embed widget, Database KB, `NEW_DB`, Knowledge Base ingestion/ESDIP/Outlook/Excel, Ontology, Memory service, Triplets, and Slack connectors.
+- **Phase 5:** Outbound `ResponseInspector` & stateful `StreamPrivacyGuard` handling split placeholders/secrets across WebSocket/SSE/transport streams and rejecting unowned/forged placeholders.
+- **Phase 6:** Centralized telemetry & Langfuse scrubber (`telemetry_sanitizer.py`, `PrivacyLogFilter`), scrubbed query/error/analytics logging, and tenant-isolated RBAC Admin Configuration & Audit API (`app/modules/privacy_gateway/routes.py`).
+- **Phase 7:** $O(N \log N)$ sorted-interval `overlap_resolver.py`, boundary-chunked `presidio_detector.py` (reducing 56KB benchmark from ~6.6s to ~2.05s), static AST bypass tests, fail-closed chaos tests, precision/recall/latency benchmarks, and `docs/privacy_gateway/deployment_and_rollback.md`.

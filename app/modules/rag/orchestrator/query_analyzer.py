@@ -311,7 +311,10 @@ QUERY:
                             keywords = [k.strip().strip('"\'') for k in fallback_resp.split(",") if k.strip()]
                             logger.info("keyword_extraction_fallback_triggered: nlp_fallback")
                         except Exception as fallback_err:
-                            logger.error(f"NLP fallback keyword extraction failed: {fallback_err}")
+                            from app.core.llm.gateway.exceptions import AIGatewayError
+                            if isinstance(fallback_err, AIGatewayError):
+                                raise
+                            logger.error("NLP fallback keyword extraction failed (%s)", type(fallback_err).__name__)
                     elif keywords:
                         tier = "llm_initial" if attempt == 0 else "llm_retry"
                         logger.info(f"keyword_extraction_fallback_triggered: {tier}")
@@ -348,6 +351,9 @@ QUERY:
                 )
                 
             except Exception as e:
+                from app.core.llm.gateway.exceptions import AIGatewayError
+                if isinstance(e, AIGatewayError):
+                    raise
                 if isinstance(e, asyncio.TimeoutError):
                     logger.error(f"QueryAnalyzer LLM request timed out on attempt {attempt + 1}")
                 else:

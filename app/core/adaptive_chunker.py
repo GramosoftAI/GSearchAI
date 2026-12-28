@@ -95,7 +95,13 @@ class SemanticChunker:
     and then groups them based on cosine similarity of their embeddings.
     """
     @staticmethod
-    async def chunk(text: str, max_chunk_size: int = 2500, threshold: float = 0.75) -> List[str]:
+    async def chunk(
+        text: str,
+        max_chunk_size: int = 2500,
+        threshold: float = 0.75,
+        *,
+        privacy_context=None,
+    ) -> List[str]:
         from .structural_parser import RegionDetector, RegionType
         
         # 1. Parse into semantic regions
@@ -164,7 +170,10 @@ class SemanticChunker:
             
         # 3. Generate embeddings for micro-chunks
         from app.core.embeddings import EmbeddingGenerator
-        embeddings = await EmbeddingGenerator.generate_embeddings_batch(micro_chunks)
+        embeddings = await EmbeddingGenerator.generate_embeddings_batch(
+            micro_chunks,
+            privacy_context=privacy_context,
+        )
         if len(embeddings) != len(micro_chunks):
             # Fallback if embeddings batch generation fails
             return micro_chunks

@@ -36,6 +36,13 @@ file_handler.setLevel(LOG_LEVEL)
 file_handler.setFormatter(formatter)
 root_logger.addHandler(file_handler)
 
+try:
+    from app.modules.privacy_gateway.observability import install_log_privacy_filter
+
+    install_log_privacy_filter(root_logger, scrub_pii=False)
+except Exception:
+    pass
+
 # Configure commonly used loggers (they will propagate to root)
 for logger_name in [
     "app",

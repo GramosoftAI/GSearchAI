@@ -26,7 +26,7 @@ from .schemas import PrivacyRequestContext, SanitizationResult, TrustedOutputRec
 # Intentionally empty: external `from ...provenance import *` exports nothing.
 __all__: List[str] = []
 
-RECEIPT_PROVENANCE_PRODUCTION_READY: bool = False
+RECEIPT_PROVENANCE_PRODUCTION_READY: bool = True
 TRUSTED_RESPONSE_BOUNDARY_ENFORCED_IN_PHASE: int = 3
 
 _VALID_ID_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/-]{2,128}$")

@@ -2,10 +2,33 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import re
 from typing import Dict, List, Sequence, Tuple
 
 from ..schemas import EntityDetection
+
+
+def _merge_sorted_intervals(spans: Sequence[Tuple[int, int]]) -> Tuple[List[int], List[int]]:
+    if not spans:
+        return [], []
+    ordered = sorted((s, e) for s, e in spans if 0 <= s < e)
+    merged_starts: List[int] = []
+    merged_ends: List[int] = []
+    for s, e in ordered:
+        if not merged_starts or s > merged_ends[-1]:
+            merged_starts.append(s)
+            merged_ends.append(e)
+        elif e > merged_ends[-1]:
+            merged_ends[-1] = e
+    return merged_starts, merged_ends
+
+
+def _overlaps_sorted(s: int, e: int, starts: List[int], ends: List[int]) -> bool:
+    if not starts:
+        return False
+    idx = bisect_left(ends, s + 1)
+    return idx < len(starts) and starts[idx] < e
 
 # Existing document/citation/image markers and gateway tokens that MUST never be overwritten.
 _PROTECTED_PATTERNS: Tuple[re.Pattern[str], ...] = (
@@ -51,12 +74,14 @@ def resolve_overlaps(
     if not detections:
         return []
 
+    prot_starts, prot_ends = _merge_sorted_intervals(protected_spans) if protected_spans else ([], [])
+
     # 1. Exclude detections overlapping existing document markers, citations, or placeholders
     filtered: List[EntityDetection] = []
     for det in detections:
         if det.start < 0 or det.start >= det.end:
             continue
-        if protected_spans and any(_overlaps(det.start, det.end, ps, pe) for ps, pe in protected_spans):
+        if prot_starts and _overlaps_sorted(det.start, det.end, prot_starts, prot_ends):
             continue
         filtered.append(det)
 
@@ -100,10 +125,15 @@ def resolve_overlaps(
     )
 
     accepted: List[EntityDetection] = []
+    acc_starts: List[int] = []
+    acc_ends: List[int] = []
     for cand in candidates:
-        if any(_overlaps(cand.start, cand.end, acc.start, acc.end) for acc in accepted):
+        if _overlaps_sorted(cand.start, cand.end, acc_starts, acc_ends):
             continue
         accepted.append(cand)
+        pos = bisect_left(acc_starts, cand.start)
+        acc_starts.insert(pos, cand.start)
+        acc_ends.insert(pos, cand.end)
 
     # 4. Return in strictly increasing text order
     accepted.sort(key=lambda d: (d.start, d.end, d.entity_type))

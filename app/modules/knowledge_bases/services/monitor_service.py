@@ -52,7 +52,13 @@ class SitemapMonitorService:
         except Exception:
             return raw_url
 
-        # Priority candidates: sitemap_index.xml first, then sitemap.xml
+        # Check explicit external URL policy before sitemap crawl/probe
+        from app.core.llm.gateway import DocumentEgressGate
+
+        DocumentEgressGate.validate_external_url_egress(
+            raw_url,
+            source_module="sitemap_monitor",
+        )
         candidates = [
             f"{origin}/sitemap_index.xml",
             f"{origin}/sitemap.xml",
@@ -212,7 +218,12 @@ class SitemapMonitorService:
         added_urls = gcrawl_diff.get("added_urls", [])
         total_urls_count = gcrawl_diff.get("total_urls", 0)
 
-        # Fallback to direct sitemap parse if GCrawl run-now returned empty total
+        from app.core.llm.gateway import DocumentEgressGate
+
+        DocumentEgressGate.validate_external_url_egress(
+            sitemap_clean,
+            source_module="sitemap_monitor",
+        )
         all_sitemap_urls = []
         if total_urls_count == 0 or not added_urls or any(u.endswith(".xml") for u in (all_sitemap_urls or added_urls)):
             from urllib.parse import urlparse

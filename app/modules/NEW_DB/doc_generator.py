@@ -8,9 +8,9 @@ and join paths so the SQL generator LLM writes accurate queries without hallucin
 import re
 import logging
 from typing import List, Dict, Any, Optional
-from openai import AsyncOpenAI
 
 from app.core.config import get_settings
+from app.core.llm.gateway import GatewayOpenAICompatClient
 from .schemas import TableInfo, CanonicalSchema
 
 logger = logging.getLogger(__name__)
@@ -21,12 +21,8 @@ class MarkdownDocGenerator:
     """Generates AI-understandable Markdown cheat sheets for database tables."""
 
     @classmethod
-    def _get_client(cls) -> AsyncOpenAI:
-        return AsyncOpenAI(
-            api_key=settings.deepinfra_api_key or "anonymous",
-            base_url=settings.deepinfra_api_url or "https://api.deepinfra.com/v1/openai",
-            timeout=60.0,
-        )
+    def _get_client(cls) -> GatewayOpenAICompatClient:
+        return GatewayOpenAICompatClient(timeout=60.0)
 
     @classmethod
     def generate_table_markdown_deterministic(cls, table: TableInfo, all_tables: Optional[List[TableInfo]] = None) -> str:

@@ -9,11 +9,10 @@ import json
 import logging
 import re
 from typing import List, Dict, Any, Optional, Set
-from openai import AsyncOpenAI
+from app.core.config import get_settings
+from app.core.llm.gateway import AIGatewayError, GatewayOpenAICompatClient
 import sqlglot
 from sqlglot import exp
-
-from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -23,14 +22,9 @@ class GroundedAnswerSynthesizer:
     """Synthesizes rich, detailed natural language answers from query execution results with data provenance."""
 
     @classmethod
-    def _get_client(cls, timeout: Optional[float] = None) -> AsyncOpenAI:
+    def _get_client(cls, timeout: Optional[float] = None) -> GatewayOpenAICompatClient:
         req_timeout = timeout or getattr(settings, "synthesis_llm_timeout_seconds", 90.0)
-        return AsyncOpenAI(
-            api_key=settings.deepinfra_api_key or "anonymous",
-            base_url=settings.deepinfra_api_url or "https://api.deepinfra.com/v1/openai",
-            timeout=req_timeout,
-            max_retries=2,
-        )
+        return GatewayOpenAICompatClient(timeout=req_timeout, max_retries=2)
 
     @classmethod
     def extract_provenance(cls, sql: str) -> Dict[str, Any]:
@@ -247,7 +241,18 @@ Please provide a clear and concise answer in natural language:"""
                 ],
             )
             raw_answer = (response.choices[0].message.content or "").strip()
+            from app.modules.privacy_gateway.enforcement import ResponseInspector
+
+            raw_answer = ResponseInspector().inspect_text(
+                raw_answer,
+                scrub_leaked_secrets=True,
+                scrub_leaked_pii=False,
+                strict_unowned_placeholders=True,
+                fail_closed_on_error=True,
+            ).inspected_text
             return f"{raw_answer}{provenance_md}"
+        except AIGatewayError:
+            raise
         except Exception as exc:
             logger.error(f"[GroundedAnswerSynthesizer] LLM answer generation failed: {exc}")
             # Fallback summary

@@ -422,7 +422,7 @@ async def test_section_a_adapter_registration_and_attestation_guards(gateway: Pr
             assert reuse_exc.value.privacy_code == "direct_adapter_dispatch_denied"
 
         assert len(rec.requests) == 1
-        assert PROVENANCE_PRODUCTION_READY is False
+        assert PROVENANCE_PRODUCTION_READY is True
     finally:
         await rec.aclose()
 

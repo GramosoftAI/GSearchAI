@@ -33,13 +33,21 @@ import time
 from typing import Any, FrozenSet, Iterator, List, Optional, Tuple, Type
 import uuid
 
+from pydantic import SecretStr
+
+from app.modules.privacy_gateway.config import PrivacyGatewayConfig
+from app.modules.privacy_gateway.crypto import EnvelopeCryptoService
 from app.modules.privacy_gateway.exceptions import (
     PrivacyApprovalRequiredError,
     PrivacyBlockedError,
     PrivacyConfigurationError,
     PrivacyGatewayError,
 )
-from app.modules.privacy_gateway.schemas import PrivacyRequestContext, SanitizationResult
+from app.modules.privacy_gateway.provenance import (
+    _INTERNAL_PROVIDER_ADAPTER_CAPABILITY,
+    _InternalProviderOutputReceiptIssuer,
+)
+from app.modules.privacy_gateway.schemas import PrivacyRequestContext, SanitizationResult, TrustedOutputReceipt
 from app.modules.privacy_gateway.service import PrivacyGateway
 
 from .context import validate_egress_context
@@ -71,6 +79,7 @@ from .image_auth import (
     verify_image_transmission_authorization,
 )
 from .immutability import (
+    build_effective_request_canonical_json,
     canonical_json_bytes,
     compute_effective_request_digest,
     compute_payload_digest,
@@ -270,6 +279,32 @@ class PrivacyGatewayEgressEnforcer:
         self._attestation_key = secrets.token_bytes(32)
         self._dispatch_lock = threading.Lock()
         self._in_flight_dispatches: dict[str, tuple[str, str, str, str, str]] = {}
+        self._pending_receipt_contexts: dict[str, tuple[PrivacyRequestContext, SanitizationResult, str, datetime]] = {}
+        self._active_receipt_contexts: dict[str, tuple[PrivacyRequestContext, SanitizationResult, str]] = {}
+
+        gw_cfg = privacy_gateway.config
+        has_configured_receipt_key = (
+            gw_cfg.provider_receipt_key is not None
+            or gw_cfg.resolve_key_material(gw_cfg.active_key_id) is not None
+        )
+        if has_configured_receipt_key:
+            receipt_cfg = gw_cfg
+        else:
+            # Non-persistent/test configurations use an instance-scoped CSPRNG receipt key
+            # so verified adapters still issue tamper-evident per-request receipts.
+            receipt_cfg = gw_cfg.model_copy(
+                update={"provider_receipt_key": SecretStr(secrets.token_hex(32))}
+            )
+        self._receipt_crypto = EnvelopeCryptoService(receipt_cfg)
+        self._receipt_issuer = _InternalProviderOutputReceiptIssuer(
+            receipt_cfg,
+            _capability=_INTERNAL_PROVIDER_ADAPTER_CAPABILITY,
+            crypto=self._receipt_crypto,
+        )
+
+    @property
+    def receipt_crypto(self) -> EnvelopeCryptoService:
+        return self._receipt_crypto
 
     @property
     def instance_id(self) -> str:
@@ -476,11 +511,83 @@ class PrivacyGatewayEgressEnforcer:
         )
         with self._dispatch_lock:
             self._in_flight_dispatches[att.attestation_id] = ticket
+            pending = self._pending_receipt_contexts.pop(att.attestation_id, None)
+            if pending is not None:
+                self._active_receipt_contexts[att.attestation_id] = (pending[0], pending[1], pending[2])
         try:
             yield
         finally:
             with self._dispatch_lock:
                 self._in_flight_dispatches.pop(att.attestation_id, None)
+                self._active_receipt_contexts.pop(att.attestation_id, None)
+
+    def _register_pending_receipt_context(
+        self,
+        *,
+        attestation: EgressAttestation,
+        ctx: PrivacyRequestContext,
+        canonical_sent_text: str,
+        raw_input_sha256: str,
+        sanitized_digest: str,
+        counters: _SanitizationCounters,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        sanitization = SanitizationResult(
+            request_id=ctx.request_id,
+            tenant_id=str(ctx.tenant_id),
+            user_id=ctx.user_id,
+            session_id=ctx.session_id,
+            agent_id=ctx.agent_id,
+            mode=self._gateway.config.default_transform_mode,
+            sanitized_text=canonical_sent_text,
+            input_text_sha256=raw_input_sha256,
+            sanitized_text_sha256=sanitized_digest,
+            detection_count=counters.detection_count,
+            masked_count=counters.masked_count,
+            redacted_count=counters.redacted_count,
+            has_sensitive_data=counters.has_sensitive,
+            has_secrets=counters.has_secrets,
+        )
+        with self._dispatch_lock:
+            if len(self._pending_receipt_contexts) > 256:
+                expired_ids = [
+                    aid for aid, entry in self._pending_receipt_contexts.items() if entry[3] <= now
+                ]
+                for aid in expired_ids:
+                    self._pending_receipt_contexts.pop(aid, None)
+            self._pending_receipt_contexts[attestation.attestation_id] = (
+                ctx,
+                sanitization,
+                canonical_sent_text,
+                attestation.expires_at,
+            )
+
+    def _issue_receipt_for_active_dispatch(
+        self,
+        payload: Any,
+        *,
+        provider_id: str,
+        model_id: str,
+        provider_output_text: str,
+        provider_response_id: Optional[str] = None,
+    ) -> Optional[TrustedOutputReceipt]:
+        att = getattr(payload, "egress_attestation", None)
+        if att is None:
+            return None
+        with self._dispatch_lock:
+            entry = self._active_receipt_contexts.pop(att.attestation_id, None)
+        if entry is None:
+            return None
+        ctx, sanitization, canonical_sent_text = entry
+        return self._receipt_issuer.issue_receipt(
+            sanitization=sanitization,
+            context=ctx,
+            provider_id=provider_id,
+            model_id=model_id,
+            sent_sanitized_text=canonical_sent_text,
+            provider_output_text=provider_output_text,
+            provider_response_id=provider_response_id,
+        )
 
     def _verify_and_consume_dispatch(
         self,
@@ -929,7 +1036,18 @@ class PrivacyGatewayEgressEnforcer:
             require_persistent_mapping=request.require_persistent_mapping,
             db=db,
         )
-        digest = compute_effective_request_digest(
+        body_payload = {
+            "messages": [
+                {
+                    "role": m.role,
+                    "content": m.content,
+                    "name": m.name,
+                    "tool_call_id": m.tool_call_id,
+                }
+                for m in sanitized_messages
+            ]
+        }
+        canonical_str = build_effective_request_canonical_json(
             request_id=ctx.request_id,
             tenant_id=str(ctx.tenant_id),
             user_id=str(ctx.user_id),
@@ -939,23 +1057,37 @@ class PrivacyGatewayEgressEnforcer:
             purpose=ctx.purpose,
             operation=operation,
             target=sanitized_target,
-            body={
-                "messages": [
-                    {
-                        "role": m.role,
-                        "content": m.content,
-                        "name": m.name,
-                        "tool_call_id": m.tool_call_id,
-                    }
-                    for m in sanitized_messages
-                ]
-            },
+            body=body_payload,
         )
+        digest = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+        raw_input_sha256 = hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "messages": [
+                        {
+                            "role": m.role,
+                            "content": m.content,
+                            "name": m.name,
+                            "tool_call_id": m.tool_call_id,
+                        }
+                        for m in request.messages
+                    ]
+                }
+            )
+        ).hexdigest()
         summary = self._build_summary(
             ctx=ctx, operation=operation, digest=digest, counters=counters, elapsed_ms=elapsed_ms
         )
         attestation = self._mint_attestation(
             ctx=ctx, target=sanitized_target, operation=operation, effective_request_sha256=digest
+        )
+        self._register_pending_receipt_context(
+            attestation=attestation,
+            ctx=ctx,
+            canonical_sent_text=canonical_str,
+            raw_input_sha256=raw_input_sha256,
+            sanitized_digest=digest,
+            counters=counters,
         )
         return SanitizedTextGenerationPayload(
             request_id=ctx.request_id,
@@ -989,7 +1121,18 @@ class PrivacyGatewayEgressEnforcer:
             require_persistent_mapping=request.require_persistent_mapping,
             db=db,
         )
-        digest = compute_effective_request_digest(
+        body_payload = {
+            "messages": [
+                {
+                    "role": m.role,
+                    "content": m.content,
+                    "name": m.name,
+                    "tool_call_id": m.tool_call_id,
+                }
+                for m in sanitized_messages
+            ]
+        }
+        canonical_str = build_effective_request_canonical_json(
             request_id=ctx.request_id,
             tenant_id=str(ctx.tenant_id),
             user_id=str(ctx.user_id),
@@ -999,23 +1142,37 @@ class PrivacyGatewayEgressEnforcer:
             purpose=ctx.purpose,
             operation=op,
             target=sanitized_target,
-            body={
-                "messages": [
-                    {
-                        "role": m.role,
-                        "content": m.content,
-                        "name": m.name,
-                        "tool_call_id": m.tool_call_id,
-                    }
-                    for m in sanitized_messages
-                ]
-            },
+            body=body_payload,
         )
+        digest = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+        raw_input_sha256 = hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "messages": [
+                        {
+                            "role": m.role,
+                            "content": m.content,
+                            "name": m.name,
+                            "tool_call_id": m.tool_call_id,
+                        }
+                        for m in request.messages
+                    ]
+                }
+            )
+        ).hexdigest()
         summary = self._build_summary(
             ctx=ctx, operation=op, digest=digest, counters=counters, elapsed_ms=elapsed_ms
         )
         attestation = self._mint_attestation(
             ctx=ctx, target=sanitized_target, operation=op, effective_request_sha256=digest
+        )
+        self._register_pending_receipt_context(
+            attestation=attestation,
+            ctx=ctx,
+            canonical_sent_text=canonical_str,
+            raw_input_sha256=raw_input_sha256,
+            sanitized_digest=digest,
+            counters=counters,
         )
         return SanitizedStreamGenerationPayload(
             request_id=ctx.request_id,
@@ -1295,7 +1452,14 @@ class PrivacyGatewayEgressEnforcer:
             scope.clear()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        digest = compute_effective_request_digest(
+        body_payload = {
+            "instruction": sanitized_instruction,
+            "mime_type": request.mime_type,
+            "image_sha256": image_sha256,
+            "image_size_bytes": len(raw_image_bytes),
+            "image_authorization_id": verified_auth.authorization_id,
+        }
+        canonical_str = build_effective_request_canonical_json(
             request_id=ctx.request_id,
             tenant_id=str(ctx.tenant_id),
             user_id=str(ctx.user_id),
@@ -1305,19 +1469,23 @@ class PrivacyGatewayEgressEnforcer:
             purpose=ctx.purpose,
             operation=op,
             target=sanitized_target,
-            body={
-                "instruction": sanitized_instruction,
-                "mime_type": request.mime_type,
-                "image_sha256": image_sha256,
-                "image_size_bytes": len(raw_image_bytes),
-                "image_authorization_id": verified_auth.authorization_id,
-            },
+            body=body_payload,
         )
+        digest = hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
+        raw_input_sha256 = hashlib.sha256(request.instruction.encode("utf-8")).hexdigest()
         summary = self._build_summary(
             ctx=ctx, operation=op, digest=digest, counters=counters, elapsed_ms=elapsed_ms
         )
         attestation = self._mint_attestation(
             ctx=ctx, target=sanitized_target, operation=op, effective_request_sha256=digest
+        )
+        self._register_pending_receipt_context(
+            attestation=attestation,
+            ctx=ctx,
+            canonical_sent_text=canonical_str,
+            raw_input_sha256=raw_input_sha256,
+            sanitized_digest=digest,
+            counters=counters,
         )
         return SanitizedVisionOCRPayload(
             request_id=ctx.request_id,

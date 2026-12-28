@@ -1,6 +1,7 @@
 """OCR escalation engine: local Docling OCR first, optional Vision OCR fallback per privacy policy."""
 
 import asyncio
+import base64
 import logging
 from typing import Optional, Tuple
 
@@ -21,6 +22,8 @@ class OCREngine:
         pdf_bytes: bytes,
         page_number: int,
         filename: str,
+        *,
+        privacy_context=None,
     ) -> Tuple[str, str]:
         """Run OCR on a single 1-based page. Returns (extracted_markdown, method)."""
         # 1. Local Docling OCR (in-memory DocumentStream, zero external data transmission)
@@ -44,19 +47,27 @@ class OCREngine:
 
         try:
             from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+            from app.core.llm.gateway.exceptions import AIGatewayError
 
             llm = DeepInfraLLMClient.get_instance()
+            image_bytes = base64.b64decode(b64_png)
             vision_text = await llm.vision_ocr(
-                image_base64=b64_png,
-                prompt=(
+                image_bytes=image_bytes,
+                mime_type="image/png",
+                instruction=(
                     "Transcribe all text, headings, and tables from this PDF page accurately into clean Markdown. "
                     "Preserve numbers and table columns. Output only the extracted content."
                 ),
+                allow_external_image_transmission=True,
+                privacy_context=privacy_context,
             )
             cleaned = (vision_text or "").strip()
             if cleaned:
                 return cleaned, "vision_ocr"
         except Exception as exc:
-            logger.debug(f"[INSTANT_PDF_OCR] Vision OCR fallback failed on page {page_number}: {exc}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(exc, AIGatewayError):
+                raise
+            logger.debug(f"[INSTANT_PDF_OCR] Vision OCR fallback failed on page {page_number}: {type(exc).__name__}")
 
         return md, "docling_ocr_partial"

@@ -124,6 +124,38 @@ def _serialize_target(target: Any) -> dict[str, Any]:
     }
 
 
+def build_effective_request_canonical_json(
+    *,
+    request_id: str,
+    tenant_id: str,
+    user_id: str,
+    session_id: str,
+    agent_id: str,
+    source_module: str,
+    purpose: str,
+    operation: Any,
+    target: Any,
+    body: dict[str, Any],
+) -> str:
+    """Return canonical UTF-8 JSON for the complete effective provider request."""
+    op_val = operation.value if hasattr(operation, "value") else str(operation)
+    return canonical_json_bytes(
+        {
+            "v": 2,
+            "request_id": request_id,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "source_module": source_module,
+            "purpose": purpose,
+            "operation": op_val,
+            "target": _serialize_target(target),
+            "body": body,
+        }
+    ).decode("utf-8")
+
+
 def compute_effective_request_digest(
     *,
     request_id: str,
@@ -138,22 +170,19 @@ def compute_effective_request_digest(
     body: dict[str, Any],
 ) -> str:
     """Compute the canonical v2 SHA-256 digest over the complete effective provider request."""
-    op_val = operation.value if hasattr(operation, "value") else str(operation)
-    return canonical_sha256_hex(
-        {
-            "v": 2,
-            "request_id": request_id,
-            "tenant_id": tenant_id,
-            "user_id": user_id,
-            "session_id": session_id,
-            "agent_id": agent_id,
-            "source_module": source_module,
-            "purpose": purpose,
-            "operation": op_val,
-            "target": _serialize_target(target),
-            "body": body,
-        }
+    canonical_str = build_effective_request_canonical_json(
+        request_id=request_id,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        session_id=session_id,
+        agent_id=agent_id,
+        source_module=source_module,
+        purpose=purpose,
+        operation=operation,
+        target=target,
+        body=body,
     )
+    return hashlib.sha256(canonical_str.encode("utf-8")).hexdigest()
 
 
 def compute_payload_digest(payload: Any) -> str:

@@ -25,6 +25,16 @@ def resolve_memory_api_base_url() -> str:
 
 async def _persist_partial(db, chat_service, session_id, user_id, query, response_buffer, reason: str, channel: str = "websocket") -> None:
     try:
+        from app.modules.privacy_gateway.enforcement import ResponseInspector
+
+        raw_partial = "".join(response_buffer)
+        safe_partial = ResponseInspector().inspect_text(
+            raw_partial,
+            scrub_leaked_secrets=True,
+            scrub_leaked_pii=False,
+            strict_unowned_placeholders=True,
+            fail_closed_on_error=False,
+        ).inspected_text
         try:
             await db.rollback()
         except Exception:
@@ -32,7 +42,7 @@ async def _persist_partial(db, chat_service, session_id, user_id, query, respons
         await chat_service.chat_repo.add_message(
             session_id=session_id,
             role="assistant",
-            content="".join(response_buffer),
+            content=safe_partial,
             metadata={
                 "sources": [],
                 "status": "partial_failure",
@@ -335,7 +345,15 @@ async def run_unified_rag_websocket_loop(
                                 pass
                     graph_task.add_done_callback(_on_graph_done)
 
-                    # Consumer Loop for LLM Tokens with watchdog protection
+                    # Consumer Loop for LLM Tokens with watchdog & Phase 5 StreamPrivacyGuard
+                    from app.modules.privacy_gateway.enforcement import StreamPrivacyGuard
+
+                    ws_stream_guard = StreamPrivacyGuard(
+                        context=turn_privacy_ctx,
+                        scrub_leaked_secrets=True,
+                        scrub_leaked_pii=False,
+                        strict_unowned_placeholders=True,
+                    )
                     final_state = {}
                     while True:
                         if stream_queue.empty() and graph_task.done():
@@ -351,8 +369,10 @@ async def run_unified_rag_websocket_loop(
                             chunk = get_task.result()
                             if chunk is None:
                                 break
-                            response_buffer.append(chunk)
-                            await adapter.send(websocket, LoopEvent(type="token", text=chunk))
+                            safe_chunk = ws_stream_guard.process_delta(chunk)
+                            if safe_chunk:
+                                response_buffer.append(safe_chunk)
+                                await adapter.send(websocket, LoopEvent(type="token", text=safe_chunk))
                         elif graph_task in done:
                             get_task.cancel()
                             # Drain any tokens that were already pushed to the queue
@@ -360,13 +380,20 @@ async def run_unified_rag_websocket_loop(
                                 chunk = stream_queue.get_nowait()
                                 if chunk is None:
                                     break
-                                response_buffer.append(chunk)
-                                await adapter.send(websocket, LoopEvent(type="token", text=chunk))
+                                safe_chunk = ws_stream_guard.process_delta(chunk)
+                                if safe_chunk:
+                                    response_buffer.append(safe_chunk)
+                                    await adapter.send(websocket, LoopEvent(type="token", text=safe_chunk))
                             break
                         
                     try:
                         final_state = await graph_task
+                        tail_chunk = ws_stream_guard.finalize()
+                        if tail_chunk:
+                            response_buffer.append(tail_chunk)
+                            await adapter.send(websocket, LoopEvent(type="token", text=tail_chunk))
                     except Exception as e:
+                        ws_stream_guard.abort()
                         has_error = True
                         if ephemeral_trace_session is not None:
                             ephemeral_trace_session.record_stage_error("graph_execution", e)

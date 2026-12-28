@@ -20,13 +20,13 @@ import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 import uuid
 
-from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.embeddings import EmbeddingGenerator
+from app.core.llm.gateway import GatewayOpenAICompatClient
 from app.modules.database_knowledgebase.models.database_knowledgebase import DatabaseKnowledgebase
 from app.modules.database_knowledgebase.models.structured_sync import (
     DBStructuredRecord,
@@ -726,11 +726,7 @@ class StructuredKnowledgeService:
         profile: StructuredEntityProfile,
     ) -> str:
         """Dynamic profile-driven PostgreSQL SQL generator (no hardcoded OpenProject assumptions)."""
-        client = AsyncOpenAI(
-            api_key=settings.deepinfra_api_key or "anonymous",
-            base_url=settings.deepinfra_api_url or "https://api.deepinfra.com/v1/openai",
-            timeout=30.0,
-        )
+        client = GatewayOpenAICompatClient(timeout=30.0)
         status_hint = ", ".join(
             f"{code}={defn.label}" for code, defn in profile.status_mapping.items()
         )

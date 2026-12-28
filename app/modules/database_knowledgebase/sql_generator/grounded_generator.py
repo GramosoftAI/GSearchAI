@@ -8,9 +8,9 @@ Directly implements the design from D:\\DB\\main\\app\\pipeline\\sql_generator.p
 import re
 import logging
 from typing import List, Dict, Any, Optional
-from openai import AsyncOpenAI
 
 from app.core.config import get_settings
+from app.core.llm.gateway import GatewayOpenAICompatClient
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -20,14 +20,9 @@ class GroundedSQLGenerator:
     """Generates accurate PostgreSQL SQL grounded in Markdown schema docs."""
 
     @classmethod
-    def _get_client(cls, timeout: Optional[float] = None) -> AsyncOpenAI:
+    def _get_client(cls, timeout: Optional[float] = None) -> GatewayOpenAICompatClient:
         req_timeout = timeout or getattr(settings, "sql_llm_timeout_seconds", 90.0)
-        return AsyncOpenAI(
-            api_key=settings.deepinfra_api_key or "anonymous",
-            base_url=settings.deepinfra_api_url or "https://api.deepinfra.com/v1/openai",
-            timeout=req_timeout,
-            max_retries=2,
-        )
+        return GatewayOpenAICompatClient(timeout=req_timeout, max_retries=2)
 
     @classmethod
     async def generate_sql(

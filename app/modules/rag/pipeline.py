@@ -1570,7 +1570,7 @@ class RAGPipeline:
                                             prob = 0.95 - (rank * 0.01)
                                 
                                         normalized_score = max(0.0, min(1.0, float(prob)))
-                                        logger.info(f"[RERANKER_DEBUG] rank={rank} cid={chunk.chunk_id} raw_score={raw_score} (type={type(raw_score).__name__}) -> normalized={normalized_score:.4f} snippet={repr(chunk.text[:60]) if getattr(chunk, 'text', None) else 'None'}")
+                                        logger.info(f"[RERANKER_DEBUG] rank={rank} cid={chunk.chunk_id} raw_score={raw_score} (type={type(raw_score).__name__}) -> normalized={normalized_score:.4f} len={len(chunk.text) if getattr(chunk, 'text', None) else 0}")
                                         chunk.reranker_score = normalized_score
                                         chunk.final_relevance_score = normalized_score
                                         chunk.hybrid_score = normalized_score

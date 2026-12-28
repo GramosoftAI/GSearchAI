@@ -51,6 +51,7 @@ from .image_auth import ImageTransmissionAuthorizer
 from .provenance import (
     PROVENANCE_PRODUCTION_READY,
     build_pre_adapter_provenance,
+    build_verified_adapter_provenance,
     compute_content_sha256,
 )
 from .registry import _GATEWAY_DISPATCH_CAPABILITY, ProviderRegistry
@@ -142,6 +143,7 @@ class UniversalAIGatewayClient:
         self._registry._bind_to_gateway(
             self._egress._verify_and_consume_dispatch,
             gateway_instance_id=self._egress.instance_id,
+            receipt_issuer=self._egress._issue_receipt_for_active_dispatch,
         )
 
     @property
@@ -203,10 +205,16 @@ class UniversalAIGatewayClient:
 
         _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
         latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
-        provenance = build_pre_adapter_provenance(
-            sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            response_content_sha256=compute_content_sha256(raw_result.content),
+        provenance = build_verified_adapter_provenance(
+            receipt=raw_result.receipt,
+            context=ctx,
+            expected_provider_id=request.target.provider_id,
+            expected_model_id=raw_result.metadata.model_id,
+            expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
+            expected_response_text=raw_result.content,
             metadata=raw_result.metadata,
+            receipt_crypto=self._egress.receipt_crypto,
+            requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
         )
         log_gateway_event(
             "provider_completed",
@@ -300,10 +308,16 @@ class UniversalAIGatewayClient:
                 operation=op.value,
             )
         latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
-        provenance = build_pre_adapter_provenance(
-            sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            response_content_sha256=compute_content_sha256(raw_result.content),
+        provenance = build_verified_adapter_provenance(
+            receipt=raw_result.receipt,
+            context=ctx,
+            expected_provider_id=request.target.provider_id,
+            expected_model_id=raw_result.metadata.model_id,
+            expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
+            expected_response_text=raw_result.content,
             metadata=raw_result.metadata,
+            receipt_crypto=self._egress.receipt_crypto,
+            requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
         )
         log_gateway_event(
             "provider_completed",
@@ -355,6 +369,7 @@ class UniversalAIGatewayClient:
         sanitized = await self._egress.sanitize_stream_request(request, db=db)
 
         stream_hasher = hashlib.sha256()
+        stream_text_chunks: list[str] = []
         last_meta: Optional[ProviderResponseMetadata] = None
         last_usage = None
         final_finish_reason: Optional[str] = None
@@ -419,6 +434,7 @@ class UniversalAIGatewayClient:
                             )
                         if chunk.text_delta:
                             stream_hasher.update(chunk.text_delta.encode("utf-8"))
+                            stream_text_chunks.append(chunk.text_delta)
                         yield StreamEvent(
                             request_id=ctx.request_id,
                             kind="delta",
@@ -491,10 +507,17 @@ class UniversalAIGatewayClient:
                             last_usage = chunk.usage
                         completed = True
                         final_finish_reason = chunk.finish_reason.strip()
-                        provenance = build_pre_adapter_provenance(
-                            sanitized_request_sha256=sanitized.sanitized_request_sha256,
-                            response_content_sha256=stream_hasher.hexdigest(),
+                        full_streamed_text = "".join(stream_text_chunks)
+                        provenance = build_verified_adapter_provenance(
+                            receipt=chunk.receipt,
+                            context=ctx,
+                            expected_provider_id=request.target.provider_id,
+                            expected_model_id=chunk.metadata.model_id,
+                            expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
+                            expected_response_text=full_streamed_text,
                             metadata=chunk.metadata,
+                            receipt_crypto=self._egress.receipt_crypto,
+                            requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
                         )
                         yield StreamEvent(
                             request_id=ctx.request_id,
@@ -820,10 +843,16 @@ class UniversalAIGatewayClient:
             raise wrapped from None
 
         _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
-        provenance = build_pre_adapter_provenance(
-            sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            response_content_sha256=compute_content_sha256(raw_result.extracted_text),
+        provenance = build_verified_adapter_provenance(
+            receipt=raw_result.receipt,
+            context=ctx,
+            expected_provider_id=request.target.provider_id,
+            expected_model_id=raw_result.metadata.model_id,
+            expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
+            expected_response_text=raw_result.extracted_text,
             metadata=raw_result.metadata,
+            receipt_crypto=self._egress.receipt_crypto,
+            requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
         )
         log_gateway_event(
             "provider_completed",

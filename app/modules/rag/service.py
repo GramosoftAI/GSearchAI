@@ -1948,7 +1948,9 @@ class RAGService:
                 yield chunk
                 
             complete_answer = "".join(full_answer).strip()
-            logger.info(f"[RAG_STREAM_COMPLETE] Generated Answer:\n{complete_answer}")
+            import hashlib
+            ans_sha = hashlib.sha256((complete_answer or "").encode("utf-8")).hexdigest()[:12]
+            logger.info("[RAG_STREAM_COMPLETE] Generated Answer: len=%d sha256=%s", len(complete_answer or ""), ans_sha)
             if not complete_answer:
                 fallback_msg = "I'm sorry, but I don't have that specific information in my current knowledge base. Please try a related query or provide additional context."
                 logger.info(f"[RAG_STREAM] LLM returned empty string. Yielding fallback message.")

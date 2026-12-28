@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
+import secrets
 import threading
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
@@ -19,12 +20,17 @@ import httpx
 from app.core.config import get_settings
 from app.core.llm.gateway import (
     EgressContextValidationError,
+    ImageTransmissionAuthorization,
+    ImageTransmissionAuthorizationRequest,
     ImageTransmissionAuthorizer,
+    OpenAICompatibleProviderAdapter,
     ProviderRegistry,
     UniversalAIGatewayClient,
     validate_egress_context,
 )
+from app.core.llm.gateway.image_auth import sign_image_transmission_authorization
 from app.modules.privacy_gateway import PrivacyGateway, PrivacyGatewayConfig
+from app.modules.privacy_gateway.policy import PolicyAction
 from app.modules.privacy_gateway.schemas import PrivacyRequestContext
 
 from .deepinfra_adapter import DeepInfraProviderAdapter
@@ -213,8 +219,15 @@ def build_deepinfra_gateway_client(
         ),
         embedding_concurrency=embedding_concurrency,
     )
+    openai_compat_adapter = OpenAICompatibleProviderAdapter(
+        api_key_provider=api_key_provider
+        or (lambda: getattr(get_settings(), "openai_api_key", None) or get_settings().deepinfra_api_key),
+        base_url_provider=base_url_provider
+        or (lambda: getattr(get_settings(), "openai_base_url", None) or get_settings().deepinfra_api_url),
+    )
     registry = ProviderRegistry()
     registry.register(adapter)
+    registry.register(openai_compat_adapter)
     return UniversalAIGatewayClient(
         privacy_gateway=gw,
         registry=registry,
@@ -223,11 +236,67 @@ def build_deepinfra_gateway_client(
     )
 
 
+class _PolicyEngineImageAuthorizer:
+    """Default policy-bound image authorizer evaluating PrivacyGateway policy decisions."""
+
+    def __init__(self, gateway: PrivacyGateway, signing_key: bytes) -> None:
+        self._gateway = gateway
+        self._signing_key = signing_key
+
+    async def authorize_image_transmission(
+        self,
+        request: ImageTransmissionAuthorizationRequest,
+    ) -> Optional[ImageTransmissionAuthorization]:
+        cfg = self._gateway.config
+        decision = "denied"
+        policy_id: Optional[str] = "pgw-default-image-policy"
+        if cfg.enabled and cfg.fail_closed and request.source_module == "instant_pdf_ocr":
+            ctx = PrivacyRequestContext(
+                request_id=request.request_id,
+                tenant_id=request.tenant_id,
+                user_id=request.user_id,
+                session_id=request.session_id,
+                agent_id=request.agent_id,
+                source_module=request.source_module,
+                purpose=request.purpose,
+                provider_id=request.provider_id,
+                model_id=request.model_id,
+            )
+            eval_res = self._gateway.policy_engine.evaluate(
+                [],
+                context=ctx,
+                default_mode=cfg.default_transform_mode,
+            )
+            if not eval_res.blocked and not eval_res.approval_required and not any(
+                d.action == PolicyAction.BLOCK for d in eval_res.decisions
+            ):
+                decision = "approved"
+        return sign_image_transmission_authorization(
+            request,
+            signing_key=self._signing_key,
+            decision=decision,  # type: ignore[arg-type]
+            policy_id=policy_id,
+            policy_version=1,
+            ttl_seconds=60,
+        )
+
+
 def get_deepinfra_gateway_client() -> UniversalAIGatewayClient:
     """Return the process-wide `UniversalAIGatewayClient` wired to `DeepInfraProviderAdapter`."""
     global _shared_deepinfra_gateway_client
     if _shared_deepinfra_gateway_client is None:
         with _runtime_lock:
             if _shared_deepinfra_gateway_client is None:
-                _shared_deepinfra_gateway_client = build_deepinfra_gateway_client()
+                gw = get_shared_privacy_gateway()
+                raw_key = gw.config.resolve_key_material(gw.config.active_key_id)
+                img_key = (
+                    raw_key.encode("utf-8")[:32].ljust(32, b"\x00")
+                    if raw_key and len(raw_key) >= 32
+                    else secrets.token_bytes(32)
+                )
+                _shared_deepinfra_gateway_client = build_deepinfra_gateway_client(
+                    privacy_gateway=gw,
+                    image_authorizer=_PolicyEngineImageAuthorizer(gw, img_key),
+                    image_auth_key=img_key,
+                )
     return _shared_deepinfra_gateway_client

@@ -317,6 +317,7 @@ class DeepInfraProviderAdapter(ProviderAdapter):
     """Concrete DeepInfra adapter accepting ONLY attested Stage 3.1 `Sanitized*Payload`s."""
 
     supported_operations: FrozenSet[AIOperationType] = frozenset(AIOperationType)
+    requires_output_receipt: bool = True
 
     def __init__(
         self,
@@ -443,19 +444,27 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                     )
                 reported_model = _extract_response_model(data, target_model)
                 usage = _parse_usage(data)
+                resp_id = _safe_response_id(data.get("id"))
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                receipt = self._issue_response_receipt(
+                    payload,
+                    output_text=content,
+                    reported_model_id=reported_model,
+                    provider_response_id=resp_id,
+                )
                 return AdapterTextResult(
                     content=content,
                     metadata=ProviderResponseMetadata(
                         provider_id=DEEPINFRA_PROVIDER_ID,
                         model_id=reported_model,
                         operation=operation,
-                        provider_response_id=_safe_response_id(data.get("id")),
+                        provider_response_id=resp_id,
                         finish_reason=_safe_finish_reason(choice0.get("finish_reason")),
                         latency_ms=elapsed_ms,
                         fallback_used=(target_model != payload.target.model_id),
                     ),
                     usage=usage,
+                    receipt=receipt,
                 )
             except (ProviderExecutionError, ProviderConfigurationError):
                 raise
@@ -544,6 +553,7 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                 finish_reason: Optional[str] = None
                 response_id: Optional[str] = None
                 reported_model = target_model
+                accumulated_text: list[str] = []
                 try:
                     async with client.stream("POST", url, headers=headers, json=body, timeout=stream_timeout) as response:
                         if response.status_code != 200:
@@ -622,6 +632,7 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                             text_delta = delta_obj.get("content") if isinstance(delta_obj, dict) else None
                             if isinstance(text_delta, str) and text_delta:
                                 chunk_yielded = True
+                                accumulated_text.append(text_delta)
                                 yield AdapterStreamChunk(kind="delta", text_delta=text_delta)
 
                     if not saw_done:
@@ -632,6 +643,12 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                         yield AdapterStreamChunk(kind="usage", usage=pending_usage)
 
                     final_fr = finish_reason or "stop"
+                    stream_receipt = self._issue_response_receipt(
+                        payload,
+                        output_text="".join(accumulated_text),
+                        reported_model_id=reported_model,
+                        provider_response_id=response_id,
+                    )
                     yield AdapterStreamChunk(
                         kind="complete",
                         metadata=ProviderResponseMetadata(
@@ -644,6 +661,7 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                             fallback_used=is_fallback,
                         ),
                         finish_reason=final_fr,
+                        receipt=stream_receipt,
                     )
                     return
 
@@ -1132,17 +1150,25 @@ class DeepInfraProviderAdapter(ProviderAdapter):
             usage = _parse_usage(data)
             if usage.total_tokens == 0:
                 usage = UsageMetadata(prompt_tokens=1000, completion_tokens=0, total_tokens=1000)
+            ocr_resp_id = _safe_response_id(data.get("id"))
+            ocr_receipt = self._issue_response_receipt(
+                payload,
+                output_text=text,
+                reported_model_id=reported_model,
+                provider_response_id=ocr_resp_id,
+            )
             return AdapterVisionOCRResult(
                 extracted_text=text,
                 metadata=ProviderResponseMetadata(
                     provider_id=DEEPINFRA_PROVIDER_ID,
                     model_id=reported_model,
                     operation=op,
-                    provider_response_id=_safe_response_id(data.get("id")),
+                    provider_response_id=ocr_resp_id,
                     finish_reason=_safe_finish_reason(choice0.get("finish_reason")),
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                 ),
                 usage=usage,
+                receipt=ocr_receipt,
             )
         except (ProviderExecutionError, ProviderConfigurationError):
             raise

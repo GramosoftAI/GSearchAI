@@ -83,10 +83,10 @@ class PersonalMemoryService:
             response_text = await self.llm_client.generate(
                 prompt=prompt,
                 system_prompt="You are a personal memory extractor. Return only valid JSON.",
-                temperature=0.0
+                temperature=0.0,
             )
 
-            logger.debug(f" Personal Memory LLM Response: {response_text}")
+            logger.debug("Personal Memory LLM response received (len=%d)", len(response_text))
 
             memories = self._parse_memories(response_text)
             if not memories:
@@ -135,8 +135,11 @@ class PersonalMemoryService:
             return {"count": len(memory_data), "status": "success"}
 
         except Exception as e:
-            logger.error(f" Failed to add personal memory: {e}")
-            return {"count": 0, "status": "error", "error": str(e)}
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Failed to add personal memory (%s)", type(e).__name__)
+            return {"count": 0, "status": "error", "error": type(e).__name__}
 
     async def get_relevant_memories(self, user_id: str, query_embedding: List[float], top_k: int = 3) -> List[str]:
         """

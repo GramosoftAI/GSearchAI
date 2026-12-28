@@ -13,13 +13,18 @@ class OntologyService:
         self.tenant_id = tenant_id
         self.neo4j_repo = Neo4jRepository(tenant_id)
 
-    async def create_class(self, request: schemas.OntologyClassCreate) -> dict:
+    async def create_class(
+        self,
+        request: schemas.OntologyClassCreate,
+        *,
+        privacy_context=None,
+    ) -> dict:
         """Create a new grounded entity type (Ontology Class)"""
         name = request.name.upper().strip().replace(" ", "_")
         
         # Generate embedding for fuzzy matching later
         text_to_embed = f"{name}: {request.description or ''}"
-        embedding = await EmbeddingGenerator.generate_embedding(text_to_embed)
+        embedding = await EmbeddingGenerator.generate_embedding(text_to_embed, privacy_context=privacy_context)
         
         query = """
         MERGE (c:OntologyClass {tenant_id: $tenant_id, name: $name})
@@ -119,7 +124,7 @@ class OntologyService:
         self._ontology_cache[self.tenant_id] = (now, data)
         return data
 
-    async def ground_type(self, raw_type: str) -> Optional[str]:
+    async def ground_type(self, raw_type: str, *, privacy_context=None) -> Optional[str]:
         """
         Fuzzy ground a raw extraction type to the nearest ontology class.
         Uses vector similarity.
@@ -136,7 +141,7 @@ class OntologyService:
             return exact[0]["name"]
             
         # 2. Try fuzzy match via embedding
-        raw_embedding = await EmbeddingGenerator.generate_embedding(raw_type)
+        raw_embedding = await EmbeddingGenerator.generate_embedding(raw_type, privacy_context=privacy_context)
         if not raw_embedding:
             return None
             

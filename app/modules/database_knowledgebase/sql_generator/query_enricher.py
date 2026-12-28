@@ -9,8 +9,8 @@ import logging
 import json
 import re
 from typing import List, Dict, Any, Optional
-from openai import AsyncOpenAI
 from app.core.config import get_settings
+from app.core.llm.gateway import AIGatewayError, GatewayOpenAICompatClient
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -90,14 +90,9 @@ class DynamicQueryEnricher:
         return query_text
 
     @classmethod
-    def _get_client(cls, timeout: Optional[float] = None) -> AsyncOpenAI:
+    def _get_client(cls, timeout: Optional[float] = None) -> GatewayOpenAICompatClient:
         req_timeout = timeout or getattr(settings, "sql_llm_timeout_seconds", 30.0)
-        return AsyncOpenAI(
-            api_key=settings.deepinfra_api_key or "anonymous",
-            base_url=settings.deepinfra_api_url or "https://api.deepinfra.com/v1/openai",
-            timeout=req_timeout,
-            max_retries=2,
-        )
+        return GatewayOpenAICompatClient(timeout=req_timeout, max_retries=2)
 
     @classmethod
     async def generate_3_rephrasings(
@@ -229,6 +224,8 @@ Respond with ONLY the JSON array (no markdown code blocks, no explanations):"""
                             opt["description"] = cls.sanitize_enriched_query(opt["description"], alias_words)
                 logger.info(f"[QUERY_ENRICHER] Successfully generated {len(parsed)} rephrasing options for '{user_query}'")
                 return parsed[:3]
+        except AIGatewayError:
+            raise
         except Exception as exc:
             logger.warning(f"[QUERY_ENRICHER] Failed to generate 3 rephrasings via LLM ({exc}). Generating fallback options.")
 
@@ -447,6 +444,8 @@ Enriched Schema-Grounded Question:"""
                 logger.info(f"[QUERY_ENRICHER] Original: '{user_query}' -> Enriched: '{enriched}'")
                 return enriched
             return user_query
+        except AIGatewayError:
+            raise
         except Exception as exc:
             logger.warning(f"[QUERY_ENRICHER] Failed to enrich query dynamically ({exc}). Using original query.")
             return user_query

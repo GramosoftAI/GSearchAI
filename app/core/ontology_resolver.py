@@ -28,7 +28,10 @@ class OntologyResolver:
         try:
             embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts_to_embed)
         except Exception as e:
-            logger.error(f"Failed to generate embeddings for ontology resolution: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Failed to generate embeddings for ontology resolution (%s)", type(e).__name__)
             # Fallback to exact match (no embedding)
             return {e["text"]: {"text": e["text"], "embedding": []} for e in unique_entities}
             

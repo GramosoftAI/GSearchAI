@@ -11,9 +11,23 @@ router = APIRouter(prefix="/api/v1/ontology", tags=["Ontology"])
 @router.post("/classes", response_model=dict)
 async def create_ontology_class(request: Request, data: schemas.OntologyClassCreate):
     """Define a valid entity type in the ontology"""
-    tenant_id, _ = get_tenant_and_user(request)
+    import uuid
+    from app.core.llm.deepinfra_runtime import build_trusted_privacy_context, privacy_request_context
+
+    tenant_id, user_id = get_tenant_and_user(request)
+    req_id = request.headers.get("X-Request-ID") or f"ont-{uuid.uuid4().hex}"
+    pgw_ctx = build_trusted_privacy_context(
+        request_id=req_id,
+        tenant_id=str(tenant_id),
+        user_id=str(user_id) if user_id is not None else None,
+        session_id=f"ontology-{tenant_id}",
+        agent_id=f"ontology-{tenant_id}",
+        source_module="ontology",
+        purpose="ontology_class_embedding",
+    )
     svc = service.OntologyService(str(tenant_id))
-    result = await svc.create_class(data)
+    with privacy_request_context(pgw_ctx):
+        result = await svc.create_class(data, privacy_context=pgw_ctx)
     return format_success(result, meta={"message": f"Class {result['name']} defined"})
 
 @router.post("/relations", response_model=dict)

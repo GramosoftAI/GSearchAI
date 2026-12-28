@@ -14,13 +14,13 @@ import logging
 import re
 import uuid
 from typing import Any, Dict, List, Optional, Set
-from openai import AsyncOpenAI
 from sqlalchemy import select, update, and_, func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.embeddings import EmbeddingGenerator
+from app.core.llm.gateway import AIGatewayError, GatewayOpenAICompatClient
 from ..knowledge.models.knowledge_items import KB2EntityValue
 from ..models.column_alias import KBColumnAlias
 from .profiler import is_column_sensitive
@@ -315,11 +315,7 @@ class ValueIndexBuilder:
 
         api_key = getattr(settings, "deepinfra_api_key", None)
         if api_key and raw_vals:
-            client = AsyncOpenAI(
-                api_key=api_key,
-                base_url=getattr(settings, "deepinfra_api_url", None) or "https://api.deepinfra.com/v1/openai",
-                timeout=30.0,
-            )
+            client = GatewayOpenAICompatClient(timeout=30.0)
             models_to_try = [
                 getattr(settings, "model_extraction", None),
                 getattr(settings, "model_extraction_fallback", None),

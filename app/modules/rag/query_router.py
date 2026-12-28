@@ -379,7 +379,10 @@ Return ONLY valid JSON in this exact format, with no markdown formatting, explan
                     cleaned = result.replace('```json', '').replace('```', '').strip()
             return json.loads(cleaned)
         except Exception as e:
-            logger.warning(f"Failed to rewrite query: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.warning("Failed to rewrite query (%s)", type(e).__name__)
             return {"keywords": [], "entities": [], "date_filter": "", "intent": ""}
 
     async def _llm_classify(self, query: str, rewritten: dict, tenant_id: Optional[str] = None, user_id: Optional[str] = None) -> RouteResult:
@@ -462,11 +465,14 @@ Return ONLY valid JSON in this exact format, with no markdown formatting or back
             data = json.loads(cleaned)
             
         except Exception as e:
-            logger.error(f"Router Stage 4 failed: {e}. Falling back to default RAG routing.", exc_info=True)
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Router Stage 4 failed (%s). Falling back to default RAG routing.", type(e).__name__)
             fallback_res = RouteResult(
                 intent=SearchType.GRAPH_COMPLETION,
                 confidence=0.5,
-                reason=f"LLM failure fallback: {str(e)}",
+                reason=f"LLM failure fallback: {type(e).__name__}",
                 rewritten={
                     "keywords": query_strip.split(),
                     "entities": [],
@@ -554,7 +560,8 @@ Return ONLY valid JSON matching this schema structure, no markdown fences:
             model=self.llm_client.model_intent,
             task=LLMTask.ROUTER,
             response_format={"type": "json_object"},
-            tenant_id=tenant_id
+            tenant_id=tenant_id,
+            user_id=user_id,
         )
 
         # Parse & sanitize response
@@ -609,7 +616,7 @@ Return ONLY valid JSON matching this schema structure, no markdown fences:
         try:
             return json.loads(cleaned_text)
         except Exception as e:
-            logger.warning(f"Failed to parse LLM query router response: {e}. Raw response: {text[:200]}")
+            logger.warning("Failed to parse LLM query router response (%s)", type(e).__name__)
             # Attempt basic manual parsing for critical keys
             fallback = {}
             intent_match = re.search(r'"intent"\s*:\s*"([^"]+)"', text)

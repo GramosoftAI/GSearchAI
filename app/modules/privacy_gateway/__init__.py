@@ -69,6 +69,13 @@ from .transforms import (
     RequestMappingScope,
     generalize_value,
 )
+from .enforcement import (
+    REDACTED_SECRET_MARKER,
+    ResponseInspectionResult,
+    ResponseInspector,
+    StreamPrivacyGuard,
+    UNVERIFIED_PLACEHOLDER_MARKER,
+)
 
 __all__ = [
     "ACTION_STRICTNESS",
@@ -114,7 +121,10 @@ __all__ = [
     "PrivacyRequestContext",
     "PrivacyRestorationError",
     "PrivacyTransformationError",
+    "REDACTED_SECRET_MARKER",
     "RequestMappingScope",
+    "ResponseInspectionResult",
+    "ResponseInspector",
     "RestorationPolicy",
     "RestorationPrincipal",
     "RestorationResult",
@@ -122,9 +132,11 @@ __all__ = [
     "SanitizationResult",
     "SensitiveDataDetector",
     "SensitivityLevel",
+    "StreamPrivacyGuard",
     "TransformMode",
     "TrustedOutputReceipt",
     "TrustedRestorationPayload",
+    "UNVERIFIED_PLACEHOLDER_MARKER",
     "UnmaskAuthorizer",
     "generalize_value",
     "is_secret_entity",

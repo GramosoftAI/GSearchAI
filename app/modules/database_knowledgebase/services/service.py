@@ -2459,6 +2459,9 @@ class DatabaseKnowledgebaseService:
             except DisambiguationRequiredError:
                 raise
             except Exception as _vr_err:
+                from app.core.llm.gateway.exceptions import AIGatewayError
+                if isinstance(_vr_err, AIGatewayError):
+                    raise
                 logger.debug(f"[VALUE_RESOLVER] Skipped pre-SQL value resolution: {_vr_err}")
 
             # Dynamic Schema-Aware Query Enrichment (Rewrites ambiguous/informal questions using actual schema)

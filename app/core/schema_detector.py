@@ -95,5 +95,8 @@ class SchemaDetector:
             return {"classes": clean_classes, "relations": clean_relations}
             
         except Exception as e:
-            logger.error(f"Schema discovery failed: {e}")
+            from app.core.llm.gateway.exceptions import AIGatewayError
+            if isinstance(e, AIGatewayError):
+                raise
+            logger.error("Schema discovery failed (%s)", type(e).__name__)
             return {"classes": [], "relations": []}

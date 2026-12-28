@@ -14,6 +14,10 @@ class PipelineContext:
     kb_id: str
     file_bytes: bytes
     filename: str
+    user_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    session_id: Optional[str] = None
+    request_id: Optional[str] = None
     
     workbook: Optional[Workbook] = None
     business_object_store: BusinessObjectRegistry = field(default_factory=BusinessObjectRegistry)

@@ -7,9 +7,9 @@ import json
 import asyncio
 from typing import Optional, Dict, Literal, List, Tuple, Any
 from pydantic import BaseModel, Field
-from langchain_openai import ChatOpenAI
 from langchain_core.prompts import ChatPromptTemplate
 from app.core.config import get_settings, settings
+from app.core.llm.gateway import AIGatewayError, DocumentEgressGate, GatewayLangChainChatModel
 from sqlalchemy import create_engine, text
 
 logger = logging.getLogger(__name__)
@@ -577,25 +577,21 @@ class PandasQueryEngine:
             self.llm_client = data_path_or_client
         self.all_dataset_paths = all_dataset_paths or ([self.data_path] if self.data_path else [])
         
-        api_key = getattr(settings, "deepinfra_api_key", "")
-        base_url = getattr(settings, "deepinfra_api_url", "https://api.deepinfra.com/v1/openai")
         model_name = getattr(settings, "sql_generation_model", "Qwen/Qwen2.5-Coder-7B-Instruct")
-        self.llm = ChatOpenAI(
-            model=model_name,
-            api_key=api_key,
-            base_url=base_url,
+        self.llm = GatewayLangChainChatModel(
+            model_name=model_name,
+            provider_id="deepinfra",
             temperature=0.0,
             max_tokens=2048,
-            extra_body={"enable_thinking": False}
+            task_label="sql_generation",
         )
         router_model_name = getattr(settings, "model_intent", model_name)
-        self.router_llm = ChatOpenAI(
-            model=router_model_name,
-            api_key=api_key,
-            base_url=base_url,
+        self.router_llm = GatewayLangChainChatModel(
+            model_name=router_model_name,
+            provider_id="deepinfra",
             temperature=0.0,
             max_tokens=512,
-            extra_body={"enable_thinking": False}
+            task_label="routing",
         )
 
     def _build_union_query(self, paths: List[str], with_row_id: bool = False) -> str:
@@ -685,6 +681,8 @@ class PandasQueryEngine:
             if not synthesis:
                 return table_md
             return synthesis
+        except AIGatewayError:
+            raise
         except Exception as e:
             logger.warning(f"Analytical synthesis failed ({e}), returning formatted table.")
             return table_md
@@ -700,10 +698,14 @@ class PandasQueryEngine:
         if path.startswith("http://") or path.startswith("https://"):
             try:
                 import httpx, tempfile
-                ext = ".csv" if path.lower().endswith(".csv") else ".parquet"
-                logger.info(f"Downloading remote CSV to temp file: {path}")
+                validated_url = DocumentEgressGate.validate_external_url_egress(
+                    path,
+                    source_module="pandas_engine",
+                )
+                ext = ".csv" if validated_url.lower().endswith(".csv") else ".parquet"
+                logger.info(f"Downloading remote dataset via DocumentEgressGate: {validated_url}")
                 async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
-                    resp = await client.get(path)
+                    resp = await client.get(validated_url)
                     resp.raise_for_status()
                 tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
                 tmp.write(resp.content)
