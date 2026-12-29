@@ -68,6 +68,7 @@ from .planning.models import QueryPlanIR
 from .sql_generator.repair import ValidatedCandidateSQL
 from .execution import CanonicalQueryResult, ExecutionConfig
 from .answering import GroundedDatabaseAnswer
+from .visualization.models import ChartSwitchRequest, VisualizationResponse
 from .schemas.connection import DatabaseConnectionConfig, ConnectionTestResult
 from .observability import (
     DatabaseKnowledgebaseMetrics,
@@ -109,6 +110,47 @@ async def get_service(
             scoped_user_id = None
 
     return DatabaseKnowledgebaseService(db=db, tenant_id=tenant_id, user_id=scoped_user_id)
+
+
+def get_visualization_service():
+    """Dependency/factory helper providing VisualizationService."""
+    from .visualization.service import VisualizationService
+    return VisualizationService()
+
+
+async def _attach_visualization(
+    *,
+    answer: GroundedDatabaseAnswer,
+    user_query: str,
+    use_llm: bool,
+    include_visualization: Optional[bool],
+    tenant_id: Optional[str],
+    user_id: Optional[str],
+    settings: Any,
+    visualization_service: Optional[Any] = None,
+) -> GroundedDatabaseAnswer:
+    """Safely attach optional visualization to GroundedDatabaseAnswer for both paths."""
+    from .visualization.service import VisualizationService
+
+    if not VisualizationService.is_enabled(settings, include_visualization):
+        return answer
+
+    try:
+        viz_svc = visualization_service or get_visualization_service()
+        answer.visualization = await viz_svc.generate_visualization(
+            user_question=user_query,
+            query_result=answer,
+            use_llm=use_llm,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            kb_id=str(answer.database_knowledgebase_id),
+        )
+    except Exception as exc:
+        logger.warning(
+            f"[Visualization] Attachment error isolated from SQL response "
+            f"(tenant={tenant_id}, query_id={answer.query_id}): {type(exc).__name__}: {exc}"
+        )
+    return answer
 
 
 @router.post(
@@ -534,6 +576,16 @@ async def query_database(
         if not getattr(settings, "old_database", False):
             # NEW FAST GROUNDED ARCHITECTURE (DeepSeek + pgvector table_doc + live entity resolution)
             from ..NEW_DB.service import NewDBService
+            from .services.chat_session_service import DBKBChatSessionService
+
+            conv_history = await DBKBChatSessionService.load_recent_conversation_history(
+                db=db,
+                kb_id=id,
+                session_id=payload.session_id,
+                tenant_id=uuid.UUID(str(service.tenant_id)),
+                user_id=service.user_id,
+                explicit_history=payload.conversation_history,
+            )
             new_svc = NewDBService(
                 db=db,
                 tenant_id=str(service.tenant_id),
@@ -545,6 +597,7 @@ async def query_database(
                     user_query=payload.query,
                     resolved_entities=payload.resolved_entities,
                     selected_tables=payload.selected_tables,
+                    conversation_history=conv_history,
                 )
             disambig_opts = getattr(query_res, "disambiguation_options", None) or getattr(query_res, "disambig_options", None)
             if disambig_opts:
@@ -584,19 +637,7 @@ async def query_database(
                 truncated=query_res.truncated,
                 execution_time_ms=query_res.execution_time_ms,
             )
-            obs.set_output(
-                {
-                    **sanitize_db_result_summary(
-                        row_count=query_res.row_count,
-                        columns=query_res.columns,
-                        truncated=query_res.truncated,
-                        execution_time_ms=query_res.execution_time_ms,
-                        answer_preview=query_res.answer,
-                    ),
-                    **sanitize_db_sql_summary(getattr(query_res, "generated_sql", None) or getattr(query_res, "sql", "")),
-                }
-            )
-            return GroundedDatabaseAnswer(
+            answer = GroundedDatabaseAnswer(
                 query_id=trace_id,
                 database_knowledgebase_id=id,
                 schema_version="new_db",
@@ -617,16 +658,61 @@ async def query_database(
                     "source": "NEW_DB",
                 },
             )
+            with privacy_request_context(pgw_ctx):
+                final_answer = await _attach_visualization(
+                    answer=answer,
+                    user_query=payload.query,
+                    use_llm=payload.use_llm,
+                    include_visualization=payload.include_visualization,
+                    tenant_id=str(service.tenant_id),
+                    user_id=str(service.user_id) if service.user_id else None,
+                    settings=settings,
+                )
+            obs.set_output(
+                {
+                    **sanitize_db_result_summary(
+                        row_count=query_res.row_count,
+                        columns=query_res.columns,
+                        truncated=query_res.truncated,
+                        execution_time_ms=query_res.execution_time_ms,
+                        answer_preview=query_res.answer,
+                    ),
+                    **sanitize_db_sql_summary(getattr(query_res, "generated_sql", None) or getattr(query_res, "sql", "")),
+                }
+            )
+            return final_answer
 
         exec_config = None
-        if payload.timeout_seconds:
+        _max_rows_override = 1000
+        _raw_rl = payload.row_limit
+        if _raw_rl is not None:
+            if isinstance(_raw_rl, str) and _raw_rl.strip().lower() == "all":
+                _max_rows_override = 10000
+            else:
+                try:
+                    _rl_int = int(_raw_rl)
+                    _max_rows_override = max(1000, min(10000, _rl_int))
+                except (TypeError, ValueError):
+                    pass
+        if payload.timeout_seconds or _raw_rl is not None:
             exec_config = ExecutionConfig(
-                statement_timeout_ms=payload.timeout_seconds * 1000,
-                connection_timeout_seconds=payload.timeout_seconds,
+                statement_timeout_ms=(payload.timeout_seconds or 5) * 1000,
+                connection_timeout_seconds=payload.timeout_seconds or 5,
+                max_rows=_max_rows_override,
             )
         request_id = getattr(request.state, "request_id", None) if hasattr(request, "state") else None
 
         try:
+            from .services.chat_session_service import DBKBChatSessionService
+
+            conv_history = await DBKBChatSessionService.load_recent_conversation_history(
+                db=db,
+                kb_id=id,
+                session_id=payload.session_id,
+                tenant_id=uuid.UUID(str(service.tenant_id)),
+                user_id=service.user_id,
+                explicit_history=payload.conversation_history,
+            )
             with privacy_request_context(pgw_ctx):
                 ans = await service.query_database(
                     kb_id=id,
@@ -639,16 +725,28 @@ async def query_database(
                     resolved_entities=payload.resolved_entities,
                     selected_tables=payload.selected_tables,
                     execution_strategy=payload.execution_strategy,
+                    session_id=payload.session_id,
+                    conversation_history=conv_history,
+                    row_limit=payload.row_limit,
                 )
-                obs.set_output(
-                    sanitize_db_result_summary(
-                        row_count=ans.row_count,
-                        columns=ans.columns,
-                        truncated=ans.truncated,
-                        answer_preview=ans.answer_text,
-                    )
+                final_answer = await _attach_visualization(
+                    answer=ans,
+                    user_query=payload.query,
+                    use_llm=payload.use_llm,
+                    include_visualization=payload.include_visualization,
+                    tenant_id=str(service.tenant_id),
+                    user_id=str(service.user_id) if service.user_id else None,
+                    settings=settings,
                 )
-                return ans
+            obs.set_output(
+                sanitize_db_result_summary(
+                    row_count=ans.row_count,
+                    columns=ans.columns,
+                    truncated=ans.truncated,
+                    answer_preview=ans.answer_text,
+                )
+            )
+            return final_answer
         except DisambiguationRequiredError as e:
             obs.set_output(
                 sanitize_db_result_summary(
@@ -671,7 +769,6 @@ async def query_database(
             )
 
 
-
 @router.post(
     "/{id}/query/stream",
     summary="Stream Database Knowledgebase Query (SSE)",
@@ -691,10 +788,22 @@ async def stream_query_database(
         raise TenantMismatchError(detail=f"Database knowledgebase '{id}' not found.")
 
     exec_config = None
-    if payload.timeout_seconds:
+    _max_rows_override = 1000
+    _raw_rl = payload.row_limit
+    if _raw_rl is not None:
+        if isinstance(_raw_rl, str) and _raw_rl.strip().lower() == "all":
+            _max_rows_override = 10000
+        else:
+            try:
+                _rl_int = int(_raw_rl)
+                _max_rows_override = max(1000, min(10000, _rl_int))
+            except (TypeError, ValueError):
+                pass
+    if payload.timeout_seconds or _raw_rl is not None:
         exec_config = ExecutionConfig(
-            statement_timeout_ms=payload.timeout_seconds * 1000,
-            connection_timeout_seconds=payload.timeout_seconds,
+            statement_timeout_ms=(payload.timeout_seconds or 5) * 1000,
+            connection_timeout_seconds=payload.timeout_seconds or 5,
+            max_rows=_max_rows_override,
         )
 
     return StreamingResponse(
@@ -710,6 +819,10 @@ async def stream_query_database(
             resolved_entities=payload.resolved_entities,
             selected_tables=payload.selected_tables,
             execution_strategy=payload.execution_strategy,
+            include_visualization=payload.include_visualization,
+            session_id=payload.session_id,
+            conversation_history=payload.conversation_history,
+            row_limit=payload.row_limit,
         ),
 
         media_type="text/event-stream",
@@ -719,6 +832,52 @@ async def stream_query_database(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post(
+    "/{id}/visualization/switch",
+    response_model=VisualizationResponse,
+    summary="Switch Chart Type for Retained Query Result",
+    description="Rebuilds an Apache ECharts option for a supported alternative chart type using the retained result without re-executing SQL or calling the LLM.",
+)
+async def switch_visualization_chart(
+    id: uuid.UUID,
+    payload: ChartSwitchRequest,
+    request: Request,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    from app.core.config import get_settings
+    from .visualization.service import VisualizationService
+
+    entity = await service.repo.get_by_id(id)
+    if not entity:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Database knowledgebase '{id}' not found.",
+        )
+
+    settings = get_settings()
+    if not VisualizationService.is_enabled(settings):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Visualization feature is disabled.",
+        )
+
+    raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
+    effective_user_id = str(service.user_id or raw_user_id) if (service.user_id or raw_user_id) else None
+
+    try:
+        viz_svc = get_visualization_service()
+        return await viz_svc.switch_chart_type(
+            result_id=payload.result_id,
+            requested_chart_type=payload.chart_type,
+            tenant_id=str(service.tenant_id),
+            user_id=effective_user_id,
+            kb_id=str(id),
+        )
+    except Exception as exc:
+        code, detail = VisualizationService.resolve_switch_http_error(exc)
+        raise HTTPException(status_code=code, detail=detail)
 
 
 @router.post(
@@ -2055,6 +2214,227 @@ async def save_value_mappings(
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
     return await service.save_value_mappings(kb_id=id, data=payload.model_dump())
+
+
+@router.get(
+    "/{id}/chat-sessions",
+    summary="List Database Knowledge Chat Sessions",
+)
+async def list_db_kb_chat_sessions(
+    id: uuid.UUID,
+    limit: int = 50,
+    offset: int = 0,
+    include_messages: bool = False,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    sessions = await DBKBChatSessionService.list_sessions(
+        db=db,
+        kb_id=id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+        limit=limit,
+        offset=offset,
+        include_messages=include_messages,
+    )
+    return {
+        "success": True,
+        "sessions": sessions,
+    }
+
+
+@router.post(
+    "/{id}/chat-sessions",
+    summary="Create Session or Save Database Knowledge Chat Turn",
+)
+async def save_db_kb_chat_turn(
+    id: uuid.UUID,
+    payload: Dict[str, Any],
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService, serialize_session
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+
+    if "question" not in payload or payload.get("create_only") is True:
+        sess = await DBKBChatSessionService.create_session(
+            db=db,
+            kb_id=id,
+            tenant_id=tenant_uuid,
+            user_id=user_uuid,
+            title=payload.get("title"),
+        )
+        return {
+            "success": True,
+            "session": serialize_session(sess),
+        }
+
+    try:
+        return await DBKBChatSessionService.save_turn(
+            db=db,
+            kb_id=id,
+            tenant_id=tenant_uuid,
+            user_id=user_uuid,
+            payload=payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get(
+    "/{id}/chat-sessions/{session_id}",
+    summary="Get Database Knowledge Chat Session with Messages",
+)
+async def get_db_kb_chat_session(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import (
+        DBKBChatSessionService,
+        format_turns_as_chat_messages,
+        serialize_session,
+        serialize_turn,
+    )
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    session_obj = await DBKBChatSessionService.get_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    if not session_obj:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    turns = await DBKBChatSessionService.get_session_messages(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    return {
+        "success": True,
+        "session": serialize_session(session_obj),
+        "turns": [serialize_turn(m) for m in turns],
+        "messages": format_turns_as_chat_messages(turns),
+    }
+
+
+@router.patch(
+    "/{id}/chat-sessions/{session_id}",
+    summary="Rename a Database Knowledge Chat Session",
+)
+async def rename_db_kb_chat_session(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    payload: Dict[str, Any],
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService, serialize_session
+
+    title = str(payload.get("title") or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="title is required")
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    updated = await DBKBChatSessionService.rename_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+        title=title,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    return {
+        "success": True,
+        "session": serialize_session(updated),
+    }
+
+
+@router.get(
+    "/{id}/chat-sessions/{session_id}/messages",
+    summary="Get Messages for a Database Knowledge Chat Session",
+)
+async def get_db_kb_chat_messages(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import (
+        DBKBChatSessionService,
+        format_turns_as_chat_messages,
+        serialize_session,
+        serialize_turn,
+    )
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    session_obj = await DBKBChatSessionService.get_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    msgs = await DBKBChatSessionService.get_session_messages(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    return {
+        "success": True,
+        "session": serialize_session(session_obj) if session_obj else None,
+        "messages": [serialize_turn(m) for m in msgs],
+        "chat_messages": format_turns_as_chat_messages(msgs),
+    }
+
+
+@router.delete(
+    "/{id}/chat-sessions/{session_id}",
+    summary="Delete a Database Knowledge Chat Session",
+)
+async def delete_db_kb_chat_session(
+    id: uuid.UUID,
+    session_id: uuid.UUID,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.get_database_knowledgebase(kb_id=id)
+    from .services.chat_session_service import DBKBChatSessionService
+
+    user_uuid = uuid.UUID(str(service.user_id))
+    tenant_uuid = uuid.UUID(str(service.tenant_id))
+    await DBKBChatSessionService.delete_session(
+        db=db,
+        kb_id=id,
+        session_id=session_id,
+        tenant_id=tenant_uuid,
+        user_id=user_uuid,
+    )
+    return {"success": True, "deleted": True}
 
 
 from .knowledge.api.admin_router import router as knowledge_admin_router; router.include_router(knowledge_admin_router)

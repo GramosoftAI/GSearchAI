@@ -70,7 +70,72 @@ _STOP_WORDS = {
     "calculate", "compute", "compare", "breakdown", "number", "numbers",
     "happened", "happen", "happens", "occurred", "occur", "done", "made", "generated",
     "achieved", "recorded", "sold", "branch", "branches", "month", "months", "year", "years",
+    "yesterday", "today", "tomorrow", "tonight", "now", "current", "recent", "latest",
+    "previous", "last", "next", "past", "week", "weeks", "quarter", "quarters", "day", "days",
+    "hour", "hours", "daily", "weekly", "monthly", "quarterly", "yearly", "annual",
+    "progress", "activity", "activities", "work", "task", "tasks", "update", "updates", "performance",
+    "assign", "assigned", "assigns", "assigning", "belong", "belongs", "belonging",
+    "linked", "related", "created", "updated", "deleted", "completed", "closed",
+    "open", "opened", "pending", "active", "inactive", "working", "worked",
+    "using", "based", "having", "without", "under", "above", "below", "within", "across",
+    "project", "projects", "user", "users", "member", "members", "employee", "employees",
+    "any", "some", "none", "other", "another", "such", "same", "here", "resolve", "resolution",
 }
+
+
+def _schema_token_variants(token: str) -> Set[str]:
+    """Generate singular/plural variants of a schema identifier token (length >= 3)."""
+    t = (token or "").strip().lower()
+    if len(t) < 3:
+        return set()
+    variants: Set[str] = {t}
+    if t.endswith("ies") and len(t) > 4:
+        variants.add(t[:-3] + "y")
+    elif re.search(r"(?:ches|shes|xes|sses|zes)$", t) and len(t) > 4:
+        variants.add(t[:-2])
+    elif t.endswith("s") and not t.endswith(("ss", "us", "is")) and len(t) > 3:
+        variants.add(t[:-1])
+    else:
+        if t.endswith("y") and len(t) > 3 and t[-2] not in "aeiou":
+            variants.add(t[:-1] + "ies")
+        variants.add(t + "s")
+    return {v for v in variants if len(v) >= 3}
+
+_FREE_TEXT_FALLBACK_COLUMNS = {
+    "subject", "description", "notes", "note", "comment", "comments",
+    "body", "content", "message", "remarks", "remark",
+}
+_FREE_TEXT_FALLBACK_SUFFIXES = (
+    "_description", "_notes", "_comment", "_comments", "_body", "_content",
+    "_message", "_remarks", "_resolution", "_reason",
+)
+_FREE_TEXT_FALLBACK_PREFIXES = ("reason_for_", "action_taken_")
+
+
+def _is_free_text_fallback_column(col_name: str) -> bool:
+    c_low = (col_name or "").strip().lower()
+    return (
+        c_low in _FREE_TEXT_FALLBACK_COLUMNS
+        or c_low.endswith(_FREE_TEXT_FALLBACK_SUFFIXES)
+        or c_low.startswith(_FREE_TEXT_FALLBACK_PREFIXES)
+    )
+
+
+def _consume_resolved_phrase(resolved_set: Set[str], phrase: Optional[str]) -> None:
+    """Register a resolved phrase plus its constituent words and sub-ngrams so slices aren't re-probed."""
+    if not phrase:
+        return
+    norm = " ".join(str(phrase).strip().lower().split())
+    if not norm:
+        return
+    resolved_set.add(norm)
+    words = [w for w in re.findall(r"\b[a-z0-9_-]+\b", norm) if len(w) >= 2]
+    for w in words:
+        resolved_set.add(w)
+    for size in (2, 3):
+        if len(words) >= size:
+            for i in range(len(words) - size + 1):
+                resolved_set.add(" ".join(words[i : i + size]))
 
 
 def extract_candidate_values(user_query: str, exclude_tokens: Optional[Set[str]] = None) -> List[str]:
@@ -115,6 +180,154 @@ def extract_candidate_values(user_query: str, exclude_tokens: Optional[Set[str]]
             candidates.append(phrase)
 
     return candidates[:10]
+
+
+_BIND_CONNECTORS = {
+    "is", "are", "was", "were", "be", "of", "in", "for", "as",
+    "to", "from", "with", "named", "called", "like", "equals", "equal",
+}
+
+
+def _extract_adjacent_phrase(
+    segment: str,
+    *,
+    direction: str,
+    excluded: Set[str],
+) -> List[str]:
+    """Extract adjacent 1-word and 2-word candidate values immediately next to a column/alias mention."""
+    if not segment or not segment.strip():
+        return []
+
+    # Stop at clause boundaries (, ; ? ! newlines) on the side closest to the column mention
+    if direction == "right":
+        clause = re.split(r"[,;?!\n\r]+", segment, maxsplit=1)[0]
+        # Strip leading assignment / separator characters like '=', ':', '-'
+        clause = re.sub(r"^\s*[=:\-–]+\s*", " ", clause)
+        raw_tokens = re.findall(r"['\"][^'\"]{2,60}['\"]|\b[A-Za-z0-9][A-Za-z0-9_-]{1,50}\b", clause)
+        kept: List[str] = []
+        skipped_connectors = 0
+        for raw_tok in raw_tokens:
+            if raw_tok[0] in ("'", '"') and raw_tok[-1] in ("'", '"'):
+                val = raw_tok[1:-1].strip()
+                if val and val.lower() not in excluded:
+                    return [val]
+                break
+            low = raw_tok.lower()
+            if not kept and low in _BIND_CONNECTORS and skipped_connectors < 2:
+                skipped_connectors += 1
+                continue
+            if low in _STOP_WORDS or low in excluded or raw_tok.isdigit():
+                break
+            if len(raw_tok) >= 3 or len(kept) >= 1:
+                kept.append(raw_tok)
+            else:
+                break
+            if len(kept) >= 4:
+                break
+    else:
+        clause = re.split(r"[,;?!\n\r]+", segment)[-1]
+        clause = re.sub(r"\s*[=:\-–]+\s*$", " ", clause)
+        raw_tokens = re.findall(r"['\"][^'\"]{2,60}['\"]|\b[A-Za-z0-9][A-Za-z0-9_-]{1,50}\b", clause)
+        kept_rev: List[str] = []
+        skipped_connectors = 0
+        for raw_tok in reversed(raw_tokens):
+            if raw_tok[0] in ("'", '"') and raw_tok[-1] in ("'", '"'):
+                val = raw_tok[1:-1].strip()
+                if val and val.lower() not in excluded:
+                    return [val]
+                break
+            low = raw_tok.lower()
+            if not kept_rev and low in _BIND_CONNECTORS and skipped_connectors < 1:
+                skipped_connectors += 1
+                continue
+            if low in _STOP_WORDS or low in excluded or raw_tok.isdigit():
+                break
+            if len(raw_tok) >= 3 or kept_rev:
+                kept_rev.append(raw_tok)
+            else:
+                break
+            if len(kept_rev) >= 4:
+                break
+        kept = list(reversed(kept_rev))
+
+    out: List[str] = []
+    if len(kept) >= 2:
+        # Longest full phrase first (e.g. "New mail ID transfer"), then shorter adjacent windows
+        for win in range(len(kept), 1, -1):
+            sub = kept[:win] if direction == "right" else kept[-win:]
+            phrase = " ".join(sub)
+            if phrase not in out:
+                out.append(phrase)
+    # Closest single token last (right[0] or left[-1])
+    ordered_singles = kept if direction == "right" else list(reversed(kept))
+    for tok in ordered_singles:
+        if len(tok) >= 3 and tok not in out:
+            out.append(tok)
+    return out
+
+
+def extract_column_adjacent_values(
+    user_query: str,
+    explicit_columns: List[Tuple[str, str, int]],
+    column_aliases: Optional[Dict[str, Dict[str, List[str]]]] = None,
+    exclude_tokens: Optional[Set[str]] = None,
+) -> Dict[Tuple[str, str], List[str]]:
+    """
+    Bind candidate filter values appearing right BEFORE or right AFTER an explicitly
+    mentioned column name or column alias (e.g. 'erode branch', 'branch erode',
+    'branch is erode', or 'depot erode' via alias).
+    """
+    if not user_query or not explicit_columns:
+        return {}
+
+    excluded = {t.lower().strip() for t in (exclude_tokens or set()) if t and t.strip()}
+    bound: Dict[Tuple[str, str], List[str]] = {}
+
+    for table, col, prio in explicit_columns:
+        if prio != 1:
+            continue
+        t_clean = table.split(".")[-1].strip()
+        c_low = col.strip().lower()
+        triggers: List[str] = [col.strip(), c_low.replace("_", " ")]
+        for part in c_low.split("_"):
+            if len(part) >= 3 and part not in triggers:
+                triggers.append(part)
+        for alias in (column_aliases or {}).get(table, {}).get(col, []) or []:
+            a = str(alias).strip()
+            if a and a not in triggers:
+                triggers.append(a)
+        # Also check unqualified table name key if aliases stored by clean table name
+        if t_clean != table:
+            for alias in (column_aliases or {}).get(t_clean, {}).get(col, []) or []:
+                a = str(alias).strip()
+                if a and a not in triggers:
+                    triggers.append(a)
+
+        # Match longest triggers first so full column names / multi-word aliases win
+        triggers = sorted({t for t in triggers if len(t) >= 3}, key=len, reverse=True)
+        if not triggers:
+            continue
+
+        pattern = re.compile(
+            r"\b(?:" + "|".join(re.escape(t) for t in triggers) + r")\b",
+            re.IGNORECASE,
+        )
+        col_terms: List[str] = []
+        for m in pattern.finditer(user_query):
+            left_seg = user_query[: m.start()]
+            right_seg = user_query[m.end() :]
+            # Support both "<col> <value>" and "<value> <col>" equally
+            for term in _extract_adjacent_phrase(right_seg, direction="right", excluded=excluded):
+                if term not in col_terms:
+                    col_terms.append(term)
+            for term in _extract_adjacent_phrase(left_seg, direction="left", excluded=excluded):
+                if term not in col_terms:
+                    col_terms.append(term)
+
+        if col_terms:
+            bound[(table, col)] = col_terms[:6]
+
+    return bound
 
 
 def _trigrams(s: str) -> Set[str]:
@@ -352,16 +565,23 @@ def select_candidate_columns_for_query(
 
             if matched:
                 explicit_cols.append((table, col, 1))
-            else:
+            elif not _is_free_text_fallback_column(col):
                 fallback_cols.append((table, col, 2))
 
-    # Include table name tokens as excluded so table names aren't treated as filter values
+    # Include table name tokens (and singular/plural stems) as excluded so schema nouns
+    # like 'project' (for table 'projects') aren't treated as filter values.
     for t_name in (table_columns or {}).keys():
         t_low = t_name.split(".")[-1].strip().lower()
-        matched_tokens.add(t_low)
+        matched_tokens.update(_schema_token_variants(t_low))
         for p in t_low.split("_"):
-            if len(p) >= 3:
-                matched_tokens.add(p)
+            matched_tokens.update(_schema_token_variants(p))
+
+    # Also exclude noun immediately following "how many <entity>" / "number of <entity>" / "count of <entity>"
+    for m_cnt in re.finditer(
+        r"\b(?:how\s+many|number\s+of|count\s+of)\s+([a-zA-Z][a-zA-Z0-9_]{2,40})\b",
+        q_low,
+    ):
+        matched_tokens.update(_schema_token_variants(m_cnt.group(1)))
 
     if explicit_cols:
         def _col_rank(item: Tuple[str, str, int]) -> Tuple[int, int, str]:
@@ -661,6 +881,189 @@ async def _fetch_distinct_values_hybrid(
     return list(collected.values()), db_trgm_scores
 
 
+_NON_TEXT_SLOT_KINDS = frozenset({"date_relative", "date_literal", "numeric", "boolean", "null"})
+
+
+def _build_probe_plan_from_llm_slots(
+    llm_filter_slots: List[Dict[str, Any]],
+    table_columns: Dict[str, List[str]],
+    column_aliases: Optional[Dict[str, Dict[str, List[str]]]] = None,
+    column_types: Optional[Dict[str, Dict[str, str]]] = None,
+    projected_columns: Optional[List[str]] = None,
+    target_tables: Optional[List[str]] = None,
+    globally_resolved_terms: Optional[Set[str]] = None,
+    max_columns: int = 12,
+) -> List[Tuple[str, str, int, List[str]]]:
+    """
+    Convert structured LLM-extracted filter slots into a bounded, schema-validated
+    (table, column, priority, candidate_terms) probe plan for deterministic DB verification.
+    """
+    if not llm_filter_slots or not table_columns:
+        return []
+
+    resolved_lower = {t.lower() for t in (globally_resolved_terms or set())}
+
+    # Schema-token / projected-column rejection set so the verifier never treats column
+    # or table names accidentally emitted in `raw_value` as filter literals.
+    skip_schema_tokens: Set[str] = set()
+    for p_col in projected_columns or []:
+        p_low = str(p_col).strip().lower()
+        if p_low:
+            skip_schema_tokens.update(_schema_token_variants(p_low))
+
+    table_lookup: Dict[str, str] = {}
+    col_lookup: Dict[Tuple[str, str], Tuple[str, str]] = {}
+    cols_by_name: Dict[str, List[Tuple[str, str]]] = {}
+    table_has_split_name: Dict[str, bool] = {}
+
+    for real_t, cols in table_columns.items():
+        t_low = real_t.strip().lower()
+        t_short = real_t.split(".")[-1].strip().lower()
+        table_lookup[t_low] = real_t
+        table_lookup[t_short] = real_t
+        skip_schema_tokens.update(_schema_token_variants(t_short))
+        low_set = {str(c).strip().lower() for c in (cols or [])}
+        table_has_split_name[real_t] = (
+            ("firstname" in low_set or "first_name" in low_set)
+            and ("lastname" in low_set or "last_name" in low_set)
+        )
+        for real_c in cols or []:
+            c_low = str(real_c).strip().lower()
+            if not c_low:
+                continue
+            col_lookup[(t_low, c_low)] = (real_t, real_c)
+            col_lookup[(t_short, c_low)] = (real_t, real_c)
+            cols_by_name.setdefault(c_low, []).append((real_t, real_c))
+            skip_schema_tokens.add(c_low)
+
+    alias_lookup: Dict[str, List[Tuple[str, str]]] = {}
+    for a_tbl, col_map in (column_aliases or {}).items():
+        real_t = table_lookup.get(str(a_tbl).strip().lower())
+        if not real_t or not isinstance(col_map, dict):
+            continue
+        for a_col, aliases in col_map.items():
+            pair = col_lookup.get((real_t.lower(), str(a_col).strip().lower()))
+            if not pair:
+                continue
+            for alias in aliases or []:
+                a_low = str(alias).strip().lower()
+                if a_low:
+                    alias_lookup.setdefault(a_low, []).append(pair)
+                    skip_schema_tokens.add(a_low)
+
+    scoped_tables: Optional[Set[str]] = None
+    if target_tables:
+        matched_targets = {
+            table_lookup[str(t).strip().lower()]
+            for t in target_tables
+            if str(t).strip().lower() in table_lookup
+        }
+        if matched_targets:
+            scoped_tables = matched_targets
+
+    def _is_valid_target(tbl: str, col: str) -> bool:
+        t_types = (column_types or {}).get(tbl) or (column_types or {}).get(tbl.split(".")[-1]) or {}
+        c_type = t_types.get(col) or t_types.get(col.lower())
+        return _is_candidate_value_column(col, data_type=c_type)
+
+    # Aggregate probe terms per (table, column) while keeping highest priority (lowest int)
+    grouped: Dict[Tuple[str, str], Tuple[int, List[str]]] = {}
+
+    def _add_probe(tbl: str, col: str, prio: int, val: str) -> None:
+        key = (tbl, col)
+        if key not in grouped:
+            grouped[key] = (prio, [val])
+        else:
+            prev_prio, vals = grouped[key]
+            best_prio = min(prev_prio, prio)
+            if val not in vals:
+                vals.append(val)
+            grouped[key] = (best_prio, vals)
+
+    for raw_slot in llm_filter_slots:
+        if hasattr(raw_slot, "model_dump"):
+            slot = raw_slot.model_dump()
+        elif isinstance(raw_slot, dict):
+            slot = raw_slot
+        else:
+            continue
+
+        kind = str(slot.get("kind") or "categorical").strip().lower()
+        if kind in _NON_TEXT_SLOT_KINDS:
+            continue
+
+        raw_val = str(slot.get("raw_value") or "").strip().strip("'\"`")
+        if len(raw_val) < 2 or not re.search(r"[a-zA-Z0-9]", raw_val):
+            continue
+        val_low = raw_val.lower()
+        if val_low in resolved_lower or val_low in skip_schema_tokens:
+            continue
+
+        slot_tbl_raw = str(slot.get("table") or "").strip().lower()
+        slot_tbl = table_lookup.get(slot_tbl_raw) or table_lookup.get(slot_tbl_raw.split(".")[-1]) if slot_tbl_raw else None
+        slot_col_raw = str(slot.get("column") or "").strip().lower()
+        slot_concept_raw = str(slot.get("concept") or "").strip().lower()
+
+        # Guard split-name queries (e.g. 'arun n' on users(firstname, lastname)):
+        # Do not probe a single split column with a full multi-word person name unless
+        # an explicit full-name column exists; SQL Rule 11 handles AND/CONCAT matching.
+        is_multiword_person = kind == "person_name" and len(raw_val.split()) >= 2
+
+        targets: List[Tuple[str, str, int]] = []
+        if slot_tbl and slot_col_raw:
+            exact_pair = col_lookup.get((slot_tbl.lower(), slot_col_raw))
+            if exact_pair and _is_valid_target(*exact_pair):
+                if not (is_multiword_person and table_has_split_name.get(exact_pair[0]) and exact_pair[1].lower() in ("firstname", "first_name", "lastname", "last_name")):
+                    targets.append((exact_pair[0], exact_pair[1], 1))
+
+        if not targets and slot_col_raw:
+            for rt, rc in cols_by_name.get(slot_col_raw, []):
+                if slot_tbl and rt != slot_tbl:
+                    continue
+                if _is_valid_target(rt, rc):
+                    if is_multiword_person and table_has_split_name.get(rt) and rc.lower() in ("firstname", "first_name", "lastname", "last_name"):
+                        continue
+                    targets.append((rt, rc, 1))
+
+        if not targets:
+            for alias_key in (slot_col_raw, slot_concept_raw):
+                if not alias_key:
+                    continue
+                for rt, rc in alias_lookup.get(alias_key, []):
+                    if slot_tbl and rt != slot_tbl:
+                        continue
+                    if _is_valid_target(rt, rc) and (rt, rc, 1) not in targets:
+                        targets.append((rt, rc, 1))
+
+        if not targets and not is_multiword_person:
+            # Fallback to candidate text columns on the relevant table(s) at prio=2
+            candidate_tbls = [slot_tbl] if slot_tbl else (list(scoped_tables) if scoped_tables else list(table_columns.keys()))
+            for rt in candidate_tbls:
+                for rc in table_columns.get(rt, []) or []:
+                    if not _is_valid_target(rt, rc):
+                        continue
+                    if kind != "free_text" and _is_free_text_fallback_column(rc):
+                        continue
+                    targets.append((rt, rc, 2))
+            targets.sort(
+                key=lambda item: (
+                    0 if item[1].lower().endswith(("_name", "_title", "_label", "_code")) or item[1].lower() in ("month", "branch", "status", "stage", "category", "subject") else 1,
+                    item[1].lower(),
+                )
+            )
+            targets = targets[:6]
+
+        for rt, rc, prio in targets:
+            _add_probe(rt, rc, prio, raw_val)
+
+    plan = [
+        (tbl, col, prio, vals)
+        for (tbl, col), (prio, vals) in grouped.items()
+    ]
+    plan.sort(key=lambda item: (item[2], item[0].lower(), item[1].lower()))
+    return plan[:max_columns]
+
+
 async def resolve_column_values_with_disambiguation(
     kb_id: uuid.UUID | str,
     user_query: str,
@@ -673,17 +1076,18 @@ async def resolve_column_values_with_disambiguation(
     column_types: Optional[Dict[str, Dict[str, str]]] = None,
     pre_resolved_entities: Optional[List[Dict[str, Any]]] = None,
     max_columns: int = 12,
+    llm_filter_slots: Optional[List[Dict[str, Any]]] = None,
+    projected_columns: Optional[List[str]] = None,
+    target_tables: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
     Resolve user filter words against distinct column values of selected/retrieved tables.
 
-    Flow:
-    1. Check ValueAliasStore (learned KB knowledge + in-memory cache) first.
-    2. Select candidate columns (prioritizing explicitly mentioned columns like 'month').
-    3. Fetch distinct column values using progressive ILIKE (3-to-max) + pg_trgm / trigram fallback.
-    4. Score & rank candidates:
-       - Clear winner -> auto-resolved into `resolved_values`.
-       - Confusing / close candidates -> returned in `disambiguation` so UI can prompt user.
+    Hybrid Flow:
+    - When `llm_filter_slots` is supplied (from `DynamicQueryEnricher.extract_slots_and_enrich`),
+      verify ONLY those dynamically extracted filter slots against `ValueAliasStore` + DB distincts.
+    - When `llm_filter_slots` is None (timeout/fallback/legacy caller), fall back to deterministic
+      candidate column & phrase extraction.
     """
     result: Dict[str, Any] = {
         "resolved_values": [],
@@ -693,51 +1097,108 @@ async def resolve_column_values_with_disambiguation(
     if not user_query or not table_columns:
         return result
 
-    # Track already-resolved column values passed back from user disambiguation
+    # Track already-resolved column values and grounded PK entities passed from upstream resolvers
     already_resolved_keys: Set[Tuple[str, str, str]] = set()
+    globally_resolved_terms: Set[str] = set()
     for ent in pre_resolved_entities or []:
         if not isinstance(ent, dict):
             continue
         ent_tbl = str(ent.get("table") or "").split(".")[-1].strip().lower()
         ent_col = str(ent.get("column") or "").strip().lower()
-        ent_term = str(ent.get("original_term") or ent.get("user_term") or "").strip().lower()
-        ent_val = ent.get("value") or ent.get("matched_value")
+        ent_term = str(
+            ent.get("original_term") or ent.get("user_term") or ent.get("matched_term") or ""
+        ).strip().lower()
+        ent_val = ent.get("value") or ent.get("matched_value") or ent.get("name")
+        if ent_term and ent_val:
+            _consume_resolved_phrase(globally_resolved_terms, ent_term)
+            _consume_resolved_phrase(globally_resolved_terms, str(ent_val))
         if ent_tbl and ent_col and ent_val:
             if ent_term:
                 already_resolved_keys.add((ent_tbl, ent_col, ent_term))
             already_resolved_keys.add((ent_tbl, ent_col, str(ent_val).strip().lower()))
 
-    candidate_cols, excluded_tokens = select_candidate_columns_for_query(
-        user_query=user_query,
-        table_columns=table_columns,
-        column_aliases=column_aliases,
-        column_types=column_types,
-    )
-    if not candidate_cols:
-        return result
-
-    candidate_terms = extract_candidate_values(user_query, exclude_tokens=excluded_tokens)
-    if not candidate_terms:
-        return result
-
-    logger.info(
-        f"[VALUE_RESOLVER] Probing columns={[(t, c, p) for t, c, p in candidate_cols[:max_columns]]} "
-        f"| terms={candidate_terms}"
-    )
-
     best_disambig: Optional[Dict[str, Any]] = None
-    resolved_terms: Set[str] = set()
+    resolved_terms: Set[str] = set(globally_resolved_terms)
+    global_fallback_terms: Optional[List[str]] = None
 
-    for table, column, col_priority in candidate_cols[:max_columns]:
+    if llm_filter_slots is not None:
+        # Hybrid mode: LLM dynamically isolated the actual filter slots (even if [] -> 0 probes).
+        probe_plan = _build_probe_plan_from_llm_slots(
+            llm_filter_slots=llm_filter_slots,
+            table_columns=table_columns,
+            column_aliases=column_aliases,
+            column_types=column_types,
+            projected_columns=projected_columns,
+            target_tables=target_tables,
+            globally_resolved_terms=globally_resolved_terms,
+            max_columns=max_columns,
+        )
+        if not probe_plan:
+            logger.info("[VALUE_RESOLVER] Hybrid LLM slot extractor found 0 text filter slots to probe.")
+            return result
+        logger.info(
+            f"[VALUE_RESOLVER] Hybrid LLM probe plan={[(t, c, p, vals) for t, c, p, vals in probe_plan]}"
+        )
+    else:
+        # Deterministic fallback mode (LLM unavailable, timed out, or caller omitted slots)
+        candidate_cols, excluded_tokens = select_candidate_columns_for_query(
+            user_query=user_query,
+            table_columns=table_columns,
+            column_aliases=column_aliases,
+            column_types=column_types,
+        )
+        if not candidate_cols:
+            return result
+
+        candidate_terms = extract_candidate_values(user_query, exclude_tokens=excluded_tokens)
+        if not candidate_terms:
+            return result
+
+        adjacent_terms_map = extract_column_adjacent_values(
+            user_query=user_query,
+            explicit_columns=candidate_cols,
+            column_aliases=column_aliases,
+            exclude_tokens=excluded_tokens,
+        )
+
+        logger.info(
+            f"[VALUE_RESOLVER] Probing columns={[(t, c, p) for t, c, p in candidate_cols[:max_columns]]} "
+            f"| terms={candidate_terms}"
+            + (f" | adjacent={dict((f'{t}.{c}', v) for (t, c), v in adjacent_terms_map.items())}" if adjacent_terms_map else "")
+        )
+
+        # Probe explicit columns that have adjacent bound terms BEFORE columns without adjacent values,
+        # so SELECT-projected columns (e.g. "any resolution for issues ...") don't steal filter values.
+        ordered_candidate_cols = sorted(
+            candidate_cols[:max_columns],
+            key=lambda item: (
+                0 if (item[0], item[1]) in adjacent_terms_map else 1,
+                item[2],
+            ),
+        )
+        probe_plan = [
+            (table, column, col_priority, adjacent_terms_map.get((table, column)) or candidate_terms)
+            for table, column, col_priority in ordered_candidate_cols
+        ]
+        global_fallback_terms = candidate_terms
+
+    for table, column, col_priority, col_candidates in probe_plan:
         t_norm = table.split(".")[-1].strip().lower()
         c_norm = column.strip().lower()
 
-        # Skip terms already resolved by user in this turn (or already cleanly resolved on a higher-priority column)
+        # Skip terms already resolved by user in this turn (or already cleanly resolved on another column)
         pending_terms = [
-            t for t in candidate_terms
+            t for t in col_candidates
             if (t_norm, c_norm, t.lower()) not in already_resolved_keys
-            and (col_priority == 1 or t.lower() not in resolved_terms)
+            and t.lower() not in resolved_terms
         ]
+        if not pending_terms and global_fallback_terms and col_candidates is not global_fallback_terms:
+            # Fallback to remaining unresolved global terms only if adjacent terms were already consumed
+            pending_terms = [
+                t for t in global_fallback_terms
+                if (t_norm, c_norm, t.lower()) not in already_resolved_keys
+                and t.lower() not in resolved_terms
+            ]
         if not pending_terms:
             continue
 
@@ -754,7 +1215,7 @@ async def resolve_column_values_with_disambiguation(
             )
             if len(learned) == 1:
                 resolved_val = learned[0]["resolved_value"]
-                resolved_terms.add(term.lower())
+                _consume_resolved_phrase(resolved_terms, term)
                 result["resolved_values"].append({
                     "type": "column_value",
                     "table": table,
@@ -795,6 +1256,8 @@ async def resolve_column_values_with_disambiguation(
             else:
                 unresolved_terms.append(term)
 
+        # Drop any sub-tokens/slices already consumed by a resolved multi-word phrase above
+        unresolved_terms = [t for t in unresolved_terms if t.lower() not in resolved_terms]
         if not unresolved_terms:
             continue
 
@@ -814,7 +1277,10 @@ async def resolve_column_values_with_disambiguation(
             continue
 
         # 3. Score each candidate term against the column's distinct values
+        is_free_text_col = _is_free_text_fallback_column(column)
         for term in unresolved_terms:
+            if term.lower() in resolved_terms:
+                continue
             scored: List[Dict[str, Any]] = []
             for v in distinct_vals:
                 db_sim = db_trgm_scores.get(v.lower())
@@ -831,7 +1297,7 @@ async def resolve_column_values_with_disambiguation(
 
             # Exact match -> auto-resolve cleanly
             if top["probability"] >= 0.999:
-                resolved_terms.add(term.lower())
+                _consume_resolved_phrase(resolved_terms, term)
                 result["resolved_values"].append({
                     "type": "column_value",
                     "table": table,
@@ -852,7 +1318,7 @@ async def resolve_column_values_with_disambiguation(
                 and (second is None or gap >= 0.12)
             )
             if is_clear_winner:
-                resolved_terms.add(term.lower())
+                _consume_resolved_phrase(resolved_terms, term)
                 result["resolved_values"].append({
                     "type": "column_value",
                     "table": table,
@@ -869,9 +1335,30 @@ async def resolve_column_values_with_disambiguation(
                 )
                 continue
 
-            # Confusing / close candidates OR moderate fuzzy confidence on explicit/plausible column -> pop up to user
+            # Confusing / close candidates:
+            # - On free-text narrative columns (subject/description/notes), single generic words
+            #   (e.g. 'new', 'mail') must not trigger blocking disambiguation loops across rows.
+            # - On explicit structured columns (col_priority == 1), surface close disambiguation options.
+            # - On unmentioned fallback columns (col_priority == 2), avoid hijacking general queries.
+            if is_free_text_col and len(term.split()) == 1:
+                continue
+
             plausible = [c for c in scored if c["probability"] >= 0.45][:8]
-            if len(plausible) >= 2 or (col_priority == 1 and len(plausible) >= 1 and top["probability"] >= 0.50):
+            should_disambiguate = False
+            if col_priority == 1:
+                should_disambiguate = len(plausible) >= 2 or (
+                    len(plausible) >= 1 and top["probability"] >= 0.50
+                )
+            elif len(plausible) >= 2 and top["probability"] >= 0.68:
+                # Require genuine token similarity (not just a word embedded inside longer titles)
+                strong_match = any(
+                    c.get("sequence", 0.0) >= 0.58
+                    or len(re.split(r"[\s_\-/]+", str(c.get("value") or ""))) == 1
+                    for c in plausible
+                )
+                should_disambiguate = strong_match
+
+            if should_disambiguate:
                 if best_disambig is None:
                     opts = [
                         {

@@ -744,6 +744,161 @@ class DatabaseKnowledgebaseService:
             obs.set_output({"embeddings_indexed": indexed, "schema_version": canonical_schema.fingerprint})
             return indexed
 
+    @staticmethod
+    def _match_tables_and_aliases(
+        *,
+        user_query: str,
+        all_known_tables: List[str],
+        schema_doc_tables: Optional[List[str]] = None,
+        db_table_aliases: Optional[Dict[str, List[str]]] = None,
+        db_column_aliases: Optional[Dict[str, Dict[str, List[str]]]] = None,
+    ) -> Tuple[bool, set, List[Dict[str, str]], List[Dict[str, str]]]:
+        """Resolve explicit table names, spaced table phrases, table aliases, and column aliases.
+
+        Prevents generic column aliases (e.g. 'growth' mapped on Month_Wise_Growth) from
+        overriding explicit/spaced table matches (e.g. 'branch wise growth' -> Branch_Wise_Growth)
+        or hijacking schema context when another candidate table matches a distinguishing query cue.
+        """
+        import difflib
+
+        q_lower = (user_query or "").lower()
+        q_words = set(re.findall(r"\b[a-zA-Z0-9_]+\b", q_lower))
+        stripped_q_words = set(q_words)
+        for w in list(q_words):
+            for sfx in ("_guid", "_id", "_name", "_code", "_key", "_status", "_type", "_date"):
+                if w.endswith(sfx) and len(w) > len(sfx) + 2:
+                    stripped_q_words.add(w[: -len(sfx)])
+
+        explicit_table_found = False
+        direct_table_matched = False
+        matched_alias_tables: set = set()
+        resolved_table_alias_mappings: List[Dict[str, str]] = []
+        resolved_column_alias_mappings: List[Dict[str, str]] = []
+
+        # 1. Exact & spaced table name matches (longest table name first so more specific tables win)
+        for tbl in sorted(all_known_tables, key=len, reverse=True):
+            tbl_clean = tbl.lower()
+            tbl_spaced = re.sub(r"[_\-]+", " ", tbl_clean).strip()
+            matched_direct = (
+                tbl_clean in stripped_q_words
+                or (len(tbl_clean) >= 4 and tbl_clean in q_lower)
+                or (
+                    " " in tbl_spaced
+                    and len(tbl_spaced) >= 4
+                    and bool(re.search(rf"\b{re.escape(tbl_spaced)}\b", q_lower))
+                )
+            )
+            if matched_direct:
+                explicit_table_found = True
+                direct_table_matched = True
+                matched_alias_tables.add(tbl)
+                break
+
+        # 2. Bounded fuzzy match on single-token table names (e.g. 'affliate' -> 'affiliate')
+        if not explicit_table_found:
+            known_clean_map = {t.lower(): t for t in all_known_tables}
+            for w in stripped_q_words:
+                if len(w) >= 4:
+                    close_matches = difflib.get_close_matches(w, list(known_clean_map.keys()), n=1, cutoff=0.82)
+                    if close_matches:
+                        matched_tbl = known_clean_map[close_matches[0]]
+                        explicit_table_found = True
+                        direct_table_matched = True
+                        matched_alias_tables.add(matched_tbl)
+                        logger.info(f"[FUZZY_TABLE_MATCH] Query token '{w}' fuzzy-matched table '{matched_tbl}'")
+                        break
+
+        # 3. Configured table aliases
+        if db_table_aliases:
+            for tbl, aliases in db_table_aliases.items():
+                for alias in aliases:
+                    alias_clean = alias.strip().lower()
+                    if not alias_clean:
+                        continue
+                    alias_matched = (
+                        alias_clean in q_lower
+                        if " " in alias_clean
+                        else (alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower))
+                    )
+                    if alias_matched:
+                        explicit_table_found = True
+                        direct_table_matched = True
+                        matched_alias_tables.add(tbl)
+                        if not any(
+                            m.get("alias", "").lower() == alias_clean and m.get("table") == tbl
+                            for m in resolved_table_alias_mappings
+                        ):
+                            resolved_table_alias_mappings.append(
+                                {"alias": alias.strip(), "table": tbl}
+                            )
+
+        # 4. Configured column aliases
+        if db_column_aliases:
+            candidate_pool = list(
+                dict.fromkeys([t for t in (schema_doc_tables or []) if t] + list(all_known_tables))
+            )
+            matched_lowers = {t.lower() for t in matched_alias_tables}
+
+            for tbl, cols in db_column_aliases.items():
+                for col_name, aliases in cols.items():
+                    for alias in aliases:
+                        alias_clean = alias.strip().lower()
+                        if not alias_clean:
+                            continue
+                        alias_matched = (
+                            alias_clean in q_lower
+                            if " " in alias_clean
+                            else (alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower))
+                        )
+                        if not alias_matched:
+                            continue
+
+                        if direct_table_matched and tbl.lower() not in matched_lowers:
+                            # Direct/spaced table already matched (e.g. Branch_Wise_Growth);
+                            # don't let another table's column alias hijack schema selection.
+                            continue
+
+                        resolved_column_alias_mappings.append(
+                            {
+                                "alias": alias.strip(),
+                                "table": tbl,
+                                "column": col_name,
+                            }
+                        )
+
+                        if not direct_table_matched:
+                            # Guard: if query contains a strong table token matching a different
+                            # candidate table (e.g. 'branch' for Branch_Wise_Growth) while absent
+                            # from `tbl` (Month_Wise_Growth), do not silently force `tbl` alone.
+                            tbl_tokens = {
+                                p for p in re.split(r"[_\-\s]+", tbl.split(".")[-1].lower()) if len(p) >= 3
+                            }
+                            other_table_cues = False
+                            for other_t in candidate_pool:
+                                if other_t.split(".")[-1].lower() == tbl.split(".")[-1].lower():
+                                    continue
+                                other_tokens = {
+                                    p
+                                    for p in re.split(r"[_\-\s]+", other_t.split(".")[-1].lower())
+                                    if len(p) >= 3
+                                }
+                                exclusive_hits = (other_tokens - tbl_tokens) & q_words
+                                # Require non-alias distinguishing word overlap (e.g. 'branch')
+                                if exclusive_hits - {alias_clean}:
+                                    other_table_cues = True
+                                    break
+                            if not other_table_cues:
+                                explicit_table_found = True
+                                matched_alias_tables.add(tbl)
+                                matched_lowers.add(tbl.lower())
+
+        return (
+            explicit_table_found,
+            matched_alias_tables,
+            resolved_table_alias_mappings,
+            resolved_column_alias_mappings,
+        )
+
     async def retrieve_schema_phase3(
         self,
         kb_id: uuid.UUID,
@@ -1294,6 +1449,9 @@ class DatabaseKnowledgebaseService:
         resolved_entities: Optional[list] = None,
         selected_tables: Optional[list] = None,
         execution_strategy: Optional[str] = None,
+        session_id: Optional[uuid.UUID] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
+        row_limit: Optional[Any] = None,
     ) -> GroundedDatabaseAnswer:
         with dbkb_workflow_trace(
             name="database_kb_query",
@@ -1327,6 +1485,9 @@ class DatabaseKnowledgebaseService:
                 resolved_entities=resolved_entities,
                 selected_tables=selected_tables,
                 execution_strategy=execution_strategy,
+                session_id=session_id,
+                conversation_history=conversation_history,
+                row_limit=row_limit,
             )
             obs.set_output(
                 sanitize_db_result_summary(
@@ -1353,6 +1514,9 @@ class DatabaseKnowledgebaseService:
         resolved_entities: Optional[list] = None,
         selected_tables: Optional[list] = None,
         execution_strategy: Optional[str] = None,
+        session_id: Optional[uuid.UUID] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
+        row_limit: Optional[Any] = None,
     ) -> GroundedDatabaseAnswer:
         """
         Streamlined, grounded database knowledgebase pipeline inspired by D:\\DB\\main.
@@ -1378,12 +1542,33 @@ class DatabaseKnowledgebaseService:
         t_syn_ms = 0.0
 
         db_type_str = str(getattr(entity, "database_type", "") or "postgresql").lower()
+        cached_schema_version: Optional[str] = getattr(entity, "schema_version", None)
         is_tsql = any(k in db_type_str for k in ("sqlserver", "mssql", "tsql"))
         effective_dialect = "tsql" if is_tsql else ("mysql" if any(k in db_type_str for k in ("mysql", "mariadb")) else "postgres")
 
+        # Resolve user-requested row limit (default: 50; "ALL" -> no forced LIMIT clause)
+        limit_all = False
+        effective_row_limit: Optional[int] = 50
+        if row_limit is not None:
+            if isinstance(row_limit, str) and row_limit.strip().lower() == "all":
+                limit_all = True
+                effective_row_limit = None
+            else:
+                try:
+                    parsed_rl = int(row_limit)
+                    effective_row_limit = max(1, min(10000, parsed_rl))
+                except (TypeError, ValueError):
+                    effective_row_limit = 50
+
         def _apply_limit_policy(sql_str: str) -> str:
             clean = sql_str.strip().rstrip(";")
-            default_limit = 1 if "count(" in clean.lower() else 50
+            if limit_all:
+                if is_tsql:
+                    clean = re.sub(r"\s+LIMIT\s+\d+\s*$", "", clean, flags=re.IGNORECASE).strip()
+                return clean
+            low_clean = clean.lower()
+            is_scalar_count = "count(" in low_clean and "group by" not in low_clean
+            default_limit = 1 if is_scalar_count else (effective_row_limit or 50)
             if is_tsql:
                 # Strip any rogue LIMIT clause from LLM
                 clean = re.sub(r"\s+LIMIT\s+\d+\s*$", "", clean, flags=re.IGNORECASE).strip()
@@ -1391,7 +1576,7 @@ class DatabaseKnowledgebaseService:
                     clean = re.sub(r"^(\s*SELECT\s+(?:DISTINCT\s+)?)", rf"\1TOP ({default_limit}) ", clean, flags=re.IGNORECASE)
                 return clean
             else:
-                if "LIMIT" not in clean.upper():
+                if not re.search(r"\bLIMIT\s+\d+\b", clean, re.IGNORECASE):
                     return f"{clean.rstrip()} LIMIT {default_limit}"
                 return clean
 
@@ -1439,6 +1624,9 @@ class DatabaseKnowledgebaseService:
                                 resolved_entities=resolved_entities,
                                 selected_tables=[single_table],
                                 execution_strategy=None,
+                                session_id=session_id,
+                                conversation_history=conversation_history,
+                                row_limit=row_limit,
                             )
                             return single_table, sub_ans
                     except Exception as sub_exc:
@@ -1721,7 +1909,31 @@ class DatabaseKnowledgebaseService:
             canonical_schema = DatabaseSchema(**snapshot.schema_data) if snapshot and snapshot.schema_data else None
 
             tenant_uuid = uuid.UUID(str(self.tenant_id)) if isinstance(self.tenant_id, (str, uuid.UUID)) else self.tenant_id
-            
+
+            from .chat_session_service import DBKBChatSessionService
+
+            if conversation_history is None and session_id is not None:
+                conversation_history = await DBKBChatSessionService.load_recent_conversation_history(
+                    db=self.db,
+                    kb_id=kb_id,
+                    session_id=session_id,
+                    tenant_id=tenant_uuid,
+                    user_id=self.user_id,
+                    max_turns=1,
+                )
+
+            followup_res = await DBKBChatSessionService.resolve_followup_with_last_turn(
+                user_query=user_query,
+                history=conversation_history,
+                dialect=effective_dialect,
+            )
+            effective_query = followup_res.effective_query or user_query
+            active_history = (
+                [followup_res.previous_turn]
+                if (followup_res.is_followup and followup_res.previous_turn)
+                else None
+            )
+
             # Fetch all schema docs or retrieve matching docs
             with dbkb_stage_span(
                 "schema_doc_retrieval",
@@ -1731,7 +1943,7 @@ class DatabaseKnowledgebaseService:
                     session=self.db,
                     tenant_id=tenant_uuid,
                     kb_id=kb_id,
-                    user_query=user_query,
+                    user_query=effective_query,
                     top_k=top_k_tables,
                     canonical_schema=canonical_schema,
                 )
@@ -1813,93 +2025,28 @@ class DatabaseKnowledgebaseService:
                     logger.debug(f"Failed to fetch table aliases: {ex_alias}")
 
                 # Track resolved column alias mappings: alias_token -> {table, column, alias}
-                resolved_column_alias_mappings: List[Dict[str, str]] = []
-
-                # Check for explicit mention in query:
-                # 1. Direct table name (e.g. "adt_work_flows", "cm_cate_log")
-                # 2. Table alias / alternative name (e.g. "category log", "attendance")
-                # 3. Column alias / alternative name (e.g. "workflow stage" directly resolves to table "adt_work_flows")
-                q_words = set(re.findall(r"\b[a-zA-Z0-9_]+\b", user_query.lower()))
-                q_lower = user_query.lower()
-                explicit_table_found = False
-                matched_alias_tables = set()
-
-                import difflib
-                stripped_q_words = set(q_words)
-                for w in list(q_words):
-                    for sfx in ("_guid", "_id", "_name", "_code", "_key", "_status", "_type", "_date"):
-                        if w.endswith(sfx) and len(w) > len(sfx) + 2:
-                            stripped_q_words.add(w[:-len(sfx)])
-
-                for tbl in all_known_tables:
-                    tbl_clean = tbl.lower()
-                    if tbl_clean in stripped_q_words or (len(tbl_clean) >= 4 and tbl_clean in q_lower):
-                        explicit_table_found = True
-                        matched_alias_tables.add(tbl)
-                        break
-
-                # Dynamic Fuzzy match for typos in table names (e.g. 'affliate' -> 'affiliate')
-                if not explicit_table_found:
-                    known_clean_map = {t.lower(): t for t in all_known_tables}
-                    for w in stripped_q_words:
-                        if len(w) >= 4:
-                            close_matches = difflib.get_close_matches(w, list(known_clean_map.keys()), n=1, cutoff=0.82)
-                            if close_matches:
-                                matched_tbl = known_clean_map[close_matches[0]]
-                                explicit_table_found = True
-                                matched_alias_tables.add(matched_tbl)
-                                logger.info(f"[FUZZY_TABLE_MATCH] Query token '{w}' fuzzy-matched table '{matched_tbl}'")
-                                break
-
-                if db_table_aliases:
-                    for tbl, aliases in db_table_aliases.items():
-                        for alias in aliases:
-                            alias_clean = alias.strip().lower()
-                            if not alias_clean:
-                                continue
-                            alias_matched = False
-                            if " " in alias_clean:
-                                if alias_clean in q_lower:
-                                    alias_matched = True
-                            else:
-                                if alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower):
-                                    alias_matched = True
-                            if alias_matched:
-                                explicit_table_found = True
-                                matched_alias_tables.add(tbl)
-                                if not any(m.get("alias", "").lower() == alias_clean and m.get("table") == tbl for m in resolved_table_alias_mappings):
-                                    resolved_table_alias_mappings.append({
-                                        "alias": alias.strip(),
-                                        "table": tbl,
-                                    })
-                                    logger.info(f"[TABLE_ALIAS_MATCH] Query matched table alias '{alias}' -> table '{tbl}'")
-
-                # Also check column aliases: if user mentions a column alias, it uniquely identifies the intended table
-                # AND we must track the mapping so the SQL generator knows it's a column reference, NOT a filter value
-                if db_column_aliases:
-                    for tbl, cols in db_column_aliases.items():
-                        for col_name, aliases in cols.items():
-                            for alias in aliases:
-                                alias_clean = alias.strip().lower()
-                                if not alias_clean:
-                                    continue
-                                alias_matched = False
-                                if " " in alias_clean:
-                                    if alias_clean in q_lower:
-                                        alias_matched = True
-                                else:
-                                    if alias_clean in q_words or (len(alias_clean) >= 4 and alias_clean in q_lower):
-                                        alias_matched = True
-                                if alias_matched:
-                                    if not explicit_table_found:
-                                        explicit_table_found = True
-                                    matched_alias_tables.add(tbl)
-                                    resolved_column_alias_mappings.append({
-                                        "alias": alias.strip(),
-                                        "table": tbl,
-                                        "column": col_name,
-                                    })
-                                    logger.info(f"[COLUMN_ALIAS_MATCH] Query matched column alias '{alias}' -> table '{tbl}', col '{col_name}'")
+                (
+                    explicit_table_found,
+                    matched_alias_tables,
+                    resolved_table_alias_mappings,
+                    resolved_column_alias_mappings,
+                ) = self._match_tables_and_aliases(
+                    user_query=effective_query,
+                    all_known_tables=all_known_tables,
+                    schema_doc_tables=[d.get("table_name", "") for d in schema_docs if d.get("table_name")],
+                    db_table_aliases=db_table_aliases,
+                    db_column_aliases=db_column_aliases,
+                )
+                if not explicit_table_found and followup_res.is_followup and followup_res.target_tables:
+                    explicit_table_found = True
+                    matched_alias_tables = list(followup_res.target_tables)
+                    logger.info(
+                        f"[DB_CHAT_MEMORY] Inheriting tables from previous turn SQL: {matched_alias_tables}"
+                    )
+                for _m in resolved_table_alias_mappings:
+                    logger.info(f"[TABLE_ALIAS_MATCH] Query matched table alias '{_m['alias']}' -> table '{_m['table']}'")
+                for _m in resolved_column_alias_mappings:
+                    logger.info(f"[COLUMN_ALIAS_MATCH] Query matched column alias '{_m['alias']}' -> table '{_m['table']}', col '{_m['column']}'")
 
                 # If query matched specific table(s) via alias (table or column alias), ensure schema_docs contains them
                 if explicit_table_found and matched_alias_tables:
@@ -2034,15 +2181,20 @@ class DatabaseKnowledgebaseService:
             has_pk_resolved = False
             if resolved_entities:
                 from ..semantic.value_alias_store import ValueAliasStore
+                _uuid_pk_re = re.compile(
+                    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                )
                 for ent in resolved_entities:
                     if not isinstance(ent, dict):
                         continue
+                    _raw_id = str(ent.get("id") or "").strip()
+                    _has_pk_id = bool(_raw_id) and (_raw_id.isdigit() or bool(_uuid_pk_re.match(_raw_id)))
                     is_col_val = (
                         ent.get("type") == "column_value"
                         or (
                             ent.get("column")
                             and (ent.get("value") is not None or ent.get("matched_value") is not None)
-                            and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                            and not _has_pk_id
                         )
                     )
                     if is_col_val:
@@ -2081,7 +2233,7 @@ class DatabaseKnowledgebaseService:
                 try:
                     retrieved_candidate_tables = [d.get("table_name") for d in schema_docs if d.get("table_name")]
                     res_outcome = await GroundedEntityResolver.resolve_entities_in_query(
-                        user_query=user_query,
+                        user_query=effective_query,
                         canonical_schema=canonical_schema,
                         conn_config=config,
                         kb_id=str(kb_id),
@@ -2278,7 +2430,7 @@ class DatabaseKnowledgebaseService:
             # CRITICAL: Tables explicitly named by the user in their query must NEVER be
             # dropped during the top-8 cap. Boost them to the highest priority (score 1.1)
             # so entity-resolution-boosted dimension tables cannot push them out.
-            q_lower_for_tbl_match = user_query.lower()
+            q_lower_for_tbl_match = effective_query.lower()
             for d in schema_docs:
                 d_tbl = d.get("table_name", "").lower()
                 if d_tbl and len(d_tbl) >= 4 and d_tbl in q_lower_for_tbl_match:
@@ -2306,9 +2458,9 @@ class DatabaseKnowledgebaseService:
             from ..planning.intent_analyzer import QueryIntentAnalyzer
             from ..planning.schema_aware_rephraser import SchemaAwareQueryRephraser
             with dbkb_stage_span("query_planning") as plan_sp:
-                intent_analysis = QueryIntentAnalyzer.analyze(user_query)
+                intent_analysis = QueryIntentAnalyzer.analyze(effective_query)
                 schema_interpretation = SchemaAwareQueryRephraser.rephrase(
-                    user_query=user_query,
+                    user_query=effective_query,
                     retrieved_docs=schema_docs,
                     canonical_schema=canonical_schema,
                     resolved_entities=resolved_dimension_entities,
@@ -2428,6 +2580,20 @@ class DatabaseKnowledgebaseService:
                     if c_clean and c_clean not in target_column_names:
                         target_column_names.append(c_clean)
 
+            # Dynamic Schema-Aware Slot Extraction + Query Enrichment (single LLM pass)
+            from ..sql_generator.query_enricher import DynamicQueryEnricher, QuerySlotExtractionResult
+            slot_extraction: Optional[QuerySlotExtractionResult] = None
+            if use_llm:
+                slot_extraction = await DynamicQueryEnricher.extract_slots_and_enrich(
+                    user_query=effective_query,
+                    schema_docs=docs_for_sql,
+                    selected_tables=effective_selected_tables,
+                    resolved_entities=resolved_dimension_entities,
+                    table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                    column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                    conversation_history=active_history,
+                )
+
             # Hybrid Column & Metric Resolution (Question-time Steps 1-3 + Edge Cases)
             shortlist_columns_dicts: Optional[List[Dict[str, Any]]] = None
             matching_metrics_dicts: Optional[List[Dict[str, Any]]] = None
@@ -2453,6 +2619,7 @@ class DatabaseKnowledgebaseService:
                     for part in re.findall(r"[a-zA-Z0-9_]+", str(ent.get("name") or "").lower()):
                         entity_toks.add(part)
 
+                _t_col_res_start = time.perf_counter()
                 col_outcome = await col_resolver.resolve_question_columns(
                     kb_id=kb_id,
                     question=user_query,
@@ -2462,6 +2629,7 @@ class DatabaseKnowledgebaseService:
                     canonical_schema=canonical_schema,
                     top_k_columns=15,
                 )
+                logger.info(f"[GROUNDED_PIPELINE] ColumnResolution took {(time.perf_counter() - _t_col_res_start) * 1000.0:.0f}ms")
 
                 if col_outcome.has_catalog:
                     if col_outcome.ambiguous_term:
@@ -2494,7 +2662,7 @@ class DatabaseKnowledgebaseService:
                         empty_ev = EvidenceModel(
                             query_id=query_id,
                             database_knowledgebase_id=kb_id,
-                            schema_version=entity.schema_version or "grounded_docs",
+                            schema_version=cached_schema_version or "grounded_docs",
                             columns=[],
                             rows=[],
                             row_count=0,
@@ -2503,7 +2671,7 @@ class DatabaseKnowledgebaseService:
                         no_data_ans = GroundedDatabaseAnswer(
                             query_id=query_id,
                             database_knowledgebase_id=kb_id,
-                            schema_version=entity.schema_version or "grounded_docs",
+                            schema_version=cached_schema_version or "grounded_docs",
                             answer_text=no_data_msg,
                             answer_type=AnswerType.EMPTY,
                             evidence=empty_ev,
@@ -2563,7 +2731,15 @@ class DatabaseKnowledgebaseService:
             except DisambiguationRequiredError:
                 raise
             except Exception as col_res_err:
-                logger.debug(f"[GROUNDED_PIPELINE] Column resolution notice: {col_res_err}")
+                logger.warning(
+                    f"[GROUNDED_PIPELINE] Column resolution failed ({type(col_res_err).__name__}): {col_res_err}",
+                    exc_info=True,
+                )
+                if not getattr(self.db, "is_active", True):
+                    try:
+                        await self.db.rollback()
+                    except Exception:
+                        pass
 
             # Phase 2: Value Resolution (Exact -> Synonym -> Fuzzy -> Vector + Dates/Numbers/Identifiers)
             resolved_value_filters: Optional[List[Dict[str, Any]]] = None
@@ -2572,12 +2748,14 @@ class DatabaseKnowledgebaseService:
             try:
                 from ..resolution import ValueResolutionService
                 val_resolver = ValueResolutionService(db=self.db, tenant_id=tenant_uuid)
+                _t_val_res_start = time.perf_counter()
                 val_outcome = await val_resolver.resolve_question_values(
                     kb_id=kb_id,
                     question=user_query,
                     shortlist_columns=shortlist_columns_dicts,
                     resolved_value_choices=resolved_entities,
                 )
+                logger.info(f"[GROUNDED_PIPELINE] ValueResolution took {(time.perf_counter() - _t_val_res_start) * 1000.0:.0f}ms")
                 if val_outcome.ambiguous_value:
                     amb_v = val_outcome.ambiguous_value
                     val_options = [
@@ -2610,7 +2788,15 @@ class DatabaseKnowledgebaseService:
             except DisambiguationRequiredError:
                 raise
             except Exception as val_err:
-                logger.debug(f"[GROUNDED_PIPELINE] Value resolution notice: {val_err}")
+                logger.warning(
+                    f"[GROUNDED_PIPELINE] Value resolution failed ({type(val_err).__name__}): {val_err}",
+                    exc_info=True,
+                )
+                if not getattr(self.db, "is_active", True):
+                    try:
+                        await self.db.rollback()
+                    except Exception:
+                        pass
 
             # Pre-SQL Column-Scoped Value Resolution (Hybrid ILIKE 3-to-max + pg_trgm + KB Knowledge Cache)
             try:
@@ -2620,7 +2806,8 @@ class DatabaseKnowledgebaseService:
 
                 _probe_table_cols: Dict[str, List[str]] = {}
                 _probe_col_types: Dict[str, Dict[str, str]] = {}
-                for doc in docs_for_sql[:4]:
+                _docs_for_probe = docs_for_sql if (slot_extraction and slot_extraction.llm_succeeded) else docs_for_sql[:4]
+                for doc in _docs_for_probe:
                     doc_tbl = doc.get("table_name")
                     if not doc_tbl:
                         continue
@@ -2681,9 +2868,10 @@ class DatabaseKnowledgebaseService:
                             })
 
                     try:
+                        _t_pre_vr_start = time.perf_counter()
                         val_outcome = await resolve_column_values_with_disambiguation(
                             kb_id=kb_id,
-                            user_query=user_query,
+                            user_query=effective_query,
                             table_columns=_probe_table_cols,
                             dialect=effective_dialect,
                             query_fn=_readonly_probe_query,
@@ -2691,8 +2879,27 @@ class DatabaseKnowledgebaseService:
                             tenant_id=self.tenant_id,
                             column_aliases=db_column_aliases if db_column_aliases else None,
                             column_types=_probe_col_types if _probe_col_types else None,
-                            pre_resolved_entities=combined_pre_resolved or None,
+                            pre_resolved_entities=(
+                                combined_pre_resolved
+                                or (list(resolved_entities or []) + list(resolved_dimension_entities or []))
+                            ),
+                            llm_filter_slots=(
+                                [f.model_dump() for f in slot_extraction.filters]
+                                if slot_extraction and slot_extraction.llm_succeeded
+                                else None
+                            ),
+                            projected_columns=(
+                                slot_extraction.projected_columns
+                                if slot_extraction and slot_extraction.llm_succeeded
+                                else None
+                            ),
+                            target_tables=(
+                                slot_extraction.target_tables
+                                if slot_extraction and slot_extraction.llm_succeeded
+                                else None
+                            ),
                         )
+                        logger.info(f"[GROUNDED_PIPELINE] PreSQLValueResolver took {(time.perf_counter() - _t_pre_vr_start) * 1000.0:.0f}ms")
                     finally:
                         if _probe_conn_holder["conn"] is not None:
                             try:
@@ -2727,23 +2934,39 @@ class DatabaseKnowledgebaseService:
                 from app.core.llm.gateway.exceptions import AIGatewayError
                 if isinstance(_vr_err, AIGatewayError):
                     raise
-                logger.debug(f"[VALUE_RESOLVER] Skipped pre-SQL value resolution: {_vr_err}")
-
-            # Dynamic Schema-Aware Query Enrichment (Rewrites ambiguous/informal questions using actual schema)
-            from ..sql_generator.query_enricher import DynamicQueryEnricher
-            with dbkb_stage_span("sql_generation", metadata={"dialect": effective_dialect}) as sql_sp:
-                enriched_user_query = await DynamicQueryEnricher.enrich_query(
-                    user_query=user_query,
-                    schema_docs=docs_for_sql,
-                    selected_tables=effective_selected_tables,
-                    resolved_entities=resolved_dimension_entities,
-                    table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
-                    column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                logger.warning(
+                    f"[VALUE_RESOLVER] Pre-SQL value resolution failed ({type(_vr_err).__name__}): {_vr_err}",
+                    exc_info=True,
                 )
+                if not getattr(self.db, "is_active", True):
+                    try:
+                        await self.db.rollback()
+                    except Exception:
+                        pass
+
+            with dbkb_stage_span("sql_generation", metadata={"dialect": effective_dialect}) as sql_sp:
+                # Reuse enriched query from single-pass slot extraction when available; otherwise fall back cleanly.
+                if slot_extraction and slot_extraction.llm_succeeded and slot_extraction.enriched_query:
+                    enriched_user_query = DynamicQueryEnricher.apply_resolved_entities(
+                        slot_extraction.enriched_query,
+                        resolved_dimension_entities,
+                    )
+                elif use_llm:
+                    enriched_user_query = await DynamicQueryEnricher.enrich_query(
+                        user_query=effective_query,
+                        schema_docs=docs_for_sql,
+                        selected_tables=effective_selected_tables,
+                        resolved_entities=resolved_dimension_entities,
+                        table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                        column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                        conversation_history=active_history,
+                    )
+                else:
+                    enriched_user_query = effective_query
 
                 candidate_sql_raw = await GroundedSQLGenerator.generate_sql(
                     question=enriched_user_query,
-                    original_question=user_query,
+                    original_question=effective_query,
                     retrieved_docs=docs_for_sql,
                     resolved_entities=resolved_dimension_entities,
                     intent_analysis=intent_analysis,
@@ -2754,12 +2977,15 @@ class DatabaseKnowledgebaseService:
                     selected_tables=effective_selected_tables,
                     dialect=effective_dialect,
                     available_columns=target_column_names if target_column_names else None,
+                    conversation_history=active_history,
                     shortlist_columns=shortlist_columns_dicts,
                     matching_metrics=matching_metrics_dicts,
                     approved_joins=approved_joins_list,
                     resolved_value_filters=resolved_value_filters,
                     resolved_date_ranges=resolved_date_ranges,
                     resolved_numbers=resolved_numbers,
+                    row_limit=effective_row_limit,
+                    limit_all=limit_all,
                 )
                 safe_stage_update(sql_sp, output=sanitize_db_sql_summary(candidate_sql_raw))
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
@@ -2813,7 +3039,7 @@ class DatabaseKnowledgebaseService:
                 evidence = EvidenceModel(
                     query_id=query_id,
                     database_knowledgebase_id=kb_id,
-                    schema_version=entity.schema_version or "grounded_docs",
+                    schema_version=cached_schema_version or "grounded_docs",
                     columns=[],
                     rows=[],
                     row_count=0,
@@ -2822,7 +3048,7 @@ class DatabaseKnowledgebaseService:
                 final_answer = GroundedDatabaseAnswer(
                     query_id=query_id,
                     database_knowledgebase_id=kb_id,
-                    schema_version=entity.schema_version or "grounded_docs",
+                    schema_version=cached_schema_version or "grounded_docs",
                     answer_text=safe_explanation,
                     answer_type=AnswerType.NARRATIVE,
                     evidence=evidence,
@@ -2926,6 +3152,8 @@ class DatabaseKnowledgebaseService:
                             retrieved_docs=docs_for_sql,
                             resolved_entities=resolved_dimension_entities,
                             dialect=effective_dialect,
+                            row_limit=effective_row_limit,
+                            limit_all=limit_all,
                         )
                         repaired_cat_sql = GroundedSQLValidator.validate_readonly_sql(
                             repaired_cat_sql,
@@ -2992,7 +3220,9 @@ class DatabaseKnowledgebaseService:
             parsed_ast = SQLASTParser.parse_sql(candidate_sql_clean, dialect=effective_dialect)
             parameterized = SQLParameterizer.parameterize(parsed_ast, dialect=effective_dialect)
 
-            active_schema_version = entity.schema_version or (snapshot.schema_version if snapshot else "grounded_docs")
+            active_schema_version = cached_schema_version or (
+                getattr(snapshot, "schema_version", None) if snapshot else None
+            ) or "grounded_docs"
             cand_sql = ValidatedCandidateSQL(
                 raw_sql=candidate_sql_clean,
                 sanitized_sql=candidate_sql_clean,
@@ -3137,6 +3367,8 @@ class DatabaseKnowledgebaseService:
                                 table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
                                 dialect=effective_dialect,
                                 available_columns=target_column_names if target_column_names else None,
+                                row_limit=effective_row_limit,
+                                limit_all=limit_all,
                             )
                             repair_mode = "grounded_llm_repaired"
                         except Exception as repair_exc:
@@ -3324,7 +3556,7 @@ class DatabaseKnowledgebaseService:
                 omit_content=True,
             ) as syn_sp:
                 answer_text = await GroundedAnswerSynthesizer.synthesize_answer(
-                    question=user_query,
+                    question=effective_query,
                     sql=cand_sql.sanitized_sql,
                     result={
                         "columns": canonical_result.columns,
@@ -3568,6 +3800,9 @@ class DatabaseKnowledgebaseService:
         resolved_entities: Optional[list] = None,
         selected_tables: Optional[list] = None,
         execution_strategy: Optional[str] = None,
+        session_id: Optional[uuid.UUID] = None,
+        conversation_history: Optional[List[Dict[str, Any]]] = None,
+        row_limit: Optional[Any] = None,
     ) -> GroundedDatabaseAnswer:
         """
         Complete end-to-end database knowledgebase querying pipeline with Phase 3A observability
@@ -3597,6 +3832,9 @@ class DatabaseKnowledgebaseService:
                 resolved_entities=resolved_entities,
                 selected_tables=selected_tables,
                 execution_strategy=execution_strategy,
+                session_id=session_id,
+                conversation_history=conversation_history,
+                row_limit=row_limit,
             )
 
         with dbkb_workflow_trace(

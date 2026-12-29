@@ -59,6 +59,9 @@ class DatabaseStreamEventType(str, Enum):
     # 18. Final Answer Ready
     ANSWER_COMPLETED = "answer.completed"
 
+    # 18b. Optional Post-Answer Visualization Ready
+    VISUALIZATION_READY = "visualization.ready"
+
     # 19. Terminal Error
     QUERY_ERROR = "query.error"
 
@@ -119,6 +122,13 @@ EVENT_DATA_ALLOWLIST: Dict[DatabaseStreamEventType, Set[str]] = {
         "answer_text", "answer_type", "row_count", "grounding_status",
         "verification_status", "pipeline_trace", "rows", "columns",
         "source_columns", "truncated", "warnings",
+    },
+    DatabaseStreamEventType.VISUALIZATION_READY: {
+        "status", "visualization_kind", "recommended_chart_type",
+        "chart_title", "chart_subtitle", "echarts_option",
+        "kpi_metrics", "primary_kpi_label", "alternatives",
+        "warnings", "used_fallback", "fallback_reason",
+        "visualization_result_id",
     },
     DatabaseStreamEventType.QUERY_ERROR: {
         "error_code", "stage", "retryable", "message", "correlation_id", "options",

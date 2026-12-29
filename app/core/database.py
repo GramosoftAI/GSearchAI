@@ -612,6 +612,8 @@ async def init_rls_policies():
         "db_reconcile_stage",
         "db_structured_records",
         "db_duckdb_tables",
+        "db_kb_chat_sessions",
+        "db_kb_chat_messages",
         "k2b_semantic_metrics",
         "k2b_unmatched_terms",
         "k2b_value_aliases",
@@ -802,6 +804,8 @@ async def verify_rls_enabled():
         "db_reconcile_stage",
         "db_structured_records",
         "db_duckdb_tables",
+        "db_kb_chat_sessions",
+        "db_kb_chat_messages",
         "k2b_semantic_metrics",
         "k2b_unmatched_terms",
         "k2b_value_aliases",
@@ -1011,6 +1015,8 @@ async def init_db():
             DBReconcileStage,
             DBStructuredRecord,
             DBDuckDBTable,
+            DBKBChatSession,
+            DBKBChatMessage,
         )
         from ..modules.privacy_gateway.models import (
             PrivacyPolicyModel,
@@ -1180,6 +1186,17 @@ async def init_db():
             await conn.execute(text("ALTER TABLE db_schema_snapshots ADD COLUMN IF NOT EXISTS relationship_count INTEGER DEFAULT 0 NOT NULL"))
             await conn.execute(text("ALTER TABLE db_schema_snapshots ADD COLUMN IF NOT EXISTS column_count INTEGER DEFAULT 0 NOT NULL"))
             await conn.execute(text("ALTER TABLE db_schema_snapshots ADD COLUMN IF NOT EXISTS table_count INTEGER DEFAULT 0 NOT NULL"))
+
+            # Auto-migrate db_kb_chat_sessions & db_kb_chat_messages columns
+            await conn.execute(text("ALTER TABLE db_kb_chat_sessions ADD COLUMN IF NOT EXISTS message_count INTEGER DEFAULT 0 NOT NULL"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_sessions ADD COLUMN IF NOT EXISTS last_message_at TIMESTAMPTZ"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS grounding_status VARCHAR(64)"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS verification_status VARCHAR(64)"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS execution_time_ms DOUBLE PRECISION"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS warnings JSONB"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS pipeline_trace JSONB"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS generation_metadata JSONB"))
+            await conn.execute(text("ALTER TABLE db_kb_chat_messages ADD COLUMN IF NOT EXISTS position INTEGER DEFAULT 0 NOT NULL"))
 
             # Auto-migrate k2b_column_aliases & k2b_user_mapping for Column Mapping & Approved Joins
             target_vec_type = f"vector({settings.embedding_dimension})"

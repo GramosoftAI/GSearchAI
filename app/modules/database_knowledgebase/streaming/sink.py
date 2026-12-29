@@ -13,7 +13,7 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 
 from .models import (
     DatabaseStreamEvent,
@@ -37,7 +37,12 @@ class DatabasePipelineEventSink:
     Decoupled from HTTP / SSE protocols.
     """
 
-    def __init__(self, correlation_id: str, query_id: str):
+    def __init__(
+        self,
+        correlation_id: str,
+        query_id: str,
+        before_stream_completed: Optional[Callable[["DatabasePipelineEventSink"], Awaitable[None]]] = None,
+    ):
         self.correlation_id = correlation_id
         self.query_id = query_id
         self.start_time = time.perf_counter()
@@ -51,6 +56,9 @@ class DatabasePipelineEventSink:
         self._cancellation_reason: Optional[str] = None
         
         self._stage_start_times: Dict[str, float] = {}
+        self._before_stream_completed = before_stream_completed
+        self._before_stream_completed_ran = False
+        self.last_answer_payload: Optional[Dict[str, Any]] = None
 
     @property
     def is_cancelled(self) -> bool:
@@ -104,6 +112,22 @@ class DatabasePipelineEventSink:
         2. Strict data allowlist filtering (anti-leakage).
         3. Exactly one terminal event: duplicate terminal events are silently ignored.
         """
+        if (
+            event_type == DatabaseStreamEventType.STREAM_COMPLETED
+            and self._before_stream_completed is not None
+            and not self._before_stream_completed_ran
+            and not self.is_terminal
+            and not self._is_cancelled
+        ):
+            self._before_stream_completed_ran = True
+            try:
+                await self._before_stream_completed(self)
+            except Exception as hook_err:
+                logger.warning(f"Pre-stream-completion hook failed safely: {hook_err}")
+
+        if event_type == DatabaseStreamEventType.ANSWER_COMPLETED and isinstance(data, dict):
+            self.last_answer_payload = dict(data)
+
         async with self._seq_lock:
             # Check terminal state invariant: exactly one terminal event allowed
             if self._terminal_event is not None:

@@ -20,7 +20,13 @@ import difflib
 import logging
 import math
 import re
+import time
 import uuid
+
+try:
+    import numpy as np
+except Exception:
+    np = None  # type: ignore[assignment]
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from sqlalchemy import select, update, func, and_, or_, text
@@ -189,7 +195,7 @@ def extract_business_terms(
     return terms
 
 
-def _token_overlap_score(query_phrase: str, target_text: str) -> float:
+def _token_overlap_score(query_phrase: str, target_text: str, allow_fuzzy: bool = True) -> float:
     """Normalized lexical token overlap + fuzzy substring score in [0.0, 1.0]."""
     q_low = (query_phrase or "").strip().lower()
     t_low = (target_text or "").strip().lower()
@@ -211,8 +217,17 @@ def _token_overlap_score(query_phrase: str, target_text: str) -> float:
             stem_hits += 1.0
         elif any(tt.startswith(qt) or qt.startswith(tt) for tt in t_toks if len(qt) >= 3 and len(tt) >= 3):
             stem_hits += 0.75
-        else:
-            best_ratio = max((difflib.SequenceMatcher(None, qt, tt).ratio() for tt in t_toks), default=0.0)
+        elif allow_fuzzy and len(qt) >= 3:
+            # Skip SequenceMatcher on obviously dissimilar lengths
+            q_len = len(qt)
+            best_ratio = max(
+                (
+                    difflib.SequenceMatcher(None, qt, tt).ratio()
+                    for tt in t_toks
+                    if len(tt) >= 3 and abs(len(tt) - q_len) <= max(2, q_len // 3)
+                ),
+                default=0.0,
+            )
             if best_ratio >= 0.80:
                 stem_hits += best_ratio * 0.85
 
@@ -222,12 +237,53 @@ def _token_overlap_score(query_phrase: str, target_text: str) -> float:
 
 
 def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    if np is not None:
+        va = np.asarray(a, dtype=np.float32)
+        vb = np.asarray(b, dtype=np.float32)
+        na = float(np.linalg.norm(va))
+        nb = float(np.linalg.norm(vb))
+        if na == 0.0 or nb == 0.0:
+            return 0.0
+        return max(0.0, min(1.0, float(np.dot(va, vb) / (na * nb))))
     dot = sum(x * y for x, y in zip(a, b))
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(y * y for y in b))
     if na == 0.0 or nb == 0.0:
         return 0.0
     return max(0.0, min(1.0, dot / (na * nb)))
+
+
+def _build_normalized_embedding_matrix(
+    rows: List[KBColumnAlias],
+) -> Optional[Tuple[List[tuple[str, str]], Any]]:
+    """Precompute L2-normalized numpy matrix of catalog embeddings for <1ms batch cosine scoring."""
+    if np is None or not rows:
+        return None
+    keys: List[tuple[str, str]] = []
+    vecs: List[Any] = []
+    expected_dim: Optional[int] = None
+    for r in rows:
+        emb = getattr(r, "embedding", None)
+        if emb is None:
+            continue
+        try:
+            arr = np.asarray(emb, dtype=np.float32)
+            if arr.ndim != 1 or arr.size == 0:
+                continue
+            if expected_dim is None:
+                expected_dim = arr.size
+            elif arr.size != expected_dim:
+                continue
+            keys.append((r.table_name.lower(), r.column_name.lower()))
+            vecs.append(arr)
+        except Exception:
+            continue
+    if not vecs:
+        return None
+    mat = np.vstack(vecs)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms = np.where(norms == 0.0, 1.0, norms)
+    return keys, mat / norms
 
 
 class ColumnResolutionService:
@@ -256,12 +312,19 @@ class ColumnResolutionService:
         table_name: Optional[str] = None,
         active_tables: Optional[Set[str]] = None,
         query_embedding: Optional[List[float]] = None,
+        cached_rows: Optional[List[KBColumnAlias]] = None,
+        run_db_fts: bool = True,
+        norm_emb_matrix: Optional[Tuple[List[tuple[str, str]], Any]] = None,
     ) -> List[ColumnMatch]:
         """
         Question-time Step 2: Search column index two ways (pgvector + keyword/trgm/aliases)
         and merge the results.
         """
-        rows = await self._fetch_catalog_rows(kb_id=kb_id, table_name=table_name)
+        rows = (
+            cached_rows
+            if cached_rows is not None
+            else await self._fetch_catalog_rows(kb_id=kb_id, table_name=table_name)
+        )
         if not rows:
             return []
 
@@ -271,7 +334,10 @@ class ColumnResolutionService:
         q_lower = q_clean.lower()
         active_lower = {t.lower().split(".")[-1] for t in (active_tables or set()) if t}
 
-        # Way 1: pgvector cosine similarity query (if rows have embeddings)
+        # Way 1: Vector cosine similarity
+        # When `cached_rows` is already in memory (with embeddings loaded), compute
+        # cosine similarity in-process instead of issuing repeated pgvector SQL queries
+        # (which previously cost ~5-14s per term).
         vec_scores: Dict[tuple[str, str], float] = {}
         has_any_vec = any(getattr(r, "embedding", None) is not None for r in rows)
         if has_any_vec:
@@ -284,40 +350,61 @@ class ColumnResolutionService:
                     q_vec = None
 
             if q_vec is not None:
-                try:
-                    dist_expr = KBColumnAlias.embedding.cosine_distance(q_vec).label("dist")
-                    vec_conds = [
-                        KBColumnAlias.db_knowledgebase_id == kb_id,
-                        KBColumnAlias.embedding.isnot(None),
-                    ]
-                    if table_name:
-                        vec_conds.append(func.lower(KBColumnAlias.table_name) == table_name.lower())
-
-                    vec_stmt = (
-                        select(KBColumnAlias.table_name, KBColumnAlias.column_name, dist_expr)
-                        .where(and_(*vec_conds))
-                        .order_by(dist_expr)
-                        .limit(max(limit * 3, 30))
-                    )
-                    vec_res = await self.db.execute(vec_stmt)
-                    for vr in vec_res.all():
-                        sim = max(0.0, 1.0 - float(vr.dist)) if vr.dist is not None else 0.0
-                        vec_scores[(vr.table_name.lower(), vr.column_name.lower())] = sim
-                except Exception as vec_err:
-                    logger.debug(f"[ColumnResolver] pgvector SQL query fallback to python cosine: {vec_err}")
+                if norm_emb_matrix is not None and np is not None:
+                    keys, mat = norm_emb_matrix
+                    qv = np.asarray(q_vec, dtype=np.float32)
+                    q_norm = float(np.linalg.norm(qv))
+                    if q_norm > 0.0 and qv.size == mat.shape[1]:
+                        sims = np.clip(mat @ (qv / q_norm), 0.0, 1.0)
+                        for key_item, sim_val in zip(keys, sims.tolist()):
+                            vec_scores[key_item] = sim_val
+                elif cached_rows is not None:
                     for r in rows:
                         emb = getattr(r, "embedding", None)
                         if emb is not None:
                             try:
-                                vec_scores[(r.table_name.lower(), r.column_name.lower())] = _cosine_similarity(q_vec, list(emb))
+                                vec_scores[(r.table_name.lower(), r.column_name.lower())] = _cosine_similarity(q_vec, emb)
                             except Exception:
                                 pass
+                else:
+                    try:
+                        dist_expr = KBColumnAlias.embedding.cosine_distance(q_vec).label("dist")
+                        vec_conds = [
+                            KBColumnAlias.db_knowledgebase_id == kb_id,
+                            KBColumnAlias.embedding.isnot(None),
+                        ]
+                        if table_name:
+                            vec_conds.append(func.lower(KBColumnAlias.table_name) == table_name.lower())
+
+                        vec_stmt = (
+                            select(KBColumnAlias.table_name, KBColumnAlias.column_name, dist_expr)
+                            .where(and_(*vec_conds))
+                            .order_by(dist_expr)
+                            .limit(max(limit * 3, 30))
+                        )
+                        async with self.db.begin_nested():
+                            vec_res = await self.db.execute(vec_stmt)
+                            for vr in vec_res.all():
+                                sim = max(0.0, 1.0 - float(vr.dist)) if vr.dist is not None else 0.0
+                                vec_scores[(vr.table_name.lower(), vr.column_name.lower())] = sim
+                    except Exception as vec_err:
+                        logger.warning(
+                            f"[ColumnResolver] pgvector SQL query fallback to python cosine "
+                            f"({type(vec_err).__name__}): {vec_err}"
+                        )
+                        for r in rows:
+                            emb = getattr(r, "embedding", None)
+                            if emb is not None:
+                                try:
+                                    vec_scores[(r.table_name.lower(), r.column_name.lower())] = _cosine_similarity(q_vec, list(emb))
+                                except Exception:
+                                    pass
 
         # Way 2: PostgreSQL FTS (tsvector) + pg_trgm keyword search
         fts_scores: Dict[tuple[str, str], float] = {}
         tokens = [re.sub(r"[^a-zA-Z0-9_]", "", t) for t in q_lower.split()]
         tokens = [t for t in tokens if t and t not in _STOP_WORDS]
-        if tokens:
+        if tokens and run_db_fts:
             try:
                 prefix_expr = " | ".join(f"{t}:*" for t in tokens)
                 ts_q = func.to_tsquery("simple", prefix_expr)
@@ -330,16 +417,19 @@ class ColumnResolutionService:
                 if table_name:
                     fts_conds.append(func.lower(KBColumnAlias.table_name) == table_name.lower())
 
-                fts_res = await self.db.execute(
-                    select(KBColumnAlias.table_name, KBColumnAlias.column_name, rank_expr)
-                    .where(and_(*fts_conds))
-                    .order_by(rank_expr.desc())
-                    .limit(max(limit * 3, 30))
-                )
-                for fr in fts_res.all():
-                    fts_scores[(fr.table_name.lower(), fr.column_name.lower())] = min(1.0, float(fr.rank or 0.0) * 2.0)
+                async with self.db.begin_nested():
+                    fts_res = await self.db.execute(
+                        select(KBColumnAlias.table_name, KBColumnAlias.column_name, rank_expr)
+                        .where(and_(*fts_conds))
+                        .order_by(rank_expr.desc())
+                        .limit(max(limit * 3, 30))
+                    )
+                    for fr in fts_res.all():
+                        fts_scores[(fr.table_name.lower(), fr.column_name.lower())] = min(1.0, float(fr.rank or 0.0) * 2.0)
             except Exception as fts_err:
-                logger.debug(f"[ColumnResolver] FTS SQL search skipped: {fts_err}")
+                logger.warning(
+                    f"[ColumnResolver] FTS SQL search skipped ({type(fts_err).__name__}): {fts_err}"
+                )
 
         # Merge Way 1 (vector) + Way 2 (keyword/FTS/synonyms/exact) + Table Affinity
         matches: List[ColumnMatch] = []
@@ -372,8 +462,8 @@ class ColumnResolutionService:
                 _token_overlap_score(q_lower, col_human),
                 _token_overlap_score(q_lower, b_name) if b_name else 0.0,
                 max((_token_overlap_score(q_lower, a) for a in aliases), default=0.0),
-                (_token_overlap_score(q_lower, combined_meta) * 0.96) if combined_meta else 0.0,
-                (_token_overlap_score(q_lower, desc) * 0.85) if desc else 0.0,
+                (_token_overlap_score(q_lower, combined_meta, allow_fuzzy=False) * 0.96) if combined_meta else 0.0,
+                (_token_overlap_score(q_lower, desc, allow_fuzzy=False) * 0.85) if desc else 0.0,
             ]
             lex_score = max(lex_candidates)
             if lex_score >= 0.45 and not reasons:
@@ -406,10 +496,16 @@ class ColumnResolutionService:
                 merged = min(1.0, merged + 0.01)
 
             # Table context affinity ("Same column name in several tables"):
-            # Prefer tables already selected/mentioned for the question.
+            # Prefer tables already selected/mentioned for the question without
+            # clamping partial matches to 1.0 (which hides real score differences
+            # and breaks exact-match disambiguation bypass).
             in_active_table = bool(active_lower and r.table_name.lower() in active_lower)
+            is_exact_hit = exact_syn_score >= 0.95
             if in_active_table and merged >= 0.22:
-                merged = min(1.0, merged + 0.20)
+                if is_exact_hit:
+                    merged = min(1.0, merged)
+                else:
+                    merged = min(0.94, merged + 0.12)
                 reasons.append("active_table_preference")
             elif active_lower and not in_active_table and merged > 0.80:
                 merged = merged * 0.85
@@ -705,7 +801,14 @@ class ColumnResolutionService:
             await self.db.execute(stmt)
             await self.db.commit()
         except Exception as e:
-            logger.debug(f"[ColumnResolver] Failed to log unmatched term '{clean_term}': {e}")
+            logger.warning(
+                f"[ColumnResolver] Failed to log unmatched term '{clean_term}' ({type(e).__name__}): {e}"
+            )
+            if not getattr(self.db, "is_active", True):
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
 
     async def resolve_question_columns(
         self,
@@ -723,9 +826,14 @@ class ColumnResolutionService:
         2. Search column & metric indexes two ways (vector + keyword) and merge.
         3. Keep top 10-15 columns and their tables + matching metrics + approved joins.
         """
+        _t0 = time.perf_counter()
         catalog_rows = await self._fetch_catalog_rows(kb_id=kb_id)
+        _t_fetch_ms = (time.perf_counter() - _t0) * 1000.0
         if not catalog_rows:
             return ColumnResolutionOutcome(has_catalog=False)
+
+        norm_emb_matrix = _build_normalized_embedding_matrix(catalog_rows)
+        _t_mat_ms = (time.perf_counter() - _t0) * 1000.0 - _t_fetch_ms
 
         active_lower = {t.lower().split(".")[-1] for t in (active_tables or set()) if t}
         ignored = set(known_entity_tokens or set())
@@ -759,30 +867,77 @@ class ColumnResolutionService:
         merged_columns: Dict[tuple[str, str], ColumnMatch] = {}
 
         # Search full question
+        _t_full_start = time.perf_counter()
         full_hits = await self.search_columns_hybrid(
             kb_id=kb_id,
             query_text=question,
             limit=top_k_columns,
             active_tables=active_lower,
             query_embedding=q_emb,
+            cached_rows=catalog_rows,
+            run_db_fts=True,
+            norm_emb_matrix=norm_emb_matrix,
         )
+        _t_full_ms = (time.perf_counter() - _t_full_start) * 1000.0
         for h in full_hits:
             merged_columns[(h.table_name.lower(), h.column_name.lower())] = h
 
-        # Search each extracted business term (cap to 6 most specific terms to keep latency tight)
+        # Batch-embed all uncached extracted terms in a single API request (instead of 6 sequential calls)
+        target_terms = terms[:6]
+        term_embeddings: Dict[str, Optional[List[float]]] = {}
+        has_any_vec = any(getattr(r, "embedding", None) is not None for r in catalog_rows)
+        if has_any_vec and target_terms:
+            from app.core.config import get_settings as _get_settings
+            _settings = _get_settings()
+            _use_bge_prefix = "bge" in getattr(_settings, "model_embedding", "").lower()
+            _cache = getattr(EmbeddingGenerator, "_query_cache", {})
+            uncached_terms: List[str] = []
+            uncached_texts: List[str] = []
+            for t in target_terms:
+                prefixed = (
+                    f"Represent this sentence for searching relevant passages: {t}"
+                    if _use_bge_prefix and not t.startswith("Represent this sentence")
+                    else t
+                )
+                cache_key = prefixed.lower().strip()
+                if cache_key in _cache:
+                    term_embeddings[t] = _cache[cache_key][0]
+                else:
+                    uncached_terms.append(t)
+                    uncached_texts.append(prefixed)
+
+            if uncached_texts:
+                try:
+                    batch_vecs = await EmbeddingGenerator.generate_embeddings_batch(uncached_texts)
+                    for t, txt, vec in zip(uncached_terms, uncached_texts, batch_vecs):
+                        term_embeddings[t] = vec
+                        if isinstance(_cache, dict):
+                            _cache[txt.lower().strip()] = (vec, 0)
+                except Exception as batch_err:
+                    logger.warning(
+                        f"[ColumnResolver] Batch term embedding failed ({type(batch_err).__name__}): {batch_err}"
+                    )
+
+        # Search each extracted business term in-process using cached_rows + batched embeddings + normalized matrix
+        _t_terms_start = time.perf_counter()
         term_hits_map: Dict[str, List[ColumnMatch]] = {}
-        for term in terms[:6]:
+        for term in target_terms:
             hits = await self.search_columns_hybrid(
                 kb_id=kb_id,
                 query_text=term,
                 limit=5,
                 active_tables=active_lower,
+                query_embedding=term_embeddings.get(term),
+                cached_rows=catalog_rows,
+                run_db_fts=False,
+                norm_emb_matrix=norm_emb_matrix,
             )
             term_hits_map[term] = hits
             for h in hits:
                 k = (h.table_name.lower(), h.column_name.lower())
                 if k not in merged_columns or h.score > merged_columns[k].score:
                     merged_columns[k] = h
+        _t_terms_ms = (time.perf_counter() - _t_terms_start) * 1000.0
 
         # Search matching metrics
         metric_hits = await self.search_metrics_hybrid(
@@ -794,21 +949,63 @@ class ColumnResolutionService:
         )
 
         # Case 3: Check for "Two equally good matches" on a single business term
+        _exact_match_reasons = {"exact_column", "exact_business_name", "exact_synonym"}
+        covered_tokens: Set[str] = set()
+        exact_or_resolved_phrase_tokens: Set[str] = set()
+
+        # Pass 1: Apply user-resolved choices and collect tokens covered by
+        # resolved terms or unique exact column matches (so overlapping n-grams
+        # like 'different ticket', 'ticket', 'type' don't re-prompt after
+        # 'ticket type' already uniquely matched or was chosen by the user).
+        for r_term, (chosen_tbl, chosen_col) in resolved_by_term.items():
+            if (chosen_tbl, chosen_col) in merged_columns:
+                merged_columns[(chosen_tbl, chosen_col)].score = 1.0
+                merged_columns[(chosen_tbl, chosen_col)].match_pct = 100
+            r_toks = set(re.findall(r"[a-zA-Z0-9_]+", r_term.lower()))
+            covered_tokens.update(r_toks)
+            if len(r_toks) >= 2:
+                exact_or_resolved_phrase_tokens.update(r_toks)
+
+        for term, hits in term_hits_map.items():
+            if not hits or len(term.split()) > 2:
+                continue
+            top1 = hits[0]
+            top2 = hits[1] if len(hits) >= 2 else None
+            top1_exact = bool(_exact_match_reasons.intersection(top1.match_reasons))
+            top2_exact = bool(top2 and _exact_match_reasons.intersection(top2.match_reasons))
+            if top1_exact and not top2_exact:
+                t_toks = set(re.findall(r"[a-zA-Z0-9_]+", term.lower()))
+                covered_tokens.update(t_toks)
+                if len(t_toks) >= 2:
+                    exact_or_resolved_phrase_tokens.update(t_toks)
+
+        # Pass 2: Prompt only for genuine, uncovered ambiguities
         ambiguous_term_payload: Optional[Dict[str, Any]] = None
         for term, hits in term_hits_map.items():
             if term in resolved_by_term:
-                chosen_tbl, chosen_col = resolved_by_term[term]
-                if (chosen_tbl, chosen_col) in merged_columns:
-                    merged_columns[(chosen_tbl, chosen_col)].score = 1.0
-                    merged_columns[(chosen_tbl, chosen_col)].match_pct = 100
                 continue
 
             # Only prompt for ambiguity on concise 1-2 word business terms (never noisy 3-grams or table-name mentions)
+            term_tokens = set(re.findall(r"[a-zA-Z0-9_]+", term.lower()))
             if len(term.split()) > 2:
+                continue
+
+            # Skip terms already covered by a user-resolved or exact-matched column phrase
+            if term_tokens and term_tokens.issubset(covered_tokens):
+                continue
+            # Skip overlapping 2-word n-grams that borrow a token from a resolved/exact-matched phrase
+            if len(term_tokens) >= 2 and exact_or_resolved_phrase_tokens.intersection(term_tokens):
                 continue
 
             if len(hits) >= 2:
                 top1, top2 = hits[0], hits[1]
+                top1_exact = bool(_exact_match_reasons.intersection(top1.match_reasons))
+                top2_exact = bool(_exact_match_reasons.intersection(top2.match_reasons))
+
+                # If top1 was an exact match (column/business name/synonym) and top2 was not, no ambiguity
+                if top1_exact and not top2_exact:
+                    continue
+
                 # Only prompt if BOTH are strong candidates, nearly tied, and not already identical column in active table
                 if (
                     top1.score >= AMBIGUOUS_SCORE_FLOOR
@@ -819,7 +1016,7 @@ class ColumnResolutionService:
                     # If active_tables already picks top1 over top2, no ambiguity!
                     if active_lower and (top1.table_name.lower() in active_lower) and (top2.table_name.lower() not in active_lower):
                         continue
-                    # If top1 was an exact match (e.g. exact column or exact synonym) and top2 was not, no ambiguity
+                    # Also guard on raw post-merge score gap if exact metadata wasn't set
                     if top1.score >= 0.96 and top2.score < 0.90:
                         continue
 
@@ -852,14 +1049,41 @@ class ColumnResolutionService:
         no_matching_data = False
         no_matching_reason: Optional[str] = None
         if terms and best_overall < MIN_COLUMN_MATCH_THRESHOLD and not active_lower:
-            no_matching_data = True
-            display_terms = ", ".join(f"'{t}'" for t in (unmatched[:3] or terms[:3]))
-            no_matching_reason = (
-                f"Data not available: no columns or metrics in the catalog match {display_terms} "
-                f"above the {int(MIN_COLUMN_MATCH_THRESHOLD * 100)}% confidence threshold."
-            )
-            for ut in (unmatched[:3] or terms[:2]):
-                await self.log_unmatched_term(kb_id=kb_id, term=ut, sample_question=question)
+            # Guard against partial catalogs (e.g. only 1 manual column alias row
+            # exists while canonical_schema has all real table columns).
+            is_partial_catalog = False
+            schema_matches_term = False
+            if canonical_schema and hasattr(canonical_schema, "all_tables"):
+                all_schema_col_names: Set[str] = set()
+                total_schema_cols = 0
+                for t_obj in canonical_schema.all_tables:
+                    t_cols = getattr(t_obj, "columns", None) or {}
+                    total_schema_cols += len(t_cols)
+                    for c_name in t_cols.keys():
+                        all_schema_col_names.add(str(c_name).lower().replace("_", " "))
+                if total_schema_cols > 0 and len(catalog_rows) < int(total_schema_cols * 0.8):
+                    is_partial_catalog = True
+                elif all_schema_col_names:
+                    for term in terms[:6]:
+                        if any(_token_overlap_score(term, cn, allow_fuzzy=False) >= 0.5 for cn in all_schema_col_names):
+                            schema_matches_term = True
+                            break
+
+            if is_partial_catalog or schema_matches_term:
+                logger.info(
+                    f"[ColumnResolver] Bypassing no_matching_data gate "
+                    f"(catalog_rows={len(catalog_rows)}, partial={is_partial_catalog}, "
+                    f"schema_matches_term={schema_matches_term})"
+                )
+            else:
+                no_matching_data = True
+                display_terms = ", ".join(f"'{t}'" for t in (unmatched[:3] or terms[:3]))
+                no_matching_reason = (
+                    f"Data not available: no columns or metrics in the catalog match {display_terms} "
+                    f"above the {int(MIN_COLUMN_MATCH_THRESHOLD * 100)}% confidence threshold."
+                )
+                for ut in (unmatched[:3] or terms[:2]):
+                    await self.log_unmatched_term(kb_id=kb_id, term=ut, sample_question=question)
 
         shortlist_tables = list(dict.fromkeys([c.table_name for c in shortlist]))
         for m in metric_hits:
@@ -870,6 +1094,11 @@ class ColumnResolutionService:
             kb_id=kb_id,
             table_names=set(shortlist_tables) if shortlist_tables else None,
             canonical_schema=canonical_schema,
+        )
+        logger.info(
+            f"[ColumnResolver] Timing: rows={len(catalog_rows)} fetch={_t_fetch_ms:.0f}ms "
+            f"matrix={_t_mat_ms:.0f}ms full={_t_full_ms:.0f}ms terms={_t_terms_ms:.0f}ms "
+            f"total={(time.perf_counter() - _t0) * 1000.0:.0f}ms"
         )
 
         return ColumnResolutionOutcome(
