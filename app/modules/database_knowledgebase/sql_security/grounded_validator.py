@@ -313,6 +313,9 @@ class GroundedSQLValidator:
         Raises ValueError if invalid or unsafe.
         """
         cleaned = sql.strip()
+        # Defensively strip stray leading/trailing markdown code fences
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```+\s*$", "", cleaned).strip()
         if not cleaned:
             raise ValueError("The model returned an empty SQL query.")
 

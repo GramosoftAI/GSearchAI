@@ -66,9 +66,70 @@ class ChartRecommender:
 
     MIN_ROWS_FOR_CHART = 2
     MAX_PIE_CATEGORIES = 7
+    MAX_PIE_SWITCH_CATEGORIES = 12
     LARGE_DIMENSION_THRESHOLD = 12
     DEFAULT_TOP_N = 10
     MAX_SERIES_CARDINALITY = 12
+
+    @staticmethod
+    def _append_unique(target: List[ChartType], candidates: List[ChartType], exclude: Optional[ChartType] = None) -> List[ChartType]:
+        out: List[ChartType] = []
+        seen: Set[ChartType] = {exclude} if exclude is not None else set()
+        for ct in [*target, *candidates]:
+            if ct not in seen:
+                seen.add(ct)
+                out.append(ct)
+        return out
+
+    @classmethod
+    def _select_primary_additive_measure(
+        cls,
+        measures: List[ColumnProfile],
+        normalized: NormalizedResult,
+        *,
+        require_additive: bool = True,
+    ) -> Optional[ColumnProfile]:
+        """Select the best single measure when collapsing multi-measure data (e.g. for PIE/DONUT)."""
+        if not measures:
+            return None
+
+        _priority_tokens = ("total", "revenue", "sales", "amount", "value", "sum", "count", "qty", "quantity")
+        eligible: List[Tuple[int, int, ColumnProfile]] = []
+        for idx, m in enumerate(measures):
+            if require_additive:
+                if m.has_negative or (m.min_value is not None and m.min_value < 0):
+                    continue
+                if cls._is_non_additive_measure(m.name) and not cls._is_explicit_composition_name(m.name):
+                    continue
+                if not cls._measure_sum_positive(m.name, normalized):
+                    continue
+            norm = m.name.strip().lower()
+            tokens = set(re.split(r"[^a-z0-9]+", norm))
+            score = 0
+            for rank, kw in enumerate(_priority_tokens):
+                if kw in tokens or kw in norm:
+                    score = max(score, len(_priority_tokens) - rank)
+                    break
+            eligible.append((score, idx, m))
+
+        if not eligible:
+            return None
+        eligible.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return eligible[0][2]
+
+    @classmethod
+    def _is_pie_switch_eligible(
+        cls,
+        dim: ColumnProfile,
+        measures: List[ColumnProfile],
+        normalized: NormalizedResult,
+    ) -> bool:
+        """Broader manual-switch eligibility for PIE/DONUT (allows multi-measure via primary metric)."""
+        if dim.distinct_count < 2 or dim.distinct_count > cls.MAX_PIE_SWITCH_CATEGORIES:
+            return False
+        if normalized.row_count != dim.distinct_count:
+            return False
+        return cls._select_primary_additive_measure(measures, normalized, require_additive=True) is not None
 
     @staticmethod
     def _format_display_label(column_name: str) -> str:
@@ -459,9 +520,14 @@ class ChartRecommender:
                     )
                 )
 
-                alternatives: List[ChartType] = [ChartType.BAR]
+                alternatives: List[ChartType] = [ChartType.BAR, ChartType.HORIZONTAL_BAR]
                 if not (is_long_format and measure.has_negative):
                     alternatives.append(ChartType.AREA)
+                if not is_long_format and cls._is_pie_switch_eligible(
+                    primary_temporal, [measure], normalized
+                ):
+                    alternatives.extend([ChartType.PIE, ChartType.DONUT])
+                alternatives = cls._append_unique(alternatives, [], exclude=ChartType.LINE)
 
                 reason = (
                     f"Temporal column '{primary_temporal.name}' with long-format series "
@@ -495,9 +561,17 @@ class ChartRecommender:
 
             # Temporal + multiple measures -> MULTI_LINE
             all_non_negative = all(not m.has_negative for m in measures)
-            alternatives = [ChartType.GROUPED_BAR]
+            alternatives: List[ChartType] = [ChartType.GROUPED_BAR]
             if all_non_negative:
                 alternatives.append(ChartType.STACKED_BAR)
+            extra_alts: List[ChartType] = [ChartType.BAR, ChartType.HORIZONTAL_BAR, ChartType.LINE]
+            if cls._select_primary_additive_measure(measures, normalized, require_additive=True) is not None or all_non_negative:
+                extra_alts.append(ChartType.AREA)
+            if cls._is_pie_switch_eligible(primary_temporal, measures, normalized):
+                extra_alts.extend([ChartType.PIE, ChartType.DONUT])
+            if len(measures) >= 2:
+                extra_alts.append(ChartType.SCATTER)
+            alternatives = cls._append_unique(alternatives, extra_alts, exclude=ChartType.MULTI_LINE)
 
             rec = ChartRecommendation(
                 recommended_chart_type=ChartType.MULTI_LINE,
@@ -607,7 +681,10 @@ class ChartRecommender:
                         ChartType.PIE,
                         ChartType.BAR,
                         ChartType.HORIZONTAL_BAR,
+                        ChartType.LINE,
                     ]
+                    if not measure.has_negative:
+                        alternatives.append(ChartType.AREA)
                     reason = (
                         f"Categorical dimension '{primary_dim.name}' ({primary_dim.distinct_count} categories) "
                         f"with non-negative composition measure '{measure.name}' suits a DONUT chart."
@@ -615,9 +692,12 @@ class ChartRecommender:
                     base_conf = 0.88
                 else:
                     primary_type = ChartType.BAR
-                    alternatives = [ChartType.HORIZONTAL_BAR]
-                    if pie_eligible:
+                    alternatives = [ChartType.HORIZONTAL_BAR, ChartType.LINE]
+                    if not measure.has_negative:
+                        alternatives.append(ChartType.AREA)
+                    if pie_eligible or cls._is_pie_switch_eligible(primary_dim, [measure], normalized):
                         alternatives.extend([ChartType.PIE, ChartType.DONUT])
+                    alternatives = cls._append_unique(alternatives, [], exclude=primary_type)
                     if is_large_dim:
                         reason = (
                             f"Large categorical dimension '{primary_dim.name}' ({primary_dim.distinct_count} categories) "
@@ -655,7 +735,15 @@ class ChartRecommender:
 
             # Categorical dimension + multiple measures -> GROUPED_BAR
             all_non_negative = all(not m.has_negative for m in measures)
-            alternatives = [ChartType.STACKED_BAR] if all_non_negative else []
+            alternatives: List[ChartType] = [ChartType.STACKED_BAR] if all_non_negative else []
+            extra_alts: List[ChartType] = [ChartType.MULTI_LINE, ChartType.BAR, ChartType.HORIZONTAL_BAR, ChartType.LINE]
+            if all_non_negative:
+                extra_alts.append(ChartType.AREA)
+            if cls._is_pie_switch_eligible(primary_dim, measures, normalized):
+                extra_alts.extend([ChartType.PIE, ChartType.DONUT])
+            if len(measures) >= 2:
+                extra_alts.append(ChartType.SCATTER)
+            alternatives = cls._append_unique(alternatives, extra_alts, exclude=ChartType.GROUPED_BAR)
 
             rec = ChartRecommendation(
                 recommended_chart_type=ChartType.GROUPED_BAR,

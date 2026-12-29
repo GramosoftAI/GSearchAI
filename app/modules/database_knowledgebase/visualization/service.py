@@ -6,6 +6,7 @@ behind a single fault-isolated entry point for both NEW_DB and Legacy query path
 """
 
 import logging
+import re
 from typing import TYPE_CHECKING, List, Optional, Union
 
 from .adapter import ResultAdapter
@@ -73,6 +74,74 @@ class VisualizationService:
         return 500, "Failed to switch chart visualization."
 
     @staticmethod
+    def detect_requested_chart_type(user_question: str) -> Optional[ChartType]:
+        """Detect an explicitly requested chart type from the user's question."""
+        if not user_question:
+            return None
+        q = user_question.lower()
+        patterns = (
+            (r"\b(donut|doughnut)(\s+chart|\s+graph|\s+plot)?\b", ChartType.DONUT),
+            (r"\bpie(\s+chart|\s+graph|\s+plot)?\b", ChartType.PIE),
+            (r"\bstacked\s+(bar|column)(\s+chart|\s+graph)?\b", ChartType.STACKED_BAR),
+            (r"\b(grouped|clustered)\s+(bar|column)(\s+chart|\s+graph)?\b", ChartType.GROUPED_BAR),
+            (r"\bhorizontal\s+bar(\s+chart|\s+graph)?\b", ChartType.HORIZONTAL_BAR),
+            (r"\b(multi[\s-]?line|multiple\s+line)(\s+chart|\s+graph)?\b", ChartType.MULTI_LINE),
+            (r"\barea\s+(chart|graph|plot)\b", ChartType.AREA),
+            (r"\bscatter(\s+plot|\s+chart|\s+graph)?\b", ChartType.SCATTER),
+            (r"\bline\s+(chart|graph|plot)\b", ChartType.LINE),
+            (r"\b(bar|column)\s+(chart|graph|plot)\b", ChartType.BAR),
+        )
+        for pat, chart_type in patterns:
+            if re.search(pat, q):
+                return chart_type
+        return None
+
+    @staticmethod
+    def _adapt_recommendation_for_chart_type(
+        base_rec,
+        requested_chart_type: ChartType,
+        normalized,
+        profile,
+    ) -> tuple[object, List[str]]:
+        """Adapt recommendation fields when switching to a single-measure or scatter chart."""
+        extra_notes: List[str] = []
+        updates = {"recommended_chart_type": requested_chart_type}
+
+        single_measure_types = (
+            ChartType.PIE,
+            ChartType.DONUT,
+            ChartType.BAR,
+            ChartType.HORIZONTAL_BAR,
+            ChartType.LINE,
+            ChartType.AREA,
+        )
+        measure_profiles = [
+            c for c in profile.columns if c.name in set(base_rec.measure_columns)
+        ]
+
+        if requested_chart_type in single_measure_types and len(base_rec.y_axis_columns) > 1:
+            require_add = requested_chart_type in (ChartType.PIE, ChartType.DONUT)
+            chosen = ChartRecommender._select_primary_additive_measure(
+                measure_profiles,
+                normalized,
+                require_additive=require_add,
+            ) or (measure_profiles[-1] if measure_profiles else None)
+            if chosen is not None:
+                updates["y_axis_columns"] = [chosen.name]
+                updates["series_columns"] = [chosen.name]
+                label = ChartRecommender._format_display_label(chosen.name)
+                extra_notes.append(
+                    f"Showing primary metric '{label}' for {requested_chart_type.value} view."
+                )
+        elif requested_chart_type == ChartType.SCATTER and len(measure_profiles) >= 2:
+            x_m, y_m = measure_profiles[0], measure_profiles[1]
+            updates["x_axis_column"] = x_m.name
+            updates["y_axis_columns"] = [y_m.name]
+            updates["series_columns"] = [y_m.name]
+
+        return base_rec.model_copy(update=updates), extra_notes
+
+    @staticmethod
     def _sanitize_fallback_reason(
         *,
         build_success: bool,
@@ -105,7 +174,38 @@ class VisualizationService:
         try:
             normalized = ResultAdapter.adapt(query_result)
             profile = DataProfiler.profile(normalized)
-            recommendation = ChartRecommender.recommend(normalized, profile)
+            base_recommendation = ChartRecommender.recommend(normalized, profile)
+            recommendation = base_recommendation
+
+            # Promote explicitly requested chart type (e.g. "show pie chart of...") if eligible
+            extra_switch_warnings: List[str] = []
+            requested_from_q = self.detect_requested_chart_type(user_question)
+            if (
+                requested_from_q is not None
+                and recommendation.can_visualize
+                and recommendation.visualization_kind == VisualizationKind.CHART
+                and recommendation.recommended_chart_type is not None
+                and requested_from_q != recommendation.recommended_chart_type
+            ):
+                eligible_types: List[ChartType] = list(
+                    dict.fromkeys(
+                        [recommendation.recommended_chart_type, *recommendation.alternative_chart_types]
+                    )
+                )
+                if requested_from_q in eligible_types:
+                    recommendation, extra_switch_warnings = self._adapt_recommendation_for_chart_type(
+                        recommendation,
+                        requested_from_q,
+                        normalized,
+                        profile,
+                    )
+                    recommendation = recommendation.model_copy(
+                        update={
+                            "alternative_chart_types": [
+                                t for t in eligible_types if t != requested_from_q
+                            ]
+                        }
+                    )
 
             if use_llm:
                 generated_cfg = await self.config_generator.generate(
@@ -148,7 +248,7 @@ class VisualizationService:
             else:
                 status = "unavailable"
 
-            combined_warnings = list(dict.fromkeys(build_result.warnings))
+            combined_warnings = list(dict.fromkeys([*build_result.warnings, *extra_switch_warnings]))
             if not build_result.success:
                 combined_warnings.append(
                     "Chart option generation failed; tabular SQL results remain available."
@@ -169,7 +269,7 @@ class VisualizationService:
                     user_question=user_question,
                     normalized_result=normalized,
                     profile=profile,
-                    recommendation=recommendation,
+                    recommendation=base_recommendation,
                     configuration=generated_cfg.configuration,
                 )
                 if store_warning and store_warning not in combined_warnings:
@@ -257,8 +357,11 @@ class VisualizationService:
 
         # Re-profile & re-validate deterministically without calling SQL or LLM
         profile = DataProfiler.profile(record.normalized_result)
-        switched_rec = base_rec.model_copy(
-            update={"recommended_chart_type": requested_chart_type}
+        switched_rec, extra_notes = self._adapt_recommendation_for_chart_type(
+            base_rec,
+            requested_chart_type,
+            record.normalized_result,
+            profile,
         )
 
         is_pie_or_scatter = requested_chart_type in (
@@ -300,7 +403,7 @@ class VisualizationService:
             kpi_metrics=[],
             primary_kpi_label=None,
             alternatives=remaining_alternatives,
-            warnings=list(dict.fromkeys(build_result.warnings)),
+            warnings=list(dict.fromkeys([*build_result.warnings, *extra_notes])),
             used_fallback=False,
             fallback_reason=None,
             visualization_result_id=record.result_id,

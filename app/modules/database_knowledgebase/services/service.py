@@ -1269,6 +1269,7 @@ class DatabaseKnowledgebaseService:
         execution_strategy: Optional[str] = None,
         session_id: Optional[uuid.UUID] = None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
+        row_limit: Optional[Any] = None,
     ) -> GroundedDatabaseAnswer:
         """
         Streamlined, grounded database knowledgebase pipeline inspired by D:\\DB\\main.
@@ -1294,12 +1295,33 @@ class DatabaseKnowledgebaseService:
         t_syn_ms = 0.0
 
         db_type_str = str(getattr(entity, "database_type", "") or "postgresql").lower()
+        cached_schema_version: Optional[str] = getattr(entity, "schema_version", None)
         is_tsql = any(k in db_type_str for k in ("sqlserver", "mssql", "tsql"))
         effective_dialect = "tsql" if is_tsql else ("mysql" if any(k in db_type_str for k in ("mysql", "mariadb")) else "postgres")
 
+        # Resolve user-requested row limit (default: 50; "ALL" -> no forced LIMIT clause)
+        limit_all = False
+        effective_row_limit: Optional[int] = 50
+        if row_limit is not None:
+            if isinstance(row_limit, str) and row_limit.strip().lower() == "all":
+                limit_all = True
+                effective_row_limit = None
+            else:
+                try:
+                    parsed_rl = int(row_limit)
+                    effective_row_limit = max(1, min(10000, parsed_rl))
+                except (TypeError, ValueError):
+                    effective_row_limit = 50
+
         def _apply_limit_policy(sql_str: str) -> str:
             clean = sql_str.strip().rstrip(";")
-            default_limit = 1 if "count(" in clean.lower() else 50
+            if limit_all:
+                if is_tsql:
+                    clean = re.sub(r"\s+LIMIT\s+\d+\s*$", "", clean, flags=re.IGNORECASE).strip()
+                return clean
+            low_clean = clean.lower()
+            is_scalar_count = "count(" in low_clean and "group by" not in low_clean
+            default_limit = 1 if is_scalar_count else (effective_row_limit or 50)
             if is_tsql:
                 # Strip any rogue LIMIT clause from LLM
                 clean = re.sub(r"\s+LIMIT\s+\d+\s*$", "", clean, flags=re.IGNORECASE).strip()
@@ -1307,7 +1329,7 @@ class DatabaseKnowledgebaseService:
                     clean = re.sub(r"^(\s*SELECT\s+(?:DISTINCT\s+)?)", rf"\1TOP ({default_limit}) ", clean, flags=re.IGNORECASE)
                 return clean
             else:
-                if "LIMIT" not in clean.upper():
+                if not re.search(r"\bLIMIT\s+\d+\b", clean, re.IGNORECASE):
                     return f"{clean.rstrip()} LIMIT {default_limit}"
                 return clean
 
@@ -1353,6 +1375,7 @@ class DatabaseKnowledgebaseService:
                             execution_strategy=None,
                             session_id=session_id,
                             conversation_history=conversation_history,
+                            row_limit=row_limit,
                         )
                         return single_table, sub_ans
                     except Exception as sub_exc:
@@ -1896,15 +1919,20 @@ class DatabaseKnowledgebaseService:
             has_pk_resolved = False
             if resolved_entities:
                 from ..semantic.value_alias_store import ValueAliasStore
+                _uuid_pk_re = re.compile(
+                    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                )
                 for ent in resolved_entities:
                     if not isinstance(ent, dict):
                         continue
+                    _raw_id = str(ent.get("id") or "").strip()
+                    _has_pk_id = bool(_raw_id) and (_raw_id.isdigit() or bool(_uuid_pk_re.match(_raw_id)))
                     is_col_val = (
                         ent.get("type") == "column_value"
                         or (
                             ent.get("column")
                             and (ent.get("value") is not None or ent.get("matched_value") is not None)
-                            and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                            and not _has_pk_id
                         )
                     )
                     if is_col_val:
@@ -2320,6 +2348,7 @@ class DatabaseKnowledgebaseService:
                     for part in re.findall(r"[a-zA-Z0-9_]+", str(ent.get("name") or "").lower()):
                         entity_toks.add(part)
 
+                _t_col_res_start = time.perf_counter()
                 col_outcome = await col_resolver.resolve_question_columns(
                     kb_id=kb_id,
                     question=user_query,
@@ -2329,6 +2358,7 @@ class DatabaseKnowledgebaseService:
                     canonical_schema=canonical_schema,
                     top_k_columns=15,
                 )
+                logger.info(f"[GROUNDED_PIPELINE] ColumnResolution took {(time.perf_counter() - _t_col_res_start) * 1000.0:.0f}ms")
 
                 if col_outcome.has_catalog:
                     if col_outcome.ambiguous_term:
@@ -2361,7 +2391,7 @@ class DatabaseKnowledgebaseService:
                         empty_ev = EvidenceModel(
                             query_id=query_id,
                             database_knowledgebase_id=kb_id,
-                            schema_version=entity.schema_version or "grounded_docs",
+                            schema_version=cached_schema_version or "grounded_docs",
                             columns=[],
                             rows=[],
                             row_count=0,
@@ -2370,7 +2400,7 @@ class DatabaseKnowledgebaseService:
                         no_data_ans = GroundedDatabaseAnswer(
                             query_id=query_id,
                             database_knowledgebase_id=kb_id,
-                            schema_version=entity.schema_version or "grounded_docs",
+                            schema_version=cached_schema_version or "grounded_docs",
                             answer_text=no_data_msg,
                             answer_type=AnswerType.EMPTY,
                             evidence=empty_ev,
@@ -2430,7 +2460,15 @@ class DatabaseKnowledgebaseService:
             except DisambiguationRequiredError:
                 raise
             except Exception as col_res_err:
-                logger.debug(f"[GROUNDED_PIPELINE] Column resolution notice: {col_res_err}")
+                logger.warning(
+                    f"[GROUNDED_PIPELINE] Column resolution failed ({type(col_res_err).__name__}): {col_res_err}",
+                    exc_info=True,
+                )
+                if not getattr(self.db, "is_active", True):
+                    try:
+                        await self.db.rollback()
+                    except Exception:
+                        pass
 
             # Phase 2: Value Resolution (Exact -> Synonym -> Fuzzy -> Vector + Dates/Numbers/Identifiers)
             resolved_value_filters: Optional[List[Dict[str, Any]]] = None
@@ -2439,12 +2477,14 @@ class DatabaseKnowledgebaseService:
             try:
                 from ..resolution import ValueResolutionService
                 val_resolver = ValueResolutionService(db=self.db, tenant_id=tenant_uuid)
+                _t_val_res_start = time.perf_counter()
                 val_outcome = await val_resolver.resolve_question_values(
                     kb_id=kb_id,
                     question=user_query,
                     shortlist_columns=shortlist_columns_dicts,
                     resolved_value_choices=resolved_entities,
                 )
+                logger.info(f"[GROUNDED_PIPELINE] ValueResolution took {(time.perf_counter() - _t_val_res_start) * 1000.0:.0f}ms")
                 if val_outcome.ambiguous_value:
                     amb_v = val_outcome.ambiguous_value
                     val_options = [
@@ -2477,7 +2517,15 @@ class DatabaseKnowledgebaseService:
             except DisambiguationRequiredError:
                 raise
             except Exception as val_err:
-                logger.debug(f"[GROUNDED_PIPELINE] Value resolution notice: {val_err}")
+                logger.warning(
+                    f"[GROUNDED_PIPELINE] Value resolution failed ({type(val_err).__name__}): {val_err}",
+                    exc_info=True,
+                )
+                if not getattr(self.db, "is_active", True):
+                    try:
+                        await self.db.rollback()
+                    except Exception:
+                        pass
 
             # Pre-SQL Column-Scoped Value Resolution (Hybrid ILIKE 3-to-max + pg_trgm + KB Knowledge Cache)
             try:
@@ -2549,6 +2597,7 @@ class DatabaseKnowledgebaseService:
                             })
 
                     try:
+                        _t_pre_vr_start = time.perf_counter()
                         val_outcome = await resolve_column_values_with_disambiguation(
                             kb_id=kb_id,
                             user_query=effective_query,
@@ -2579,6 +2628,7 @@ class DatabaseKnowledgebaseService:
                                 else None
                             ),
                         )
+                        logger.info(f"[GROUNDED_PIPELINE] PreSQLValueResolver took {(time.perf_counter() - _t_pre_vr_start) * 1000.0:.0f}ms")
                     finally:
                         if _probe_conn_holder["conn"] is not None:
                             try:
@@ -2610,7 +2660,15 @@ class DatabaseKnowledgebaseService:
             except DisambiguationRequiredError:
                 raise
             except Exception as _vr_err:
-                logger.debug(f"[VALUE_RESOLVER] Skipped pre-SQL value resolution: {_vr_err}")
+                logger.warning(
+                    f"[VALUE_RESOLVER] Pre-SQL value resolution failed ({type(_vr_err).__name__}): {_vr_err}",
+                    exc_info=True,
+                )
+                if not getattr(self.db, "is_active", True):
+                    try:
+                        await self.db.rollback()
+                    except Exception:
+                        pass
 
             # Reuse enriched query from single-pass slot extraction when available; otherwise fall back cleanly.
             if slot_extraction and slot_extraction.llm_succeeded and slot_extraction.enriched_query:
@@ -2651,6 +2709,8 @@ class DatabaseKnowledgebaseService:
                 resolved_value_filters=resolved_value_filters,
                 resolved_date_ranges=resolved_date_ranges,
                 resolved_numbers=resolved_numbers,
+                row_limit=effective_row_limit,
+                limit_all=limit_all,
             )
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
 
@@ -2703,7 +2763,7 @@ class DatabaseKnowledgebaseService:
                 evidence = EvidenceModel(
                     query_id=query_id,
                     database_knowledgebase_id=kb_id,
-                    schema_version=entity.schema_version or "grounded_docs",
+                    schema_version=cached_schema_version or "grounded_docs",
                     columns=[],
                     rows=[],
                     row_count=0,
@@ -2712,7 +2772,7 @@ class DatabaseKnowledgebaseService:
                 final_answer = GroundedDatabaseAnswer(
                     query_id=query_id,
                     database_knowledgebase_id=kb_id,
-                    schema_version=entity.schema_version or "grounded_docs",
+                    schema_version=cached_schema_version or "grounded_docs",
                     answer_text=safe_explanation,
                     answer_type=AnswerType.NARRATIVE,
                     evidence=evidence,
@@ -2816,6 +2876,8 @@ class DatabaseKnowledgebaseService:
                             retrieved_docs=docs_for_sql,
                             resolved_entities=resolved_dimension_entities,
                             dialect=effective_dialect,
+                            row_limit=effective_row_limit,
+                            limit_all=limit_all,
                         )
                         repaired_cat_sql = GroundedSQLValidator.validate_readonly_sql(
                             repaired_cat_sql,
@@ -2882,7 +2944,9 @@ class DatabaseKnowledgebaseService:
             parsed_ast = SQLASTParser.parse_sql(candidate_sql_clean, dialect=effective_dialect)
             parameterized = SQLParameterizer.parameterize(parsed_ast, dialect=effective_dialect)
 
-            active_schema_version = entity.schema_version or (snapshot.schema_version if snapshot else "grounded_docs")
+            active_schema_version = cached_schema_version or (
+                getattr(snapshot, "schema_version", None) if snapshot else None
+            ) or "grounded_docs"
             cand_sql = ValidatedCandidateSQL(
                 raw_sql=candidate_sql_clean,
                 sanitized_sql=candidate_sql_clean,
@@ -3027,6 +3091,8 @@ class DatabaseKnowledgebaseService:
                                 table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
                                 dialect=effective_dialect,
                                 available_columns=target_column_names if target_column_names else None,
+                                row_limit=effective_row_limit,
+                                limit_all=limit_all,
                             )
                             repair_mode = "grounded_llm_repaired"
                         except Exception as repair_exc:
@@ -3446,6 +3512,7 @@ class DatabaseKnowledgebaseService:
         execution_strategy: Optional[str] = None,
         session_id: Optional[uuid.UUID] = None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
+        row_limit: Optional[Any] = None,
     ) -> GroundedDatabaseAnswer:
         """
         Complete end-to-end database knowledgebase querying pipeline with Phase 3A observability
@@ -3477,6 +3544,7 @@ class DatabaseKnowledgebaseService:
                 execution_strategy=execution_strategy,
                 session_id=session_id,
                 conversation_history=conversation_history,
+                row_limit=row_limit,
             )
 
 

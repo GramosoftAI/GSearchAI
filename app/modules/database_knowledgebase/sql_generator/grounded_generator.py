@@ -55,7 +55,22 @@ class GroundedSQLGenerator:
         clean_d = (dialect or "postgres").lower()
         is_tsql = any(k in clean_d for k in ("sqlserver", "mssql", "tsql"))
         db_name = "Microsoft SQL Server (T-SQL)" if is_tsql else ("MySQL" if any(k in clean_d for k in ("mysql", "mariadb")) else "PostgreSQL")
-        limit_rule = "6. MANDATORY ROW LIMITING: Microsoft SQL Server (T-SQL) does NOT support LIMIT! You MUST use SELECT TOP (50) at the start of the query (e.g. `SELECT TOP (50) col1, col2 ...`), or `SELECT TOP (1)` for single-row aggregates. NEVER use LIMIT." if is_tsql else "6. MANDATORY LIMIT: Always include a LIMIT clause at the end of the query (e.g. `LIMIT 50` for lists, or `LIMIT 1` for single-row aggregates) to ensure safety."
+        limit_all = bool(kwargs.get("limit_all", False))
+        row_limit_val = kwargs.get("row_limit")
+        if row_limit_val is None and not limit_all:
+            row_limit_val = 50
+        if limit_all:
+            limit_rule = (
+                "6. NO FORCED ROW LIMIT: The user requested ALL rows. Do NOT add a TOP (...) clause unless the user's question explicitly asks for a specific number like 'top 5'."
+                if is_tsql
+                else "6. NO FORCED ROW LIMIT: The user requested ALL rows. Do NOT add a LIMIT clause unless the user's question explicitly asks for a specific number like 'top 5'."
+            )
+        else:
+            limit_rule = (
+                f"6. MANDATORY ROW LIMITING: Microsoft SQL Server (T-SQL) does NOT support LIMIT! You MUST use SELECT TOP ({row_limit_val}) at the start of the query (e.g. `SELECT TOP ({row_limit_val}) col1, col2 ...`), or `SELECT TOP (1)` for single-row aggregates without GROUP BY. If the user explicitly asks for a specific number like 'top 5', use that number. NEVER use LIMIT."
+                if is_tsql
+                else f"6. MANDATORY LIMIT: Always include a LIMIT clause at the end of the query (e.g. `LIMIT {row_limit_val}` for lists, or `LIMIT 1` for single-row aggregates without GROUP BY) to ensure safety. If the user explicitly asks for a specific number like 'top 5', use that number."
+            )
         like_op = "LIKE" if is_tsql else "ILIKE"
 
         system_prompt = f"""You generate accurate {db_name} SELECT queries for a database question.
@@ -133,7 +148,7 @@ Rules:
    - NEVER combine the entity noun with the status value into the filter (e.g. NEVER do `WHERE status = 'request pending'` or `WHERE status = 'task open'`).
    - Use the exact identified filter from the Structured Schema-Aware Interpretation (e.g., `WHERE status ILIKE 'pending'`).
 15. MANDATORY CASE-INSENSITIVE STRING MATCHING (USE ILIKE WITH WILDCARDS) & EXACT ALPHANUMERIC CODES:
-   - **RESOLVED COLUMN VALUES OVERRIDE ALL WILDCARD/ABBREVIATION RULES (CRITICAL):** If a "Resolved Column Filter Values" section below provides an exact DB value for a column (e.g. `month -> 'Nov-27'`, `branch_name -> 'ERODE'`), you MUST use that EXACT string literal verbatim (e.g. `WHERE month = 'Nov-27'` or `WHERE month ILIKE 'Nov-27'`). NEVER shorten `'Nov-27'` to `'Nov'` or expand it to `'November'`!
+   - **RESOLVED COLUMN VALUES OVERRIDE ALL WILDCARD/ABBREVIATION RULES (CRITICAL):** If a "Resolved Column Filter Values" section below provides an exact DB value for a column (e.g. `month -> 'Nov-27'`, `branch_name -> 'ERODE'`), you MUST use that EXACT string literal verbatim — never shorten `'Nov-27'` to `'Nov'` or expand it to `'November'`. Always guard against leading/trailing whitespace in the database: use `TRIM(col) ILIKE 'Nov-27'` (or `col ILIKE '%PC LOGIN ISSUE%'` for free-text columns like `subject`, `title`, `description`, `notes`, `remarks`). On SQL Server, use `LTRIM(RTRIM(col)) = 'Nov-27'` or `col LIKE '%PC LOGIN ISSUE%'`.
    - **MIXED ALPHANUMERIC CODES / IDs (CRITICAL):** Whenever a filter value is a mixed alphanumeric code or identifier containing both letters and digits (e.g., `'045AIR'`, `'SKU123'`, `'INV-2026'`, `'EMP007'`), you MUST **preserve the exact original casing** from the user's input (NEVER lowercase `'045AIR'` to `'045air'`) and use exact `=` matching without wildcards (e.g., `WHERE product_code = '045AIR'`).
    - In PostgreSQL, `=` is strictly case-sensitive. For general text/word values (statuses, categories, stages, types, names, financial years) where the database may store lowercase, mixed case, suffixes, or year prefixes (e.g. 'Completed', 'FY 2026', 'capex'), exact `= '...'` or exact `ILIKE 'word'` will fail and return 0 rows!
    - Therefore, ONLY when no exact value was pre-resolved above, for general text/category/status/stage/name/year filters (NOT mixed alphanumeric codes), use `ILIKE` with wildcards (`%<value>%`) to accommodate tense differences (e.g. 'complete' vs 'Completed'), prefix years ('FY 2025-2026' vs '2026'), and whitespace:
@@ -173,15 +188,20 @@ Rules:
         if all_resolved:
             pk_entities = []
             col_value_entities = []
+            _uuid_re = re.compile(
+                r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+            )
             for ent in all_resolved:
                 if not isinstance(ent, dict):
                     continue
+                _raw_id = str(ent.get("id") or "").strip()
+                _has_pk_id = bool(_raw_id) and (_raw_id.isdigit() or bool(_uuid_re.match(_raw_id)))
                 is_col_val = (
                     ent.get("type") == "column_value"
                     or (
                         ent.get("column")
                         and (ent.get("value") is not None or ent.get("matched_value") is not None)
-                        and (not ent.get("id") or not str(ent.get("id")).isdigit())
+                        and not _has_pk_id
                     )
                 )
                 if is_col_val:
@@ -203,10 +223,11 @@ Rules:
 
                 user_content += (
                     "\nCRITICAL ENTITY FILTERING INSTRUCTIONS:\n"
-                    "1. When dimension entities are resolved above (e.g. Table 'projects' ID 95, Table 'types' ID 7, Table 'users' ID 104):\n"
+                    "1. If a resolved entity belongs to the target table itself (e.g. Table 'sftb_ticket' Key `id` -> UUID `'356a8802-...'`), filter DIRECTLY by that table's primary key (`sftb_ticket.id = '356a8802-...'`; quote UUID/string IDs in single quotes). Do NOT add a redundant `subject ILIKE ...` filter that could drop the matched row due to whitespace or formatting differences!\n"
+                    "2. When dimension entities are resolved on a related table (e.g. Table 'projects' ID 95, Table 'types' ID 7, Table 'users' ID 104):\n"
                     "   - Filter using the resolved entity IDs on the fact table foreign key columns (e.g. `work_packages.project_id = 95`, `work_packages.type_id = 7`, `work_packages.author_id = 104`) or join the dimension table on its primary key.\n"
                     "   - DO NOT filter project names or type names inside `work_packages.subject`! The project name belongs to `projects.name` (or `project_id`), NOT the work package title/subject.\n"
-                    "2. When multiple people or entities are mentioned, map each to their respective role and column.\n"
+                    "3. When multiple people or entities are mentioned, map each to their respective role and column.\n"
                 )
 
             if col_value_entities:
@@ -221,7 +242,8 @@ Rules:
                     user_content += f"- Column `{tbl_prefix}{col}` -> EXACT DB value: '{val}'{orig_note}\n"
                 user_content += (
                     "\nCRITICAL RESOLVED COLUMN VALUE INSTRUCTIONS:\n"
-                    "- Use the EXACT verified DB value(s) listed above in your WHERE clause (e.g., `WHERE month ILIKE 'Nov'` or `WHERE month = 'Nov'`).\n"
+                    f"- Use the EXACT verified DB value(s) listed above in your WHERE clause, and ALWAYS tolerate leading/trailing whitespace: use `TRIM(col) {like_op} 'val'` (or `col {like_op} '%val%'` for free-text columns like `subject`, `title`, `description`, `notes`, `remarks`, `action_taken_resolution`).\n"
+                    "- If the exact row's primary key (`id`) was already resolved above in 'Resolved Dimension Entities in Query', prefer filtering by that `id` rather than adding a conflicting text filter on `subject`.\n"
                     "- Do NOT use the misspelled or abbreviated user term (e.g. do NOT filter by 'novmebr' when resolved to 'Nov').\n"
                 )
 
@@ -441,10 +463,14 @@ Rules:
         if sql == "NEED_MORE_SCHEMA":
             raise ValueError("The retrieved schema context is insufficient to answer this question.")
 
-        # Strip markdown fences if any
-        if sql.startswith("```"):
-            sql = re.sub(r"^```(?:sql|postgresql)?\s*", "", sql, flags=re.IGNORECASE)
-            sql = re.sub(r"\s*```$", "", sql).strip()
+        # Strip markdown fences if any (handles missing opening or closing fence)
+        sql = re.sub(
+            r"^```(?:sql|postgresql|postgres|mysql|mariadb|tsql|mssql)?\s*",
+            "",
+            sql.strip(),
+            flags=re.IGNORECASE,
+        )
+        sql = re.sub(r"\s*```+\s*$", "", sql).strip()
 
         available_cols = kwargs.get("available_columns") or [c for d in retrieved_docs for c in d.get("column_names", [])]
         from ..sql_security.grounded_validator import GroundedSQLValidator
@@ -524,7 +550,22 @@ Rules:
         clean_d = (dialect or "postgres").lower()
         is_tsql = any(k in clean_d for k in ("sqlserver", "mssql", "tsql"))
         db_name = "Microsoft SQL Server (T-SQL)" if is_tsql else ("MySQL" if any(k in clean_d for k in ("mysql", "mariadb")) else "PostgreSQL")
-        limit_rule = "7. MANDATORY ROW LIMITING: Microsoft SQL Server (T-SQL) does NOT support LIMIT! You MUST use SELECT TOP (50) at the start of the query (e.g. `SELECT TOP (50) col1, col2 ...`), or `SELECT TOP (1)` for single-row aggregates. NEVER use LIMIT." if is_tsql else "7. Always include LIMIT 50 (or LIMIT 1 for aggregates) at the end."
+        limit_all = bool(kwargs.get("limit_all", False))
+        row_limit_val = kwargs.get("row_limit")
+        if row_limit_val is None and not limit_all:
+            row_limit_val = 50
+        if limit_all:
+            limit_rule = (
+                "7. The user requested ALL rows. Do NOT add a TOP (...) clause unless the user explicitly asks for a specific number like 'top 5'."
+                if is_tsql
+                else "7. The user requested ALL rows. Do NOT add a LIMIT clause unless the user explicitly asks for a specific number like 'top 5'."
+            )
+        else:
+            limit_rule = (
+                f"7. MANDATORY ROW LIMITING: Microsoft SQL Server (T-SQL) does NOT support LIMIT! You MUST use SELECT TOP ({row_limit_val}) at the start of the query (e.g. `SELECT TOP ({row_limit_val}) col1, col2 ...`), or `SELECT TOP (1)` for single-row aggregates without GROUP BY. NEVER use LIMIT."
+                if is_tsql
+                else f"7. Always include LIMIT {row_limit_val} (or LIMIT 1 for single-row aggregates without GROUP BY) at the end."
+            )
         like_op = "LIKE" if is_tsql else "ILIKE"
 
         system_prompt = f"""You are an expert {db_name} database engineer repairing a failed SQL query.

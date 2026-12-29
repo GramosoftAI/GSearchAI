@@ -525,10 +525,22 @@ async def query_database(
     from .disambiguation.exceptions import DisambiguationRequiredError
     
     exec_config = None
-    if payload.timeout_seconds:
+    _max_rows_override = 1000
+    _raw_rl = payload.row_limit
+    if _raw_rl is not None:
+        if isinstance(_raw_rl, str) and _raw_rl.strip().lower() == "all":
+            _max_rows_override = 10000
+        else:
+            try:
+                _rl_int = int(_raw_rl)
+                _max_rows_override = max(1000, min(10000, _rl_int))
+            except (TypeError, ValueError):
+                pass
+    if payload.timeout_seconds or _raw_rl is not None:
         exec_config = ExecutionConfig(
-            statement_timeout_ms=payload.timeout_seconds * 1000,
-            connection_timeout_seconds=payload.timeout_seconds,
+            statement_timeout_ms=(payload.timeout_seconds or 5) * 1000,
+            connection_timeout_seconds=payload.timeout_seconds or 5,
+            max_rows=_max_rows_override,
         )
     request_id = getattr(request.state, "request_id", None) if hasattr(request, "state") else None
     
@@ -556,6 +568,7 @@ async def query_database(
             execution_strategy=payload.execution_strategy,
             session_id=payload.session_id,
             conversation_history=conv_history,
+            row_limit=payload.row_limit,
         )
         return await _attach_visualization(
             answer=answer,
@@ -602,10 +615,22 @@ async def stream_query_database(
         raise TenantMismatchError(detail=f"Database knowledgebase '{id}' not found.")
 
     exec_config = None
-    if payload.timeout_seconds:
+    _max_rows_override = 1000
+    _raw_rl = payload.row_limit
+    if _raw_rl is not None:
+        if isinstance(_raw_rl, str) and _raw_rl.strip().lower() == "all":
+            _max_rows_override = 10000
+        else:
+            try:
+                _rl_int = int(_raw_rl)
+                _max_rows_override = max(1000, min(10000, _rl_int))
+            except (TypeError, ValueError):
+                pass
+    if payload.timeout_seconds or _raw_rl is not None:
         exec_config = ExecutionConfig(
-            statement_timeout_ms=payload.timeout_seconds * 1000,
-            connection_timeout_seconds=payload.timeout_seconds,
+            statement_timeout_ms=(payload.timeout_seconds or 5) * 1000,
+            connection_timeout_seconds=payload.timeout_seconds or 5,
+            max_rows=_max_rows_override,
         )
 
     return StreamingResponse(
@@ -624,6 +649,7 @@ async def stream_query_database(
             include_visualization=payload.include_visualization,
             session_id=payload.session_id,
             conversation_history=payload.conversation_history,
+            row_limit=payload.row_limit,
         ),
 
         media_type="text/event-stream",

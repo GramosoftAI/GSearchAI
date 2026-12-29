@@ -137,6 +137,11 @@ class DatabaseQueryApiRequest(BaseModel):
         alias="includeVisualization",
         description="Optional per-request override to enable/disable chart visualization generation",
     )
+    row_limit: Optional[Any] = Field(
+        default=None,
+        alias="rowLimit",
+        description="Optional row limit override: positive integer (1-10000, default 50) or 'ALL' for all rows (capped at safety max 10000).",
+    )
     session_id: Optional[uuid.UUID] = Field(
         default=None,
         alias="sessionId",

@@ -45,6 +45,7 @@ async def stream_database_query(
     visualization_timeout_seconds: float = 20.0,
     session_id: Optional[uuid.UUID] = None,
     conversation_history: Optional[list] = None,
+    row_limit: Optional[Any] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Asynchronously executes a database query and streams lifecycle events as SSE frames.
@@ -124,6 +125,7 @@ async def stream_database_query(
                 execution_strategy=execution_strategy,
                 session_id=session_id,
                 conversation_history=conversation_history,
+                row_limit=row_limit,
             )
 
         except DisambiguationRequiredError as exc:

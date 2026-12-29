@@ -279,13 +279,15 @@ class ValueResolutionService:
                 q_vec = await EmbeddingGenerator.generate_embedding(lit_clean, is_query=True)
                 if q_vec:
                     dist_expr = KB2EntityValue.embedding.cosine_distance(q_vec).label("dist")
-                    vec_res = await self.db.execute(
-                        select(KB2EntityValue, dist_expr)
-                        .where(and_(*conds, KB2EntityValue.embedding.isnot(None)))
-                        .order_by(dist_expr)
-                        .limit(limit)
-                    )
-                    for vr, dist in vec_res.all():
+                    async with self.db.begin_nested():
+                        vec_res = await self.db.execute(
+                            select(KB2EntityValue, dist_expr)
+                            .where(and_(*conds, KB2EntityValue.embedding.isnot(None)))
+                            .order_by(dist_expr)
+                            .limit(limit)
+                        )
+                        vec_rows = vec_res.all()
+                    for vr, dist in vec_rows:
                         sim = max(0.0, 1.0 - float(dist)) if dist is not None else 0.0
                         if sim >= 0.45:
                             candidates.append(
@@ -302,7 +304,9 @@ class ValueResolutionService:
                                 )
                             )
             except Exception as vec_err:
-                logger.debug(f"[ValueResolver] Vector search skipped: {vec_err}")
+                logger.warning(
+                    f"[ValueResolver] Vector search skipped ({type(vec_err).__name__}): {vec_err}"
+                )
 
         candidates.sort(key=lambda c: c.score, reverse=True)
         # Deduplicate by (table, column, stored_value)
