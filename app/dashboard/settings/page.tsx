@@ -16,6 +16,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { API_BASE_URL, AUTH_COOKIE_KEY } from "@/app/config/config";
 import { getCookie, deleteCookie } from "@/app/config/cookies";
+import PrivacyShieldBadge from "@/app/components/privacy/PrivacyShieldBadge";
 
 const { Title, Text, Paragraph } = Typography;
 
@@ -698,6 +699,22 @@ export default function SettingsPage() {
                     }))}
                     className="custom-switch" 
                   />
+                </div>
+              </div>
+
+              {/* Workspace LLM Privacy Protection */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 py-4 first:pt-0 last:pb-0">
+                <Flex align="start" gap={12} className="w-full">
+                  <LockOutlined className="text-[var(--app-text-soft)] mt-1 text-base shrink-0" />
+                  <Flex vertical gap={2}>
+                    <Text className="text-[var(--app-text)] font-semibold text-sm">LLM Privacy &amp; PII Masking</Text>
+                    <Text className="text-[var(--app-text-soft)] text-xs leading-relaxed">
+                      Workspace-level PII masking and mandatory secret protection status (configured by workspace admins in Global Settings).
+                    </Text>
+                  </Flex>
+                </Flex>
+                <div className="flex justify-end shrink-0 sm:ml-4">
+                  <PrivacyShieldBadge />
                 </div>
               </div>
               

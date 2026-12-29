@@ -17,6 +17,13 @@ import { useStore } from "../../hooks/useStore";
 import type { Agent } from "../../components/ui/type";
 import { getCookie } from "../../config/cookies";
 import { SYSTEM_PROMPT } from "./text";
+import {
+  fetchSimplePrivacyConfig,
+  PRIVACY_PRESET_META,
+  updateSimplePrivacyConfig,
+  type AgentPrivacyPreset,
+} from "../../services/privacyGateway";
+import { toast } from "react-hot-toast";
 
 const { Title, Text } = Typography;
 const { TextArea } = Input;
@@ -174,6 +181,8 @@ export default function BotsPage() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [checkingKb, setCheckingKb] = useState(false);
   const [noKbModalOpen, setNoKbModalOpen] = useState(false);
+  const [managePrivacyPreset, setManagePrivacyPreset] = useState<AgentPrivacyPreset>("inherit");
+  const [createPrivacyPreset, setCreatePrivacyPreset] = useState<AgentPrivacyPreset>("inherit");
 
   const getAgentPersonality = (agentName: string) => {
     const fullAgent = agentresp?.find((x: any) => x.name === agentName);
@@ -259,12 +268,26 @@ export default function BotsPage() {
 
   const handleCreate = async (values: any) => {
     console.log(values)
-    await createAgent({
+    const createRes: any = await createAgent({
       data: {
         personality_id: res2?.data?.personalities?.find((x: any) => x.name === values.personality)?.id,
         ...values
       }
     });
+    const createdAgentId = createRes?.data?.agent?.id || createRes?.agent?.id || createRes?.data?.id || createRes?.id;
+    if (isAdminUser && createdAgentId && createPrivacyPreset !== "inherit") {
+      try {
+        await updateSimplePrivacyConfig({
+          scope: "agent",
+          agent_id: String(createdAgentId),
+          preset: createPrivacyPreset,
+          change_reason: "bot_create_modal",
+        });
+      } catch (err: any) {
+        toast.error(err?.message || "Bot created, but failed to apply privacy override.");
+      }
+    }
+    setCreatePrivacyPreset("inherit");
     await getAgents(undefined, (payload) => {
       const agentsList = payload?.data?.agents ?? [];
       setAgentresponse(agentsList)
@@ -282,6 +305,18 @@ export default function BotsPage() {
       path: `/${selectedAgent.id}`,
       data: values
     });
+    if (isAdminUser) {
+      try {
+        await updateSimplePrivacyConfig({
+          scope: "agent",
+          agent_id: String(selectedAgent.id),
+          preset: managePrivacyPreset,
+          change_reason: "bot_manage_modal",
+        });
+      } catch (err: any) {
+        toast.error(err?.message || "Agent saved, but failed to update privacy override.");
+      }
+    }
     await getAgents(undefined, (payload) => {
       const agentsList = payload?.data?.agents ?? [];
       setAgentresponse(agentsList)
@@ -312,6 +347,12 @@ export default function BotsPage() {
       (x: any) => x.id === agent.id
     ) || agent;
     setSelectedAgent(fullAgent);
+    setManagePrivacyPreset("inherit");
+    if (isAdminUser && fullAgent?.id) {
+      fetchSimplePrivacyConfig(String(fullAgent.id))
+        .then((cfg) => setManagePrivacyPreset(cfg.agent_override || "inherit"))
+        .catch(() => setManagePrivacyPreset("inherit"));
+    }
     manageForm.setFieldsValue({
       name: fullAgent.name || "",
       personality: getAgentPersonality(fullAgent.name) || "Concise",
@@ -409,20 +450,39 @@ export default function BotsPage() {
           </Form.Item>
 
           {isAdminUser && (
-            <Form.Item
-              name="enable_file_attachments"
-              valuePropName="checked"
-              label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">Enable File Attachments (Embedded Agent)</Text>}
-            >
-              <div className="flex items-center justify-between px-4 py-3 rounded-2xl bg-[var(--app-surface-muted)]">
-                <Text className="text-xs text-[var(--app-text-muted)]">
-                  Allow embedded website visitors to attach PDFs and ask questions
+            <>
+              <Form.Item
+                name="enable_file_attachments"
+                valuePropName="checked"
+                label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">Enable File Attachments (Embedded Agent)</Text>}
+              >
+                <div className="flex items-center justify-between px-4 py-3 rounded-2xl bg-[var(--app-surface-muted)]">
+                  <Text className="text-xs text-[var(--app-text-muted)]">
+                    Allow embedded website visitors to attach PDFs and ask questions
+                  </Text>
+                  <Form.Item name="enable_file_attachments" valuePropName="checked" noStyle>
+                    <Switch />
+                  </Form.Item>
+                </div>
+              </Form.Item>
+
+              <Form.Item
+                label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">LLM PII Masking Policy</Text>}
+              >
+                <Select
+                  className="h-12 custom-select"
+                  value={createPrivacyPreset}
+                  onChange={(val) => setCreatePrivacyPreset(val as AgentPrivacyPreset)}
+                  options={(["inherit", "strict", "balanced", "secrets_only"] as AgentPrivacyPreset[]).map((p) => ({
+                    value: p,
+                    label: PRIVACY_PRESET_META[p].label,
+                  }))}
+                />
+                <Text className="text-[11px] text-[var(--app-text-soft)] block mt-1">
+                  Mandatory Secret redaction always remains enabled even if PII masking is off.
                 </Text>
-                <Form.Item name="enable_file_attachments" valuePropName="checked" noStyle>
-                  <Switch />
-                </Form.Item>
-              </div>
-            </Form.Item>
+              </Form.Item>
+            </>
           )}
 
           <Button
@@ -622,20 +682,39 @@ export default function BotsPage() {
           </Form.Item>
 
           {isAdminUser && (
-            <Form.Item
-              name="enable_file_attachments"
-              valuePropName="checked"
-              label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">Enable File Attachments (Embedded Agent)</Text>}
-            >
-              <div className="flex items-center justify-between px-4 py-3 rounded-2xl bg-[var(--app-surface-muted)]">
-                <Text className="text-xs text-[var(--app-text-muted)]">
-                  Allow embedded website visitors to attach PDFs and ask questions
+            <>
+              <Form.Item
+                name="enable_file_attachments"
+                valuePropName="checked"
+                label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">Enable File Attachments (Embedded Agent)</Text>}
+              >
+                <div className="flex items-center justify-between px-4 py-3 rounded-2xl bg-[var(--app-surface-muted)]">
+                  <Text className="text-xs text-[var(--app-text-muted)]">
+                    Allow embedded website visitors to attach PDFs and ask questions
+                  </Text>
+                  <Form.Item name="enable_file_attachments" valuePropName="checked" noStyle>
+                    <Switch />
+                  </Form.Item>
+                </div>
+              </Form.Item>
+
+              <Form.Item
+                label={<Text className="font-black text-[10px] uppercase tracking-widest text-[var(--app-text-soft)]">LLM PII Masking Policy</Text>}
+              >
+                <Select
+                  className="h-12 custom-select"
+                  value={managePrivacyPreset}
+                  onChange={(val) => setManagePrivacyPreset(val as AgentPrivacyPreset)}
+                  options={(["inherit", "strict", "balanced", "secrets_only"] as AgentPrivacyPreset[]).map((p) => ({
+                    value: p,
+                    label: PRIVACY_PRESET_META[p].label,
+                  }))}
+                />
+                <Text className="text-[11px] text-[var(--app-text-soft)] block mt-1">
+                  {PRIVACY_PRESET_META[managePrivacyPreset].description}
                 </Text>
-                <Form.Item name="enable_file_attachments" valuePropName="checked" noStyle>
-                  <Switch />
-                </Form.Item>
-              </div>
-            </Form.Item>
+              </Form.Item>
+            </>
           )}
 
           <Flex gap={16} wrap="wrap" className="mt-8">

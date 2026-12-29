@@ -36,6 +36,7 @@ import type { Agent } from "../../components/ui/type";
 import type { UploadFile } from "antd";
 import { Switch } from "antd";
 import { marked } from "marked";
+import PrivacyShieldBadge from "../../components/privacy/PrivacyShieldBadge";
 
 const { Text, Title } = Typography;
 
@@ -4290,6 +4291,7 @@ export default function ChatPlaygroundPage() {
             </Flex>
 
             <Flex align="center" gap={12} className="shrink-0 select-none">
+              <PrivacyShieldBadge agentId={agent?.id} />
               <Button
                 type="text"
                 size="small"

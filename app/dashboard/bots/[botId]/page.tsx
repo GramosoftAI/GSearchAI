@@ -7,6 +7,7 @@ import { FaRobot } from 'react-icons/fa6'
 import useAxios from '../../../hooks/useAxios'
 import { API_BASE_URL, AUTH_COOKIE_KEY } from '../../../config/config'
 import { getCookie } from '../../../config/cookies'
+import PrivacyShieldBadge from '../../../components/privacy/PrivacyShieldBadge'
 
 const { Title, Text } = Typography
 
@@ -93,6 +94,11 @@ export default function AgentDetailPage() {
                     </Title>
                     <Text style={{ color: '#6b7280', fontSize: 13 }}>View and manage this agent</Text>
                 </div>
+                {id && (
+                    <div style={{ marginLeft: 'auto' }}>
+                        <PrivacyShieldBadge agentId={id} />
+                    </div>
+                )}
             </Flex>
 
             <div style={{ borderBottom: '1px solid #374151' }} />
