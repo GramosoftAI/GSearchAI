@@ -69,7 +69,13 @@ from .sql_generator.repair import ValidatedCandidateSQL
 from .execution import CanonicalQueryResult, ExecutionConfig
 from .answering import GroundedDatabaseAnswer
 from .schemas.connection import DatabaseConnectionConfig, ConnectionTestResult
-from .observability import DatabaseKnowledgebaseMetrics
+from .observability import (
+    DatabaseKnowledgebaseMetrics,
+    dbkb_workflow_trace,
+    sanitize_db_result_summary,
+    sanitize_db_sql_summary,
+)
+from app.core.observability import extract_traceparent, get_langfuse_config
 from .schemas.audit_api import AuditLogFilterParams, AuditLogListResponse
 from .schemas.health import DatabaseKnowledgebaseHealth
 from .exceptions.errors import TenantMismatchError
@@ -266,37 +272,65 @@ async def introspect_database_schema(
         )
 
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_schema_sync")
-    with privacy_request_context(pgw_ctx):
-        from app.core.config import get_settings
-        settings = get_settings()
-        if not getattr(settings, "old_database", False):
-            # NEW FAST GROUNDED ARCHITECTURE (2-3 seconds, Markdown cheat sheets + pgvector)
-            from ..NEW_DB.service import NewDBService, convert_canonical_to_database_schema
-            new_svc = NewDBService(
-                db=db,
-                tenant_id=str(service.tenant_id),
-                user_id=str(service.user_id) if service.user_id is not None else None,
-            )
-            await new_svc.sync_database(kb_id=id)
-
-            snapshot = await service.repo.get_latest_schema_snapshot(id)
-            if snapshot:
-                from .schemas.canonical import DatabaseSchema
-                if isinstance(snapshot.schema_data, dict) and "tables" in snapshot.schema_data and "schemas" not in snapshot.schema_data:
-                    canonical_schema = convert_canonical_to_database_schema(snapshot.schema_data)
-                else:
-                    canonical_schema = DatabaseSchema(**snapshot.schema_data)
-                return DatabaseSchemaResponse(
-                    success=True,
-                    db_knowledgebase_id=id,
-                    schema_version=snapshot.schema_version,
-                    schema_data=canonical_schema,
-                    introspected_at=snapshot.created_at,
-                    semantic_profile_status="ok",
+    with dbkb_workflow_trace(
+        name="database_kb_schema_sync",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"schemas_filter_count": len(schemas or [])},
+    ) as obs:
+        with privacy_request_context(pgw_ctx):
+            from app.core.config import get_settings
+            settings = get_settings()
+            if not getattr(settings, "old_database", False):
+                # NEW FAST GROUNDED ARCHITECTURE (2-3 seconds, Markdown cheat sheets + pgvector)
+                from ..NEW_DB.service import NewDBService, convert_canonical_to_database_schema
+                new_svc = NewDBService(
+                    db=db,
+                    tenant_id=str(service.tenant_id),
+                    user_id=str(service.user_id) if service.user_id is not None else None,
                 )
+                sync_res = await new_svc.sync_database(kb_id=id)
 
-        # OLD 7-STAGE PIPELINE FALLBACK (If OLD_DATABASE=true)
-        return await service.introspect_and_snapshot_schema(kb_id=id, schemas=schemas)
+                snapshot = await service.repo.get_latest_schema_snapshot(id)
+                if snapshot:
+                    from .schemas.canonical import DatabaseSchema
+                    if isinstance(snapshot.schema_data, dict) and "tables" in snapshot.schema_data and "schemas" not in snapshot.schema_data:
+                        canonical_schema = convert_canonical_to_database_schema(snapshot.schema_data)
+                    else:
+                        canonical_schema = DatabaseSchema(**snapshot.schema_data)
+                    obs.set_output(
+                        {
+                            "success": True,
+                            "schema_version": snapshot.schema_version,
+                            "architecture": "new_db",
+                            "table_count": getattr(sync_res, "table_count", None),
+                            "embeddings_indexed": getattr(sync_res, "embeddings_indexed", None),
+                        }
+                    )
+                    return DatabaseSchemaResponse(
+                        success=True,
+                        db_knowledgebase_id=id,
+                        schema_version=snapshot.schema_version,
+                        schema_data=canonical_schema,
+                        introspected_at=snapshot.created_at,
+                        semantic_profile_status="ok",
+                    )
+
+            # OLD 7-STAGE PIPELINE FALLBACK (If OLD_DATABASE=true)
+            res = await service.introspect_and_snapshot_schema(kb_id=id, schemas=schemas)
+            obs.set_output(
+                {
+                    "success": res.success,
+                    "schema_version": res.schema_version,
+                    "architecture": "database_knowledgebase",
+                }
+            )
+            return res
 
 
 @router.get(
@@ -365,15 +399,26 @@ async def retrieve_schema(
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_retrieve_schema")
-    with privacy_request_context(pgw_ctx):
-        return await service.retrieve_schema(
-            kb_id=id,
-            user_query=payload.query,
-            conversation_context=payload.conversation_context,
-            top_k_tables=payload.top_k_tables,
-            top_k_columns_per_table=payload.top_k_columns_per_table,
-            include_relationships=payload.include_relationships,
-        )
+    with dbkb_workflow_trace(
+        name="database_kb_schema_retrieval",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        query=payload.query,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+    ):
+        with privacy_request_context(pgw_ctx):
+            return await service.retrieve_schema(
+                kb_id=id,
+                user_query=payload.query,
+                conversation_context=payload.conversation_context,
+                top_k_tables=payload.top_k_tables,
+                top_k_columns_per_table=payload.top_k_columns_per_table,
+                include_relationships=payload.include_relationships,
+            )
 
 
 @router.post(
@@ -389,13 +434,24 @@ async def plan_query(
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_plan_query")
-    with privacy_request_context(pgw_ctx):
-        return await service.plan_query(
-            kb_id=id,
-            user_query=payload.query,
-            top_k_tables=payload.top_k_tables,
-            top_k_columns_per_table=payload.top_k_columns_per_table,
-        )
+    with dbkb_workflow_trace(
+        name="database_kb_plan_query",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        query=payload.query,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+    ):
+        with privacy_request_context(pgw_ctx):
+            return await service.plan_query(
+                kb_id=id,
+                user_query=payload.query,
+                top_k_tables=payload.top_k_tables,
+                top_k_columns_per_table=payload.top_k_columns_per_table,
+            )
 
 
 @router.post(
@@ -411,14 +467,26 @@ async def generate_sql(
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_generate_sql")
-    with privacy_request_context(pgw_ctx):
-        return await service.generate_candidate_sql(
-            kb_id=id,
-            user_query=payload.query,
-            top_k_tables=payload.top_k_tables,
-            top_k_columns_per_table=payload.top_k_columns_per_table,
-            use_llm=payload.use_llm,
-        )
+    with dbkb_workflow_trace(
+        name="database_kb_generate_sql",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        query=payload.query,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"use_llm": payload.use_llm},
+    ):
+        with privacy_request_context(pgw_ctx):
+            return await service.generate_candidate_sql(
+                kb_id=id,
+                user_query=payload.query,
+                top_k_tables=payload.top_k_tables,
+                top_k_columns_per_table=payload.top_k_columns_per_table,
+                use_llm=payload.use_llm,
+            )
 
 
 @router.post(
@@ -447,113 +515,160 @@ async def query_database(
     settings = get_settings()
 
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_query")
-    if not getattr(settings, "old_database", False):
-        # NEW FAST GROUNDED ARCHITECTURE (DeepSeek + pgvector table_doc + live entity resolution)
-        from ..NEW_DB.service import NewDBService
-        new_svc = NewDBService(
-            db=db,
-            tenant_id=str(service.tenant_id),
-            user_id=str(service.user_id) if service.user_id is not None else None,
-        )
-        with privacy_request_context(pgw_ctx):
-            query_res = await new_svc.query_database(
-                kb_id=id,
-                user_query=payload.query,
-                resolved_entities=payload.resolved_entities,
-                selected_tables=payload.selected_tables,
+    with dbkb_workflow_trace(
+        name="database_kb_query",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        query=payload.query,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={
+            "architecture": "legacy" if getattr(settings, "old_database", False) else "new_db",
+            "use_llm": payload.use_llm,
+            "execution_strategy": payload.execution_strategy,
+        },
+    ) as obs:
+        if not getattr(settings, "old_database", False):
+            # NEW FAST GROUNDED ARCHITECTURE (DeepSeek + pgvector table_doc + live entity resolution)
+            from ..NEW_DB.service import NewDBService
+            new_svc = NewDBService(
+                db=db,
+                tenant_id=str(service.tenant_id),
+                user_id=str(service.user_id) if service.user_id is not None else None,
             )
-        disambig_opts = getattr(query_res, "disambiguation_options", None) or getattr(query_res, "disambig_options", None)
-        if disambig_opts:
-            first_opt = disambig_opts[0] if isinstance(disambig_opts, list) and disambig_opts else {}
-            ent_type = (
-                getattr(query_res, "disambiguation_entity_type", None)
-                or (first_opt.get("type") if isinstance(first_opt, dict) else None)
-                or "user"
+            with privacy_request_context(pgw_ctx):
+                query_res = await new_svc.query_database(
+                    kb_id=id,
+                    user_query=payload.query,
+                    resolved_entities=payload.resolved_entities,
+                    selected_tables=payload.selected_tables,
+                )
+            disambig_opts = getattr(query_res, "disambiguation_options", None) or getattr(query_res, "disambig_options", None)
+            if disambig_opts:
+                first_opt = disambig_opts[0] if isinstance(disambig_opts, list) and disambig_opts else {}
+                ent_type = (
+                    getattr(query_res, "disambiguation_entity_type", None)
+                    or (first_opt.get("type") if isinstance(first_opt, dict) else None)
+                    or "user"
+                )
+                obs.set_output(
+                    sanitize_db_result_summary(
+                        disambiguation_required=True,
+                        disambiguation_entity_type=ent_type,
+                    )
+                )
+                return JSONResponse(
+                    status_code=300,
+                    content={
+                        "type": "DISAMBIGUATION_REQUIRED",
+                        "message": query_res.disambiguation_notice or "Multiple matching candidates found. Please select one:",
+                        "options": disambig_opts,
+                        "entity_type": ent_type,
+                        "matched_term": first_opt.get("matched_term") if isinstance(first_opt, dict) else None,
+                        "disambiguation_context": getattr(query_res, "disambiguation_context", None) or {},
+                    }
+                )
+
+            from .answering.models import GroundedDatabaseAnswer, AnswerType, EvidenceModel, GroundingStatus, VerificationStatus
+            trace_id = str(uuid.uuid4())
+            evidence = EvidenceModel(
+                query_id=trace_id,
+                database_knowledgebase_id=id,
+                schema_version="new_db",
+                columns=query_res.columns,
+                rows=query_res.rows,
+                row_count=query_res.row_count,
+                truncated=query_res.truncated,
+                execution_time_ms=query_res.execution_time_ms,
+            )
+            obs.set_output(
+                {
+                    **sanitize_db_result_summary(
+                        row_count=query_res.row_count,
+                        columns=query_res.columns,
+                        truncated=query_res.truncated,
+                        execution_time_ms=query_res.execution_time_ms,
+                        answer_preview=query_res.answer,
+                    ),
+                    **sanitize_db_sql_summary(getattr(query_res, "generated_sql", None) or getattr(query_res, "sql", "")),
+                }
+            )
+            return GroundedDatabaseAnswer(
+                query_id=trace_id,
+                database_knowledgebase_id=id,
+                schema_version="new_db",
+                answer_text=query_res.answer,
+                answer_type=AnswerType.NARRATIVE,
+                evidence=evidence,
+                source_columns=query_res.columns,
+                row_count=query_res.row_count,
+                truncated=query_res.truncated,
+                grounding_status=GroundingStatus.VERIFIED,
+                verification_status=VerificationStatus.PASSED,
+                rows=query_res.rows,
+                columns=query_res.columns,
+                generation_metadata={
+                    "generated_sql": getattr(query_res, "generated_sql", None) or getattr(query_res, "sql", ""),
+                    "retrieved_tables": getattr(query_res, "retrieved_tables", None) or getattr(query_res, "candidate_tables", []),
+                    "disambiguation_notice": query_res.disambiguation_notice,
+                    "source": "NEW_DB",
+                },
+            )
+
+        exec_config = None
+        if payload.timeout_seconds:
+            exec_config = ExecutionConfig(
+                statement_timeout_ms=payload.timeout_seconds * 1000,
+                connection_timeout_seconds=payload.timeout_seconds,
+            )
+        request_id = getattr(request.state, "request_id", None) if hasattr(request, "state") else None
+
+        try:
+            with privacy_request_context(pgw_ctx):
+                ans = await service.query_database(
+                    kb_id=id,
+                    user_query=payload.query,
+                    top_k_tables=payload.top_k_tables,
+                    top_k_columns_per_table=payload.top_k_columns_per_table,
+                    use_llm=payload.use_llm,
+                    execution_config=exec_config,
+                    request_id=request_id,
+                    resolved_entities=payload.resolved_entities,
+                    selected_tables=payload.selected_tables,
+                    execution_strategy=payload.execution_strategy,
+                )
+                obs.set_output(
+                    sanitize_db_result_summary(
+                        row_count=ans.row_count,
+                        columns=ans.columns,
+                        truncated=ans.truncated,
+                        answer_preview=ans.answer_text,
+                    )
+                )
+                return ans
+        except DisambiguationRequiredError as e:
+            obs.set_output(
+                sanitize_db_result_summary(
+                    disambiguation_required=True,
+                    disambiguation_entity_type=getattr(e, "entity_type", "user"),
+                )
             )
             return JSONResponse(
                 status_code=300,
                 content={
                     "type": "DISAMBIGUATION_REQUIRED",
-                    "message": query_res.disambiguation_notice or "Multiple matching candidates found. Please select one:",
-                    "options": disambig_opts,
-                    "entity_type": ent_type,
-                    "matched_term": first_opt.get("matched_term") if isinstance(first_opt, dict) else None,
-                    "disambiguation_context": getattr(query_res, "disambiguation_context", None) or {},
+                    "message": e.message,
+                    "options": e.options,
+                    "entity_type": getattr(e, "entity_type", "user"),
+                    "candidate_tables": getattr(e, "candidate_tables", []),
+                    "all_tables": getattr(e, "all_tables", []),
+                    "matched_term": getattr(e, "matched_term", None),
+                    "disambiguation_context": getattr(e, "disambiguation_context", {}),
                 }
             )
-
-        from .answering.models import GroundedDatabaseAnswer, AnswerType, EvidenceModel, GroundingStatus, VerificationStatus
-        trace_id = str(uuid.uuid4())
-        evidence = EvidenceModel(
-            query_id=trace_id,
-            database_knowledgebase_id=id,
-            schema_version="new_db",
-            columns=query_res.columns,
-            rows=query_res.rows,
-            row_count=query_res.row_count,
-            truncated=query_res.truncated,
-            execution_time_ms=query_res.execution_time_ms,
-        )
-        return GroundedDatabaseAnswer(
-            query_id=trace_id,
-            database_knowledgebase_id=id,
-            schema_version="new_db",
-            answer_text=query_res.answer,
-            answer_type=AnswerType.NARRATIVE,
-            evidence=evidence,
-            source_columns=query_res.columns,
-            row_count=query_res.row_count,
-            truncated=query_res.truncated,
-            grounding_status=GroundingStatus.VERIFIED,
-            verification_status=VerificationStatus.PASSED,
-            rows=query_res.rows,
-            columns=query_res.columns,
-            generation_metadata={
-                "generated_sql": getattr(query_res, "generated_sql", None) or getattr(query_res, "sql", ""),
-                "retrieved_tables": getattr(query_res, "retrieved_tables", None) or getattr(query_res, "candidate_tables", []),
-                "disambiguation_notice": query_res.disambiguation_notice,
-                "source": "NEW_DB",
-            },
-        )
-    from fastapi.responses import JSONResponse
-    from .disambiguation.exceptions import DisambiguationRequiredError
-    
-    exec_config = None
-    if payload.timeout_seconds:
-        exec_config = ExecutionConfig(
-            statement_timeout_ms=payload.timeout_seconds * 1000,
-            connection_timeout_seconds=payload.timeout_seconds,
-        )
-    request_id = getattr(request.state, "request_id", None) if hasattr(request, "state") else None
-    
-    try:
-        with privacy_request_context(pgw_ctx):
-            return await service.query_database(
-                kb_id=id,
-                user_query=payload.query,
-                top_k_tables=payload.top_k_tables,
-                top_k_columns_per_table=payload.top_k_columns_per_table,
-                use_llm=payload.use_llm,
-                execution_config=exec_config,
-                request_id=request_id,
-                resolved_entities=payload.resolved_entities,
-                selected_tables=payload.selected_tables,
-                execution_strategy=payload.execution_strategy,
-            )
-    except DisambiguationRequiredError as e:
-        return JSONResponse(
-            status_code=300,
-            content={
-                "type": "DISAMBIGUATION_REQUIRED",
-                "message": e.message,
-                "options": e.options,
-                "entity_type": getattr(e, "entity_type", "user"),
-                "candidate_tables": getattr(e, "candidate_tables", []),
-                "all_tables": getattr(e, "all_tables", []),
-                "matched_term": getattr(e, "matched_term", None),
-                "disambiguation_context": getattr(e, "disambiguation_context", {}),
-            }
-        )
 
 
 
@@ -622,13 +737,25 @@ async def suggest_query_rephrasings(
         raise TenantMismatchError(detail=f"Database knowledgebase '{id}' not found.")
 
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_rephrase")
-    with privacy_request_context(pgw_ctx):
-        options = await service.suggest_query_rephrasings(
-            kb_id=id,
-            user_query=payload.query,
-            selected_tables=payload.selected_tables,
-            resolved_entities=payload.resolved_entities,
-        )
+    with dbkb_workflow_trace(
+        name="database_kb_suggest_rephrasings",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        query=payload.query,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"selected_tables": payload.selected_tables or []},
+    ):
+        with privacy_request_context(pgw_ctx):
+            options = await service.suggest_query_rephrasings(
+                kb_id=id,
+                user_query=payload.query,
+                selected_tables=payload.selected_tables,
+                resolved_entities=payload.resolved_entities,
+            )
     return {
         "original_query": payload.query,
         "selected_tables": payload.selected_tables or [],
@@ -1276,42 +1403,65 @@ async def trigger_structured_record_sync(
 ):
     await service.get_database_knowledgebase(kb_id=id)  # Enforces tenant + user ownership
 
-    if not payload.run_inline:
-        from app.worker.queue import get_redis_pool
-        try:
-            pool = await get_redis_pool()
-            job = await pool.enqueue_job(
-                "db_record_sync_job",
-                str(service.tenant_id),
-                str(id),
-                payload.mode,
-                payload.schema_name,
-                payload.table_name,
-            )
-            return {
-                "success": True,
-                "queued": True,
-                "job_id": getattr(job, "job_id", None),
-                "mode": payload.mode,
-            }
-        except Exception as e:
-            logger.warning(f"[DBSync] ARQ enqueue failed ({e}); running inline fallback.")
+    with dbkb_workflow_trace(
+        name="database_kb_record_sync_trigger",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=getattr(getattr(request, "state", None), "request_id", None),
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"mode": payload.mode, "schema_name": payload.schema_name, "table_name": payload.table_name, "run_inline": payload.run_inline},
+    ) as obs:
+        if not payload.run_inline:
+            from app.worker.queue import get_redis_pool
+            try:
+                pool = await get_redis_pool()
+                enqueue_kwargs: Dict[str, Any] = {}
+                try:
+                    if get_langfuse_config().enabled:
+                        tp = obs.get_correlation_headers().get("traceparent")
+                        if tp:
+                            enqueue_kwargs["traceparent"] = tp
+                except Exception:
+                    pass
+                job = await pool.enqueue_job(
+                    "db_record_sync_job",
+                    str(service.tenant_id),
+                    str(id),
+                    payload.mode,
+                    payload.schema_name,
+                    payload.table_name,
+                    **enqueue_kwargs,
+                )
+                obs.set_output({"queued": True, "job_id": getattr(job, "job_id", None), "mode": payload.mode})
+                return {
+                    "success": True,
+                    "queued": True,
+                    "job_id": getattr(job, "job_id", None),
+                    "mode": payload.mode,
+                }
+            except Exception as e:
+                logger.warning(f"[DBSync] ARQ enqueue failed ({e}); running inline fallback.")
 
-    pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_record_sync")
-    from .structured_records.sync_engine import SyncOrchestratorService
-    sync_svc = SyncOrchestratorService(db=db, tenant_id=service.tenant_id)
-    try:
-        with privacy_request_context(pgw_ctx):
-            return await sync_svc.run_sync(
-                kb_id=id,
-                mode=payload.mode,
-                schema_name=payload.schema_name,
-                table_name=payload.table_name,
-            )
-    except RuntimeError as lock_err:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(lock_err))
-    except ValueError as val_err:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
+        pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_record_sync")
+        from .structured_records.sync_engine import SyncOrchestratorService
+        sync_svc = SyncOrchestratorService(db=db, tenant_id=service.tenant_id)
+        try:
+            with privacy_request_context(pgw_ctx):
+                res = await sync_svc.run_sync(
+                    kb_id=id,
+                    mode=payload.mode,
+                    schema_name=payload.schema_name,
+                    table_name=payload.table_name,
+                )
+                obs.set_output({"queued": False, "success": res.get("success", True), "mode": payload.mode, "profiles_synced": len(res.get("results", []))})
+                return res
+        except RuntimeError as lock_err:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(lock_err))
+        except ValueError as val_err:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
 
 
 @router.get(
@@ -1639,12 +1789,23 @@ async def draft_column_mappings(
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_draft_columns")
-    with privacy_request_context(pgw_ctx):
-        return await service.draft_column_mappings(
-            kb_id=id,
-            table_name=payload.table_name,
-            overwrite_verified=payload.overwrite_verified,
-        )
+    with dbkb_workflow_trace(
+        name="database_kb_draft_column_mappings",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"table_name": payload.table_name, "overwrite_verified": payload.overwrite_verified},
+    ):
+        with privacy_request_context(pgw_ctx):
+            return await service.draft_column_mappings(
+                kb_id=id,
+                table_name=payload.table_name,
+                overwrite_verified=payload.overwrite_verified,
+            )
 
 
 @router.post(
@@ -1839,8 +2000,19 @@ async def sync_value_mappings(
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_sync_values")
-    with privacy_request_context(pgw_ctx):
-        return await service.sync_value_index(kb_id=id, table_name=table_name, column_name=column_name)
+    with dbkb_workflow_trace(
+        name="database_kb_sync_value_index",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"table_name": table_name, "column_name": column_name},
+    ):
+        with privacy_request_context(pgw_ctx):
+            return await service.sync_value_index(kb_id=id, table_name=table_name, column_name=column_name)
 
 
 @router.post(
@@ -1854,12 +2026,23 @@ async def draft_value_mappings(
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_draft_values")
-    with privacy_request_context(pgw_ctx):
-        return await service.draft_value_meanings(
-            kb_id=id,
-            table_name=payload.table_name,
-            column_name=payload.column_name,
-        )
+    with dbkb_workflow_trace(
+        name="database_kb_draft_value_meanings",
+        module="database_knowledgebase",
+        entry_point="database_kb_http",
+        tenant_id=service.tenant_id,
+        user_id=service.user_id,
+        kb_id=id,
+        request_id=pgw_ctx.request_id,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"table_name": payload.table_name, "column_name": payload.column_name},
+    ):
+        with privacy_request_context(pgw_ctx):
+            return await service.draft_value_meanings(
+                kb_id=id,
+                table_name=payload.table_name,
+                column_name=payload.column_name,
+            )
 
 
 @router.post(

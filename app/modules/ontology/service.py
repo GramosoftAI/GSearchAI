@@ -4,6 +4,7 @@ import logging
 from typing import List, Dict, Optional
 from ...core.neo4j_repository import Neo4jRepository
 from ...core.embeddings import EmbeddingGenerator
+from ...core.observability import safe_span_update, stage_span
 from . import schemas
 
 logger = logging.getLogger(__name__)
@@ -141,29 +142,37 @@ class OntologyService:
             return exact[0]["name"]
             
         # 2. Try fuzzy match via embedding
-        raw_embedding = await EmbeddingGenerator.generate_embedding(raw_type, privacy_context=privacy_context)
-        if not raw_embedding:
+        with stage_span(
+            "ontology_ground_type",
+            input={"raw_type": raw_type},
+            omit_content=True,
+        ) as ground_sp:
+            raw_embedding = await EmbeddingGenerator.generate_embedding(raw_type, privacy_context=privacy_context)
+            if not raw_embedding:
+                safe_span_update(ground_sp, output={"matched": False})
+                return None
+                
+            query_fuzzy = """
+            MATCH (c:OntologyClass {tenant_id: $tenant_id})
+            WHERE c.embedding IS NOT NULL AND size(c.embedding) > 0
+            WITH c, vector.similarity.cosine(c.embedding, $embedding) as sim
+            WHERE sim > 0.85
+            RETURN c.name as name
+            ORDER BY sim DESC
+            LIMIT 1
+            """
+            
+            fuzzy = await self.neo4j_repo.execute_read(query_fuzzy, {
+                "tenant_id": self.tenant_id, 
+                "embedding": raw_embedding
+            })
+            
+            if fuzzy:
+                safe_span_update(ground_sp, output={"matched": True, "resolved_class": fuzzy[0]["name"]})
+                return fuzzy[0]["name"]
+                
+            safe_span_update(ground_sp, output={"matched": False})
             return None
-            
-        query_fuzzy = """
-        MATCH (c:OntologyClass {tenant_id: $tenant_id})
-        WHERE c.embedding IS NOT NULL AND size(c.embedding) > 0
-        WITH c, vector.similarity.cosine(c.embedding, $embedding) as sim
-        WHERE sim > 0.85
-        RETURN c.name as name
-        ORDER BY sim DESC
-        LIMIT 1
-        """
-        
-        fuzzy = await self.neo4j_repo.execute_read(query_fuzzy, {
-            "tenant_id": self.tenant_id, 
-            "embedding": raw_embedding
-        })
-        
-        if fuzzy:
-            return fuzzy[0]["name"]
-            
-        return None
 
     async def auto_register_schema(self, schema: Dict[str, List[Dict]]) -> None:
         """

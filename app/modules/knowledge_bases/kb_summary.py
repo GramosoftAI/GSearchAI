@@ -6,6 +6,7 @@ from uuid import UUID
 from app.modules.knowledge_bases.models import KnowledgeBase, DocumentChunk, DocumentTableRow
 from app.core.embeddings import EmbeddingGenerator
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+from app.core.observability import safe_span_update, stage_span, workflow_trace
 
 logger = logging.getLogger(__name__)
 
@@ -92,23 +93,54 @@ async def generate_kb_summary_embedding(kb_id: str, db) -> None:
         )
 
         logger.info(f"Generating summary for KB: {kb.name} ({kb.id})")
-        llm = DeepInfraLLMClient()
-        summary = await llm.generate(prompt, temperature=0.0, privacy_context=pgw_ctx)
-        
-        logger.info(f"Generated Summary: {summary.strip()}")
-        
-        # Generate the semantic centroid embedding
-        logger.info(f"Generating embedding for KB summary...")
-        embedding, _ = await EmbeddingGenerator.generate_embedding_with_usage(
-            f"Title: {kb.name}\nSummary: {summary.strip()}",
-            privacy_context=pgw_ctx,
-        )
-        
-        # Save to DB
-        kb.summary_embedding = embedding
-        db.add(kb)
-        await db.commit()
-        logger.info(f"Successfully generated and saved summary_embedding for KB: {kb.name}")
+        async with workflow_trace(
+            name="kb_summary_embedding",
+            module="kb_summary",
+            entry_point="kb_summary",
+            tenant_id=str(kb.tenant_id),
+            user_id=str(kb.user_id) if kb.user_id is not None else "system",
+            agent_id=str(kb.agent_id) if kb.agent_id is not None else "default",
+            session_id=f"kb-summary-{kb.id}",
+            request_id=f"kb-summary-{kb.id}",
+            input={"kb_id": str(kb.id), "excerpt_chars": len(document_text[:4000])},
+            metadata={"kb_id": str(kb.id)},
+            omit_content=True,
+        ) as sum_obs:
+            llm = DeepInfraLLMClient()
+            with stage_span(
+                "kb_summary_llm_generation",
+                input={"excerpt_chars": len(document_text[:4000])},
+                omit_content=True,
+            ):
+                summary = await llm.generate(prompt, temperature=0.0, privacy_context=pgw_ctx)
+            
+            logger.info(f"Generated Summary: {summary.strip()}")
+            
+            # Generate the semantic centroid embedding
+            logger.info(f"Generating embedding for KB summary...")
+            with stage_span(
+                "kb_summary_centroid_embedding",
+                input={"summary_chars": len(summary.strip())},
+                omit_content=True,
+            ):
+                embedding, emb_tokens = await EmbeddingGenerator.generate_embedding_with_usage(
+                    f"Title: {kb.name}\nSummary: {summary.strip()}",
+                    privacy_context=pgw_ctx,
+                )
+            
+            # Save to DB
+            kb.summary_embedding = embedding
+            db.add(kb)
+            await db.commit()
+            sum_obs.set_output(
+                output={
+                    "summary_chars": len(summary.strip()),
+                    "embedding_dim": len(embedding or []),
+                    "embedding_usage_count": emb_tokens,
+                    "usage_unit": "tokens",
+                }
+            )
+            logger.info(f"Successfully generated and saved summary_embedding for KB: {kb.name}")
         
     except Exception as e:
         logger.error(f"Failed to generate summary embedding for KB {kb_id}: {e}", exc_info=True)

@@ -4,6 +4,7 @@ import re
 from typing import List, Dict, Optional
 
 from app.core.config import get_settings
+from app.core.observability import safe_span_update, should_trace_ingestion_chunks, stage_span, workflow_trace
 from app.modules.tripets.prompt import TRIPLET_EXTRACTION_PROMPT
 from app.modules.tripets.models import (
     ExtractedFact,
@@ -94,63 +95,73 @@ class TripletExtractor:
         if not TripletExtractor._init_logged:
             logger.info("Triplet Extraction Engine initialized (LLM-based)")
             TripletExtractor._init_logged = True
-            
-        if await self._is_no_answer_found(chunk_text):
-            logger.info(f"Skipping triplet extraction for chunk {chunk_id[:8]} because it is classified as a not-found answer.")
-            return TripletExtractionResult(chunk_id=chunk_id, triplets=[])
 
-        try:
-            # --- ONTOLOGY GROUNDING INJECTION ---
-            valid_types_str = "PERSON, ORGANIZATION, LOCATION, CONCEPT, EVENT, PRODUCT, TECHNOLOGY, NUMERIC, STRUCTURED_IDENTIFIER"
-            valid_relations_str = ""
-            rules_text = ""
-            if self.tenant_id:
-                from app.modules.ontology.service import OntologyService
-                ont_svc = OntologyService(self.tenant_id)
-                ont_data = await ont_svc.get_ontology()
-                if ont_data.get("classes"):
-                    valid_types_str = ", ".join([c["name"] for c in ont_data["classes"]])
-                if ont_data.get("relations"):
-                    # Avoid duplicate empty objects if no relations
-                    rels = [r["name"] for r in ont_data["relations"] if r.get("name")]
-                    if rels:
-                        valid_relations_str = "\nValid relationship predicates: " + ", ".join(rels)
-                if ont_data.get("rules"):
-                    rules_list = [f"({r['source_class']} -> {r['relation']} -> {r['target_class']})" for r in ont_data["rules"] if r.get("source_class")]
-                    if rules_list:
-                        rules_text = "\nALLOWED RELATIONSHIP RULES (STRICT SCHEMA):\n" + "\n".join(rules_list) + "\nYou MUST ONLY use these exact relationships if they apply."
+        with stage_span(
+            "triplet_extract_chunk",
+            enabled=should_trace_ingestion_chunks(),
+            metadata={"chunk_id": chunk_id[:8], "char_count": len(chunk_text or "")},
+            omit_content=True,
+        ) as chunk_sp:
+            if await self._is_no_answer_found(chunk_text):
+                logger.info(f"Skipping triplet extraction for chunk {chunk_id[:8]} because it is classified as a not-found answer.")
+                safe_span_update(chunk_sp, output={"facts": 0, "skipped": True})
+                return TripletExtractionResult(chunk_id=chunk_id, triplets=[])
 
-            replacement = f"Valid entity types: {valid_types_str}{valid_relations_str}{rules_text}"
-            
-            prompt = TRIPLET_EXTRACTION_PROMPT.replace(
-                "Valid entity types: PERSON, ORGANIZATION, LOCATION, CONCEPT, EVENT, PRODUCT, TECHNOLOGY, NUMERIC, STRUCTURED_IDENTIFIER",
-                replacement
-            ).format(text=chunk_text[:2000])
+            try:
+                # --- ONTOLOGY GROUNDING INJECTION ---
+                valid_types_str = "PERSON, ORGANIZATION, LOCATION, CONCEPT, EVENT, PRODUCT, TECHNOLOGY, NUMERIC, STRUCTURED_IDENTIFIER"
+                valid_relations_str = ""
+                rules_text = ""
+                if self.tenant_id:
+                    from app.modules.ontology.service import OntologyService
+                    ont_svc = OntologyService(self.tenant_id)
+                    ont_data = await ont_svc.get_ontology()
+                    if ont_data.get("classes"):
+                        valid_types_str = ", ".join([c["name"] for c in ont_data["classes"]])
+                    if ont_data.get("relations"):
+                        # Avoid duplicate empty objects if no relations
+                        rels = [r["name"] for r in ont_data["relations"] if r.get("name")]
+                        if rels:
+                            valid_relations_str = "\nValid relationship predicates: " + ", ".join(rels)
+                    if ont_data.get("rules"):
+                        rules_list = [f"({r['source_class']} -> {r['relation']} -> {r['target_class']})" for r in ont_data["rules"] if r.get("source_class")]
+                        if rules_list:
+                            rules_text = "\nALLOWED RELATIONSHIP RULES (STRICT SCHEMA):\n" + "\n".join(rules_list) + "\nYou MUST ONLY use these exact relationships if they apply."
 
-            logger.info(f"Calling LLM for triplet extraction (chunk {chunk_id[:8]}, text length: {len(chunk_text)})")
+                replacement = f"Valid entity types: {valid_types_str}{valid_relations_str}{rules_text}"
+                
+                prompt = TRIPLET_EXTRACTION_PROMPT.replace(
+                    "Valid entity types: PERSON, ORGANIZATION, LOCATION, CONCEPT, EVENT, PRODUCT, TECHNOLOGY, NUMERIC, STRUCTURED_IDENTIFIER",
+                    replacement
+                ).format(text=chunk_text[:2000])
 
-            response_text = await self.llm_client.generate(
-                prompt=prompt,
-                system_prompt="You are a strict extraction system. Return ONLY valid JSON. DO NOT use <think> tags or explanations.",
-                temperature=0.1,
-                max_tokens=1024,
-            )
+                logger.info(f"Calling LLM for triplet extraction (chunk {chunk_id[:8]}, text length: {len(chunk_text)})")
 
-            logger.info("LLM response received (chars=%d)", len(response_text))
+                response_text = await self.llm_client.generate(
+                    prompt=prompt,
+                    system_prompt="You are a strict extraction system. Return ONLY valid JSON. DO NOT use <think> tags or explanations.",
+                    temperature=0.1,
+                    max_tokens=1024,
+                )
 
-            facts = self._parse_triplets(response_text, max_triplets)
+                logger.info("LLM response received (chars=%d)", len(response_text))
 
-            logger.info(
-                f"Extracted {len(facts)} facts from chunk {chunk_id[:8]}"
-            )
-            return TripletExtractionResult(chunk_id=chunk_id, facts=facts)
+                facts = self._parse_triplets(response_text, max_triplets)
 
-        except Exception as e:
-            from app.core.llm.gateway.exceptions import AIGatewayError
-            if isinstance(e, AIGatewayError):
-                raise
-            logger.error("Triplet extraction failed for chunk %s (%s)", chunk_id[:8], type(e).__name__)
-            return TripletExtractionResult(chunk_id=chunk_id, error=type(e).__name__)
+                logger.info(
+                    f"Extracted {len(facts)} facts from chunk {chunk_id[:8]}"
+                )
+                safe_span_update(chunk_sp, output={"facts": len(facts)})
+                return TripletExtractionResult(chunk_id=chunk_id, facts=facts)
+
+            except Exception as e:
+                from app.core.llm.gateway.exceptions import AIGatewayError
+                if isinstance(e, AIGatewayError):
+                    raise
+                if chunk_sp is not None:
+                    chunk_sp.set_error(e)
+                logger.error("Triplet extraction failed for chunk %s (%s)", chunk_id[:8], type(e).__name__)
+                return TripletExtractionResult(chunk_id=chunk_id, error=type(e).__name__)
 
     async def extract_from_chunks_batch(
         self,
@@ -169,42 +180,65 @@ class TripletExtractor:
         
         logger.info(f" Batch extracting triplets from {len(chunks)} chunks in parallel...")
         
-        # --- DYNAMIC SCHEMA DISCOVERY (Ontology-Aware Ingestion) ---
-        if self.tenant_id and chunks:
-            try:
-                from app.core.schema_detector import SchemaDetector
-                from app.modules.ontology.service import OntologyService
-                
-                sample_text = "\n".join([c.get("text", "") for c in chunks[:3]])
-                if sample_text:
-                    detector = SchemaDetector()
-                    schema = await detector.discover_schema(sample_text)
+        async with workflow_trace(
+            name="triplet_extraction_batch",
+            module="triplets",
+            entry_point="triplet_extractor",
+            tenant_id=self.tenant_id or "unknown_tenant",
+            input={"chunk_count": len(chunks)},
+            metadata={"chunk_count": len(chunks)},
+            omit_content=True,
+        ) as batch_obs:
+            # --- DYNAMIC SCHEMA DISCOVERY (Ontology-Aware Ingestion) ---
+            if self.tenant_id and chunks:
+                try:
+                    from app.core.schema_detector import SchemaDetector
+                    from app.modules.ontology.service import OntologyService
                     
-                    if schema.get("classes") or schema.get("relations"):
-                        ont_svc = OntologyService(self.tenant_id)
-                        await ont_svc.auto_register_schema(schema)
-            except Exception as e:
-                logger.warning(f"Dynamic schema detection failed: {e}")
+                    sample_text = "\n".join([c.get("text", "") for c in chunks[:3]])
+                    if sample_text:
+                        detector = SchemaDetector()
+                        schema = await detector.discover_schema(sample_text)
+                        
+                        if schema.get("classes") or schema.get("relations"):
+                            ont_svc = OntologyService(self.tenant_id)
+                            await ont_svc.auto_register_schema(schema)
+                except Exception as e:
+                    logger.warning(f"Dynamic schema detection failed: {e}")
+                    
+            # --- TRIPLET EXTRACTION ---
+            with stage_span(
+                "triplet_extraction_chunks",
+                input={"chunk_count": len(chunks)},
+                metadata={"chunk_count": len(chunks)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as chunks_sp:
+                tasks = [
+                    self.extract_from_chunk(
+                        chunk_id=chunk["chunk_id"],
+                        chunk_text=chunk["text"],
+                    )
+                    for chunk in chunks
+                ]
                 
-        # --- TRIPLET EXTRACTION ---
-        tasks = [
-            self.extract_from_chunk(
-                chunk_id=chunk["chunk_id"],
-                chunk_text=chunk["text"],
+                # Execute all tasks in parallel
+                results = await asyncio.gather(*tasks)
+                
+                total_facts = sum(len(r.facts) for r in results)
+                failed = sum(1 for r in results if not r.success)
+                safe_span_update(
+                    chunks_sp,
+                    output={"chunk_count": len(chunks), "total_facts": total_facts, "failed_chunks": failed},
+                )
+            batch_obs.set_output(
+                output={"chunk_count": len(chunks), "total_facts": total_facts, "failed_chunks": failed},
             )
-            for chunk in chunks
-        ]
-        
-        # Execute all tasks in parallel
-        results = await asyncio.gather(*tasks)
-        
-        total_facts = sum(len(r.facts) for r in results)
-        failed = sum(1 for r in results if not r.success)
-        logger.info(
-            f" Batch extraction complete: {total_facts} facts "
-            f"from {len(chunks)} chunks ({failed} failures)"
-        )
-        return results
+            logger.info(
+                f" Batch extraction complete: {total_facts} facts "
+                f"from {len(chunks)} chunks ({failed} failures)"
+            )
+            return results
 
     def _parse_triplets(
         self,

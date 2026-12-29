@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import select, update
 from app.core.database import AsyncSessionLocal
 from app.core.config import get_settings
+from app.core.observability import workflow_trace
 from app.modules.knowledge_bases.models import KnowledgeBase, DocumentChunk
 
 logger = logging.getLogger(__name__)
@@ -91,7 +92,7 @@ def get_adaptive_threshold(total_chunks: int, default_threshold: float) -> float
     else:
         return 0.10  # Very large KBs: >= 10%
 
-async def generate_kb_noisy_words(kb_id: str, tenant_id: str) -> None:
+async def generate_kb_noisy_words(kb_id: str, tenant_id: str, *, trace_correlation=None) -> None:
     """
     Asynchronously extracts and calculates Document Frequency (DF) based noise scores
     for all chunks belonging to a Knowledge Base, saving the results in the database.
@@ -99,6 +100,24 @@ async def generate_kb_noisy_words(kb_id: str, tenant_id: str) -> None:
     """
     logger.info(f"Starting background dynamic noisy words generation for KB={kb_id}, Tenant={tenant_id}")
     
+    async with workflow_trace(
+        name="kb_noisy_words_generation",
+        module="knowledge_bases",
+        entry_point="background_task",
+        tenant_id=str(tenant_id),
+        session_id=f"ingestion-{kb_id}",
+        correlation=trace_correlation,
+        link_as_child=False,
+        is_background_job=True,
+        detach_from_parent=True,
+        flush_on_exit=True,
+        metadata={"kb_id": str(kb_id)},
+        omit_content=True,
+    ) as obs:
+        await _generate_kb_noisy_words_impl(kb_id, tenant_id, obs)
+
+
+async def _generate_kb_noisy_words_impl(kb_id: str, tenant_id: str, obs) -> None:
     # Establish a fresh database connection session
     async with AsyncSessionLocal() as db:
         try:
@@ -154,6 +173,7 @@ async def generate_kb_noisy_words(kb_id: str, tenant_id: str) -> None:
             top_noisy_words = noisy_words_list[:50]
             
             logger.info(f"Generated {len(top_noisy_words)} noisy words for KB={kb_id}. Top words: {top_noisy_words[:5]}")
+            obs.set_output(output={"total_chunks": total_chunks, "noisy_words_count": len(top_noisy_words)})
             
             # 5. Update the KnowledgeBase record in the database
             update_query = (

@@ -4,6 +4,7 @@ import os
 import time
 import duckdb
 import logging
+from app.modules.rag.graph.nodes._obs import langgraph_node_span, resolve_graph_trace
 from app.modules.rag.graph.state import GraphState
 from app.core.parquet_ingester import ParquetIngester
 from app.modules.rag.schema_utils import get_schema_columns, calculate_schema_overlap_score
@@ -13,6 +14,26 @@ logger = logging.getLogger(__name__)
 _id_index_cache = {}
 
 async def kb_resolution_node(state: GraphState) -> GraphState:
+    with langgraph_node_span(
+        "kb_resolution_node",
+        state,
+        input=state.get("query"),
+        metadata={"kb_count": len(state.get("kb_ids") or [])},
+    ) as span:
+        updates = await _kb_resolution_node_impl(state)
+        if span is not None and isinstance(updates, dict):
+            span.update(
+                metadata={
+                    "doc_kb_count": len(updates.get("doc_kbs") or []),
+                    "excel_kb_count": len(updates.get("excel_kbs") or []),
+                    "db_kb_count": len(updates.get("db_kbs") or []),
+                    "requires_clarification": bool(updates.get("requires_clarification", False)),
+                }
+            )
+        return updates
+
+
+async def _kb_resolution_node_impl(state: GraphState) -> GraphState:
     """
     Handles Access Control & KB Resolution.
     - Evaluates schema-overlap scoring.
@@ -113,7 +134,7 @@ async def kb_resolution_node(state: GraphState) -> GraphState:
             except Exception as probe_err:
                 logger.debug(f"[KB_RESOLVER_PROBE] Chunk probe skipped: {probe_err}")
 
-    ephem_trace = state.get("ephemeral_trace")
+    ephem_trace = resolve_graph_trace(state)
     intent_span = (
         ephem_trace.start_span(
             "query_intent_detection",

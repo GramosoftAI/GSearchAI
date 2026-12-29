@@ -28,6 +28,7 @@ MEMORY WINDOW:
 """
 
 import logging
+from contextlib import nullcontext
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
@@ -39,6 +40,15 @@ from ..rag.service import RAGService
 from ..knowledge_bases.repository import KnowledgeBaseRepository
 from ...core.memory.consolidation import MemoryConsolidator
 from ...core.memory.personalization import PersonalMemoryService
+from ...core.observability import (
+    TraceCorrelationContext,
+    get_active_trace,
+    get_langfuse_config,
+    inject_traceparent,
+    sanitize_error,
+    start_trace,
+    trace_scope,
+)
 
 import httpx
 import os
@@ -93,8 +103,12 @@ async def _fetch_memory_guidance(
     # Fast path: Use previously resolved URL if available
     if _resolved_memory_api_url:
         try:
+            tp_headers = inject_traceparent()
+            post_kwargs = {"json": payload, "timeout": 0.8}
+            if tp_headers:
+                post_kwargs["headers"] = tp_headers
             resp = await client.post(
-                f"{_resolved_memory_api_url}/process-turn", json=payload, timeout=0.8
+                f"{_resolved_memory_api_url}/process-turn", **post_kwargs
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -122,7 +136,11 @@ async def _fetch_memory_guidance(
 
     async def _try_url(url: str):
         try:
-            resp = await client.post(url, json=payload, timeout=0.5)
+            tp_headers = inject_traceparent()
+            post_kwargs = {"json": payload, "timeout": 0.5}
+            if tp_headers:
+                post_kwargs["headers"] = tp_headers
+            resp = await client.post(url, **post_kwargs)
             if resp.status_code == 200:
                 base = url.rsplit("/process-turn", 1)[0]
                 return base, resp.json()
@@ -153,19 +171,53 @@ async def _fetch_memory_guidance(
     return ""
 
 
-async def _save_memory_turn_background(payload: dict):
+async def _save_memory_turn_background(
+    payload: dict,
+    *,
+    parent_correlation: Optional[TraceCorrelationContext] = None,
+    trace_enabled: Optional[bool] = None,
+):
     """Fire-and-forget background task to persist chat turns to Memory API without blocking responses."""
     global _resolved_memory_api_url
-    try:
-        client = await _get_memory_http_client()
-        target_url = (
-            f"{_resolved_memory_api_url}/save-turn"
-            if _resolved_memory_api_url
-            else "http://memory-api:8001/api/v1/memory/save-turn"
-        )
-        await client.post(target_url, json=payload, timeout=2.0)
-    except Exception as e:
-        logger.debug(f"Background save-turn to memory-api note: {e}")
+    cfg = get_langfuse_config()
+    if trace_enabled is False:
+        bg_enabled = False
+    elif trace_enabled is True:
+        bg_enabled = bool(cfg.is_active and cfg.trace_background_jobs)
+    else:
+        bg_enabled = bool(cfg.is_active and cfg.trace_background_jobs)
+
+    bg_trace = start_trace(
+        name="memory_save_turn_background",
+        module="chats",
+        tenant_id=str(payload.get("tenant_id") or "default"),
+        user_id=str(payload.get("user_id") or "system"),
+        agent_id=str(payload.get("agent_id") or "default"),
+        session_id=str(payload.get("session_id") or "default"),
+        entry_point="chats.memory_save_turn_background",
+        tags=["chats", "background", "memory_api"],
+        correlation=parent_correlation,
+        link_as_child=False,
+        enabled_override=bg_enabled,
+        metadata={"has_resolved_url": bool(_resolved_memory_api_url)},
+    )
+    with trace_scope(bg_trace):
+        try:
+            client = await _get_memory_http_client()
+            target_url = (
+                f"{_resolved_memory_api_url}/save-turn"
+                if _resolved_memory_api_url
+                else "http://memory-api:8001/api/v1/memory/save-turn"
+            )
+            tp_headers = inject_traceparent()
+            post_kwargs = {"json": payload, "timeout": 2.0}
+            if tp_headers:
+                post_kwargs["headers"] = tp_headers
+            await client.post(target_url, **post_kwargs)
+            bg_trace.finish(status="success")
+        except Exception as e:
+            bg_trace.finish(status="error", error=sanitize_error(e))
+            logger.debug(f"Background save-turn to memory-api note: {e}")
 
 
 class ChatService:
@@ -344,6 +396,83 @@ class ChatService:
     # ========================================================================
 
     async def send_message(
+        self,
+        agent_id: str,
+        user_id: str,
+        message: str,
+        session_id: Optional[str] = None,
+        top_k: int = 10,
+        max_depth: int = 2,
+        memory_window: int = DEFAULT_MEMORY_WINDOW,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        active = get_active_trace()
+        own_trace = None
+        if active is None:
+            own_trace = start_trace(
+                name="chat_send_message",
+                module="chats",
+                tenant_id=str(self.tenant_id or "default"),
+                user_id=str(user_id or "system"),
+                agent_id=str(agent_id),
+                session_id=str(session_id or "pending"),
+                request_id=request_id,
+                input=message,
+                entry_point="ChatService.send_message",
+                tags=["chats"],
+                metadata={"top_k": top_k, "max_depth": max_depth, "memory_window": memory_window},
+            )
+
+        with (trace_scope(own_trace) if own_trace is not None else nullcontext()):
+            cur_trace = get_active_trace()
+            trace_enabled = cur_trace is not None and not getattr(cur_trace, "is_noop", True)
+            span_cm = (
+                cur_trace.span(
+                    "chat_send_message",
+                    input=message,
+                    metadata={"top_k": top_k, "max_depth": max_depth},
+                )
+                if trace_enabled and own_trace is None
+                else nullcontext()
+            )
+            with span_cm as chat_span:
+                try:
+                    res = await self._send_message_impl(
+                        agent_id=agent_id,
+                        user_id=user_id,
+                        message=message,
+                        session_id=session_id,
+                        top_k=top_k,
+                        max_depth=max_depth,
+                        memory_window=memory_window,
+                        request_id=request_id,
+                    )
+                    out_meta = {
+                        "session_id": res.get("session_id") if isinstance(res, dict) else session_id,
+                        "source_count": len((res.get("sources") or []) if isinstance(res, dict) else []),
+                        "memory_used": bool(res.get("memory_used", False)) if isinstance(res, dict) else False,
+                        "conversation_turns": res.get("conversation_turns", 0) if isinstance(res, dict) else 0,
+                    }
+                    if chat_span is not None:
+                        chat_span.update(
+                            output=res.get("answer") if isinstance(res, dict) else None,
+                            metadata=out_meta,
+                        )
+                    if own_trace is not None:
+                        own_trace.finish(
+                            status="success",
+                            output=res.get("answer") if isinstance(res, dict) else None,
+                            metadata=out_meta,
+                        )
+                    return res
+                except Exception as exc:
+                    if chat_span is not None:
+                        chat_span.set_error(exc)
+                    if own_trace is not None:
+                        own_trace.finish(status="error", error=sanitize_error(exc))
+                    raise
+
+    async def _send_message_impl(
         self,
         agent_id: str,
         user_id: str,
@@ -585,6 +714,11 @@ class ChatService:
         )
 
         # Trigger Standalone Memory API Save-Turn (Non-blocking background task)
+        cur_trace = get_active_trace()
+        bg_trace_allowed = cur_trace is not None and not getattr(cur_trace, "is_noop", True)
+        parent_corr = cur_trace.get_correlation_context() if bg_trace_allowed else None
+        bg_trace_flag = False if (cur_trace is not None and getattr(cur_trace, "is_noop", True)) else None
+
         try:
             payload = {
                 "query": message,
@@ -595,7 +729,13 @@ class ChatService:
                 "tenant_id": self.tenant_id,
                 "metadata": {"source_doc_count": len(sources)}
             }
-            asyncio.create_task(_save_memory_turn_background(payload))
+            asyncio.create_task(
+                _save_memory_turn_background(
+                    payload,
+                    parent_correlation=parent_corr,
+                    trace_enabled=bg_trace_flag,
+                )
+            )
         except Exception as me:
             logger.debug(f"Failed to dispatch background save-turn: {me}")
 
@@ -607,14 +747,18 @@ class ChatService:
 
         if settings.use_triplet_extraction:
             try:
-                import asyncio
                 consolidator = MemoryConsolidator(self.tenant_id)
                 # Run as fire-and-forget background task
                 asyncio.create_task(
                     consolidator.consolidate_interaction(
                         user_message=message,
                         assistant_message=answer,
-                        session_id=session_id
+                        session_id=session_id,
+                        agent_id=agent_id,
+                        user_id=user_id,
+                        request_id=request_id,
+                        parent_correlation=parent_corr,
+                        trace_enabled=bg_trace_flag,
                     )
                 )
                 logger.debug(f" Consolidation task triggered for session {session_id}")
@@ -625,7 +769,12 @@ class ChatService:
                     asyncio.create_task(
                         personal_memory.add_memory(
                             user_id=user_id,
-                            message=message
+                            message=message,
+                            session_id=session_id,
+                            agent_id=agent_id,
+                            request_id=request_id,
+                            parent_correlation=parent_corr,
+                            trace_enabled=bg_trace_flag,
                         )
                     )
                     logger.debug(f" Personal memory task triggered for user {user_id[:8]}")

@@ -8,6 +8,7 @@ import logging
 from typing import Dict, Any, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.observability import safe_span_update, sanitize_source_label, stage_span, workflow_trace
 from app.modules.ontology.service import OntologyService
 from app.core.neo4j_repository import Neo4jRepository
 
@@ -54,69 +55,97 @@ class ExcelIngestionService:
     ) -> Dict[str, Any]:
         """Main entry point for ESDIP Excel/CSV ingestion."""
         logger.info(f" Ingesting structured file '{filename}' for KB {kb_id} under tenant {self.tenant_id} via ESDIP v3")
+        safe_filename = sanitize_source_label(filename) or "spreadsheet"
         
-        context = PipelineContext(
+        async with workflow_trace(
+            name="esdip_excel_ingestion",
+            module="knowledge_base_esdip",
+            entry_point="esdip",
             tenant_id=self.tenant_id,
-            kb_id=kb_id,
-            file_bytes=file_bytes,
-            filename=filename
-        )
-        
-        EventEmitter.emit("PipelineStarted", context)
-        
-        registry = EngineRegistry()
-        # Discovery Layer
-        registry.register(WorkbookDiscoveryEngine())
-        registry.register(TableDetectionEngine())
-        
-        # Normalization Layer
-        registry.register(SheetClassifier())
-        registry.register(HeaderResolver())
-        
-        # Inference Layer
-        registry.register(SchemaEngine())
-        registry.register(BusinessObjectEngine())
-        registry.register(RelationshipEngine())
-        
-        # Governance Layer
-        registry.register(ValidationEngine())
-        registry.register(ConfidenceEvaluator())
-        registry.register(PolicyEngine())
-        registry.register(QuarantineManager())
-        
-        manager = PipelineManager(registry)
-        
-        try:
-            context = manager.execute(context)
-        except Exception as e:
-            logger.error(f"ESDIP Pipeline failed: {e}")
-            EventEmitter.emit("PipelineFailed", context, {"error": str(e)})
-            return {"success": False, "error": f"Failed to parse file: {str(e)}"}
+            session_id=f"ingestion-{kb_id}",
+            input={"kb_id": kb_id, "filename": safe_filename, "byte_count": len(file_bytes)},
+            metadata={"kb_id": kb_id, "filename": safe_filename},
+            omit_content=True,
+        ) as esdip_obs:
+            context = PipelineContext(
+                tenant_id=self.tenant_id,
+                kb_id=kb_id,
+                file_bytes=file_bytes,
+                filename=filename
+            )
             
-        EventEmitter.emit("PipelineProcessingCompleted", context, {"objects_extracted": len(context.business_object_store.get_all())})
-        
-        # Persistence Layer
-        try:
-            pg_writer = PostgresWriter(self.db)
-            neo4j_writer = Neo4jWriter(self.neo4j_repo)
-            coordinator = PersistenceCoordinator(pg_writer, neo4j_writer)
+            EventEmitter.emit("PipelineStarted", context)
             
-            context = await coordinator.run_async(context)
+            registry = EngineRegistry()
+            # Discovery Layer
+            registry.register(WorkbookDiscoveryEngine())
+            registry.register(TableDetectionEngine())
             
-            EventEmitter.emit("PersistenceCompleted", context)
-        except Exception as e:
-            logger.error(f"ESDIP Persistence failed: {e}")
-            EventEmitter.emit("PipelineFailed", context, {"error": f"Persistence Error: {e}"})
-            return {"success": False, "error": f"Persistence failed: {str(e)}"}
+            # Normalization Layer
+            registry.register(SheetClassifier())
+            registry.register(HeaderResolver())
             
-        EventEmitter.emit("PipelineCompleted", context)
-        
-        return {
-            "success": True,
-            "data": {
-                "kb_id": kb_id,
-                "chunks_created": len([o for o in context.business_object_store.get_all() if o.state.value == "PERSISTED"]),
-                "logs": context.logs,
-                "warnings": context.warnings
+            # Inference Layer
+            registry.register(SchemaEngine())
+            registry.register(BusinessObjectEngine())
+            registry.register(RelationshipEngine())
+            
+            # Governance Layer
+            registry.register(ValidationEngine())
+            registry.register(ConfidenceEvaluator())
+            registry.register(PolicyEngine())
+            registry.register(QuarantineManager())
+            
+            manager = PipelineManager(registry)
+            
+            try:
+                with stage_span("esdip_engines_pipeline", input={"filename": safe_filename}, omit_content=True) as eng_sp:
+                    context = manager.execute(context)
+                    safe_span_update(
+                        eng_sp,
+                        output={"objects_extracted": len(context.business_object_store.get_all())},
+                    )
+            except Exception as e:
+                logger.error(f"ESDIP Pipeline failed: {e}")
+                EventEmitter.emit("PipelineFailed", context, {"error": str(e)})
+                esdip_obs.set_error(e)
+                return {"success": False, "error": f"Failed to parse file: {str(e)}"}
+                
+            EventEmitter.emit("PipelineProcessingCompleted", context, {"objects_extracted": len(context.business_object_store.get_all())})
+            
+            # Persistence Layer
+            try:
+                pg_writer = PostgresWriter(self.db)
+                neo4j_writer = Neo4jWriter(self.neo4j_repo)
+                coordinator = PersistenceCoordinator(pg_writer, neo4j_writer)
+                
+                with stage_span(
+                    "esdip_persistence",
+                    input={"objects_extracted": len(context.business_object_store.get_all())},
+                    omit_content=True,
+                    aggregate_gateway=True,
+                ) as pers_sp:
+                    context = await coordinator.run_async(context)
+                    persisted_count = len([o for o in context.business_object_store.get_all() if o.state.value == "PERSISTED"])
+                    safe_span_update(pers_sp, output={"persisted_objects": persisted_count})
+                
+                EventEmitter.emit("PersistenceCompleted", context)
+            except Exception as e:
+                logger.error(f"ESDIP Persistence failed: {e}")
+                EventEmitter.emit("PipelineFailed", context, {"error": f"Persistence Error: {e}"})
+                esdip_obs.set_error(e)
+                return {"success": False, "error": f"Persistence failed: {str(e)}"}
+                
+            EventEmitter.emit("PipelineCompleted", context)
+            persisted = len([o for o in context.business_object_store.get_all() if o.state.value == "PERSISTED"])
+            esdip_obs.set_output(output={"chunks_created": persisted})
+            
+            return {
+                "success": True,
+                "data": {
+                    "kb_id": kb_id,
+                    "chunks_created": persisted,
+                    "logs": context.logs,
+                    "warnings": context.warnings
+                }
             }
-        }

@@ -1,5 +1,15 @@
 import logging
 import time
+from contextlib import nullcontext
+from app.core.observability import (
+    build_usage_and_cost_details,
+    detect_inline_llm_error,
+    reset_active_trace,
+    sanitize_text_for_trace,
+    set_active_trace,
+    trace_scope,
+)
+from app.modules.rag.graph.nodes._obs import langgraph_node_span, resolve_graph_trace
 from app.modules.rag.graph.state import GraphState
 
 logger = logging.getLogger(__name__)
@@ -224,6 +234,25 @@ def resolve_display_name_and_source(raw_source: str, url: str, chunk_id: str = "
 
 
 async def generation_node(state: GraphState) -> dict:
+    with langgraph_node_span(
+        "generation_node",
+        state,
+        input=state.get("query"),
+        metadata={"requires_clarification": bool(state.get("requires_clarification"))},
+    ) as node_span:
+        result = await _generation_node_impl(state)
+        if node_span is not None and isinstance(result, dict):
+            node_span.update(
+                metadata={
+                    "source_count": len(result.get("sources") or []),
+                    "source_origin": result.get("source_origin"),
+                    "answer_char_length": len(result.get("final_answer") or ""),
+                }
+            )
+        return result
+
+
+async def _generation_node_impl(state: GraphState) -> dict:
     """
     Constructs the prompt and executes LLM generation.
     - Includes memory guidance if provided by the memory node.
@@ -411,29 +440,30 @@ async def generation_node(state: GraphState) -> dict:
 
     ephem_trace = state.get("ephemeral_trace")
     ephem_trace_active = ephem_trace is not None and not getattr(ephem_trace, "is_noop", True)
+    active_trace = resolve_graph_trace(state)
+    trace_active = active_trace is not None and not getattr(active_trace, "is_noop", True)
     gen_span = None
     usage_payload = {}
     stream_error = None
-    if ephem_trace_active:
-        from app.modules.instant_pdf.observability.sanitization import sanitize_text_for_trace
-
+    if trace_active:
         model_name = getattr(llm_client, "model_answer", None)
-        gen_span = ephem_trace.start_generation(
-            "llm_answer_generation",
-            model=model_name,
-            model_parameters={
-                "temperature": getattr(llm_client, "temperature", None),
-                "max_tokens": getattr(llm_client, "max_tokens_answer", None),
-                "enable_thinking": False,
-            },
-            input={
-                "query": sanitize_text_for_trace(query, ephem_trace.config, kind="input"),
-                "ephemeral_doc_names": ephemeral_doc_names,
-                "has_ephemeral_context": bool(ephemeral_context_text),
-                "context_char_length": len(context_text),
-                "reranked_kb_chunks": len(reranked_chunks),
-            },
-        )
+        with trace_scope(active_trace):
+            gen_span = active_trace.start_generation(
+                "llm_answer_generation",
+                model=model_name,
+                model_parameters={
+                    "temperature": getattr(llm_client, "temperature", None),
+                    "max_tokens": getattr(llm_client, "max_tokens_answer", None),
+                    "enable_thinking": False,
+                },
+                input={
+                    "query": sanitize_text_for_trace(query, active_trace.config, kind="input"),
+                    "ephemeral_doc_names": ephemeral_doc_names,
+                    "has_ephemeral_context": bool(ephemeral_context_text),
+                    "context_char_length": len(context_text),
+                    "reranked_kb_chunks": len(reranked_chunks),
+                },
+            )
 
     def _on_ephem_usage(u: dict) -> None:
         if isinstance(u, dict):
@@ -460,58 +490,57 @@ async def generation_node(state: GraphState) -> dict:
         "enable_thinking": False,
         "privacy_context": pgw_ctx,
     }
-    if ephem_trace_active:
+    if trace_active:
         stream_kwargs["on_usage_callback"] = _on_ephem_usage
 
     try:
-        async for chunk in llm_client.stream_answer(**stream_kwargs):
-            if not ttft_logged:
-                t_ttft = time.perf_counter()
-                logger.info(f"[TIMING] generation_node TTFT (Time To First Token): {t_ttft - t_start:.3f}s")
-                ttft_logged = True
-            if gen_span is not None and chunk:
-                gen_span.mark_first_token()
+        with (trace_scope(active_trace) if trace_active else nullcontext()):
+            async for chunk in llm_client.stream_answer(**stream_kwargs):
+                if not ttft_logged:
+                    t_ttft = time.perf_counter()
+                    logger.info(f"[TIMING] generation_node TTFT (Time To First Token): {t_ttft - t_start:.3f}s")
+                    ttft_logged = True
+                if gen_span is not None and chunk:
+                    gen_span.mark_first_token()
 
-            full_answer.append(chunk)
-            if stream_queue is not None:
-                await stream_queue.put(chunk)
+                full_answer.append(chunk)
+                if stream_queue is not None:
+                    await stream_queue.put(chunk)
     except Exception as exc:
         stream_error = exc
         if gen_span is not None:
             gen_span.set_error(exc)
-        if ephem_trace_active:
-            ephem_trace.record_stage_error("llm_answer_generation", exc)
+        if trace_active:
+            active_trace.record_stage_error("llm_answer_generation", exc)
         raise
     finally:
         t_end = time.perf_counter()
         logger.info(f"[TIMING] generation_node full stream duration: {t_end - t_start:.3f}s")
         if gen_span is not None:
-            from app.modules.instant_pdf.observability.sanitization import sanitize_text_for_trace
-            from app.modules.instant_pdf.observability.tracing import (
-                build_usage_and_cost_details,
-                detect_inline_llm_error,
-            )
-
             partial_text = "".join(full_answer).strip()
             inline_err = detect_inline_llm_error(partial_text)
-            model_name = getattr(llm_client, "model_answer", None)
-            usage_details, cost_details = build_usage_and_cost_details(
-                usage_payload,
-                model_name=model_name,
-            )
+            model_name = getattr(gen_span, "_resolved_model", None) or getattr(llm_client, "model_answer", None)
             if stream_error is None and inline_err is not None:
                 gen_span.set_error(inline_err, metadata={"inline_stream_error": True})
-                ephem_trace.record_stage_error("llm_answer_generation", inline_err)
+                active_trace.record_stage_error("llm_answer_generation", inline_err)
             elif stream_error is None:
-                gen_span.update(
-                    output=sanitize_text_for_trace(partial_text, ephem_trace.config, kind="output"),
-                    usage_details=usage_details,
-                    cost_details=cost_details,
-                    metadata={
+                update_kwargs = {
+                    "output": sanitize_text_for_trace(partial_text, active_trace.config, kind="output"),
+                    "metadata": {
                         "chunk_count": len(full_answer),
                         "answer_char_length": len(partial_text),
                     },
-                )
+                }
+                if model_name:
+                    update_kwargs["model"] = model_name
+                if not getattr(gen_span, "_usage_recorded", False):
+                    usage_details, cost_details = build_usage_and_cost_details(
+                        usage_payload,
+                        model_name=model_name,
+                    )
+                    update_kwargs["usage_details"] = usage_details
+                    update_kwargs["cost_details"] = cost_details
+                gen_span.update(**update_kwargs)
             gen_span.end()
         # Ensure sentinel is sent to stream_queue even if streaming errors or aborts
         if stream_queue is not None:

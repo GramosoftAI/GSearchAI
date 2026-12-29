@@ -13,6 +13,7 @@ from uuid import UUID
 import asyncio
 import hashlib
 import copy
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from dataclasses import dataclass, asdict
 from urllib.parse import urlparse
@@ -29,6 +30,14 @@ from ...core.database import AsyncSessionLocal
 from ...core.embeddings import EmbeddingGenerator
 from ...core.llm.deepinfra_llm import DeepInfraLLMClient, LLMResponse
 from ...core.billing.utils import is_billing_enabled
+from ...core.observability import (
+    get_active_trace,
+    get_current_trace_correlation,
+    inject_traceparent,
+    sanitize_error,
+    start_trace,
+    trace_scope,
+)
 
 # Analytics Integration
 from ..analytics.repository import AnalyticsRepository
@@ -63,6 +72,13 @@ def clean_source_name(source: str) -> str:
 
     base = os.path.basename(source)
     return f"{base}{suffix}" if base else f"Unknown Source{suffix}"
+
+
+def _rag_svc_span(name: str, *, input: Any = None, metadata: Optional[Dict[str, Any]] = None):
+    trace = get_active_trace()
+    if trace is None:
+        return nullcontext()
+    return trace.span(name, input=input, metadata=metadata)
 
 
 _rag_cache = {}
@@ -733,6 +749,97 @@ class RAGService:
         request_id: Optional[str] = None,
         privacy_context: Optional[Any] = None,
     ):
+        kb_list = [kb_id] if isinstance(kb_id, str) else (kb_id or [])
+        active = get_active_trace()
+        own_trace = None
+        if active is None:
+            own_trace = start_trace(
+                name="rag_stream_answer",
+                module="rag",
+                tenant_id=str(self.tenant_id or "default"),
+                user_id=str(user_id or "system"),
+                agent_id=str(agent_id),
+                session_id=str(session_id or "default"),
+                request_id=request_id,
+                input=query,
+                entry_point="RAGService.stream_rag_answer",
+                tags=["rag", "stream"],
+                metadata={
+                    "kb_count": len(kb_list),
+                    "top_k": top_k,
+                    "max_depth": max_depth,
+                    "skip_search": skip_search,
+                    "has_target_kb": bool(target_kb_id),
+                },
+            )
+        status = "success"
+        err_msg: Optional[str] = None
+        with (trace_scope(own_trace) if own_trace is not None else nullcontext()):
+            cur_trace = get_active_trace()
+            span_cm = (
+                cur_trace.span(
+                    "rag_stream_answer",
+                    input=query,
+                    metadata={
+                        "kb_count": len(kb_list),
+                        "top_k": top_k,
+                        "skip_search": skip_search,
+                    },
+                )
+                if cur_trace is not None and own_trace is None
+                else nullcontext()
+            )
+            with span_cm as st_span:
+                inner = self._stream_rag_answer_impl(
+                    query=query,
+                    agent_id=agent_id,
+                    kb_id=kb_id,
+                    user_id=user_id,
+                    session_id=session_id,
+                    top_k=top_k,
+                    max_depth=max_depth,
+                    on_usage_callback=on_usage_callback,
+                    chat_history=chat_history,
+                    skip_search=skip_search,
+                    memory_task=memory_task,
+                    target_kb_id=target_kb_id,
+                    request_id=request_id,
+                    privacy_context=privacy_context,
+                )
+                try:
+                    async for chunk in inner:
+                        yield chunk
+                except BaseException as exc:
+                    status = "error"
+                    err_msg = sanitize_error(exc)
+                    if st_span is not None:
+                        st_span.set_error(exc)
+                    raise
+                finally:
+                    try:
+                        await inner.aclose()
+                    except Exception:
+                        pass
+                    if own_trace is not None:
+                        own_trace.finish(status=status, error=err_msg)
+
+    async def _stream_rag_answer_impl(
+        self,
+        query: str,
+        agent_id: str,
+        kb_id: str | list[str],
+        user_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        top_k: int = 30,
+        max_depth: int = 2,
+        on_usage_callback: Optional[Callable[[dict], None]] = None,
+        chat_history: Optional[str] = None,
+        skip_search: bool = False,
+        memory_task: Optional['asyncio.Task'] = None,
+        target_kb_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        privacy_context: Optional[Any] = None,
+    ):
         logger.info(f" RAG Service: Streaming answer for agent={agent_id}, kb={kb_id}")
 
         from app.core.llm.deepinfra_runtime import (
@@ -927,6 +1034,8 @@ class RAGService:
                 if time.time() - cache_entry['timestamp'] < _CACHE_TTL_SECONDS:
                     logger.info(f"RAG Cache HIT for query: '{short_query}' (Key: {cache_key})")
                     cache_hit = True
+                    with _rag_svc_span("rag_cache_lookup", metadata={"cache_hit": True}):
+                        pass
                     if cache_entry.get('metadata'):
                         yield json.dumps(cache_entry['metadata'])
                     yield cache_entry['answer']
@@ -951,26 +1060,35 @@ class RAGService:
             # Step 2 Latency Fix: Gather QueryAnalyzer and original Query Embedding concurrently
             # Bind ContextVar strictly around create_task (Python copies context into each child task);
             # token is reset in `finally` before any `await` or `yield`.
-            with privacy_request_context(pgw_ctx):
-                analysis_task = asyncio.create_task(
-                    analyzer.analyze_query(
-                        query,
-                        kb_context=kb_context,
-                        chat_history=chat_history,
-                        tenant_id=self.tenant_id,
-                        user_id=user_id,
-                        session_id=session_id,
+            with _rag_svc_span("query_analysis_and_embed", input=query) as qa_span:
+                with privacy_request_context(pgw_ctx):
+                    analysis_task = asyncio.create_task(
+                        analyzer.analyze_query(
+                            query,
+                            kb_context=kb_context,
+                            chat_history=chat_history,
+                            tenant_id=self.tenant_id,
+                            user_id=user_id,
+                            session_id=session_id,
+                        )
                     )
-                )
-                embed_task = asyncio.create_task(
-                    EmbeddingGenerator.generate_embedding_with_usage(
-                        query,
-                        is_query=True,
-                        privacy_context=pgw_ctx,
+                    embed_task = asyncio.create_task(
+                        EmbeddingGenerator.generate_embedding_with_usage(
+                            query,
+                            is_query=True,
+                            privacy_context=pgw_ctx,
+                        )
                     )
-                )
 
-            analysis, embed_res = await asyncio.gather(analysis_task, embed_task)
+                analysis, embed_res = await asyncio.gather(analysis_task, embed_task)
+                if qa_span is not None:
+                    qa_span.update(
+                        metadata={
+                            "intent": getattr(getattr(analysis, "intent", None), "name", None),
+                            "is_tabular": getattr(analysis, "is_tabular", None),
+                            "heuristic_fallback_used": getattr(analysis, "heuristic_fallback_used", False),
+                        }
+                    )
             analyzer_latency = time.time() - analyzer_start
             logger.info(f"[TRACE_E2E] [EXIT] QueryAnalyzer + Embed (Concurrent) - Output: {getattr(analysis, 'intent', 'Unknown')} - Latency: {analyzer_latency:.2f}s")
             logger.info(f"TELEMETRY: QueryAnalyzer + Embed completed in {analyzer_latency:.2f}s")
@@ -1936,58 +2054,83 @@ class RAGService:
                 if on_usage_callback:
                     on_usage_callback(usage_dict)
     
-            async for chunk in self.llm_client.stream_answer(
-                query,
-                formatted_context,
-                agent_persona=agent_persona,
-                enable_thinking=False,
-                on_usage_callback=handle_usage,
-                privacy_context=pgw_ctx,
-            ):
-                full_answer.append(chunk)
-                yield chunk
-                
-            complete_answer = "".join(full_answer).strip()
-            import hashlib
-            ans_sha = hashlib.sha256((complete_answer or "").encode("utf-8")).hexdigest()[:12]
-            logger.info("[RAG_STREAM_COMPLETE] Generated Answer: len=%d sha256=%s", len(complete_answer or ""), ans_sha)
-            if not complete_answer:
-                fallback_msg = "I'm sorry, but I don't have that specific information in my current knowledge base. Please try a related query or provide additional context."
-                logger.info(f"[RAG_STREAM] LLM returned empty string. Yielding fallback message.")
-                full_answer.append(fallback_msg)
-                yield fallback_msg
-                
-            if not chat_history and full_answer:
-                joined_answer = "".join(full_answer)
-                if _is_not_found_answer(joined_answer):
-                    logger.info(f"[RAG_CACHE] Skipping cache write — answer is a 'not found' response (Key: {cache_key})")
-                else:
-                    # Note: 300s TTL means a doc re-ingested mid-window can serve a stale answer for up to 5 minutes.
-                    _rag_cache[cache_key] = {
-                        'timestamp': time.time(),
-                        'metadata': metadata if 'metadata' in locals() else None,
-                        'answer': joined_answer
-                    }
-                    if cache_key in _CACHE_INSERTION_ORDER:
-                        _CACHE_INSERTION_ORDER.remove(cache_key)
-                    _CACHE_INSERTION_ORDER.append(cache_key)
-                    if len(_CACHE_INSERTION_ORDER) > _MAX_CACHE_SIZE:
-                        oldest = _CACHE_INSERTION_ORDER.pop(0)
-                        _rag_cache.pop(oldest, None)
+            chunk_count_ctx = len(context.chunks) if (context and context.chunks) else 0
+            with _rag_svc_span(
+                "answer_streaming",
+                input=query,
+                metadata={
+                    "source_count": chunk_count_ctx,
+                    "has_hybrid_merge": bool(hybrid_merge_context),
+                },
+            ) as ans_sp:
+                first_chunk_seen = False
+                async for chunk in self.llm_client.stream_answer(
+                    query,
+                    formatted_context,
+                    agent_persona=agent_persona,
+                    enable_thinking=False,
+                    on_usage_callback=handle_usage,
+                    privacy_context=pgw_ctx,
+                ):
+                    if not first_chunk_seen and ans_sp is not None:
+                        first_chunk_seen = True
+                        ans_sp.mark_first_token()
+                    full_answer.append(chunk)
+                    yield chunk
 
-            # 4.5. NUMERIC VALIDATION (Fact-checking streamed response against context)
-            complete_answer = "".join(full_answer)
-            if context and context.chunks and complete_answer:
-                try:
-                    from app.modules.rag.orchestrator.validator import NumericValidator
-                    validator = NumericValidator()
-                    if not validator.validate(complete_answer, context):
-                        logger.warning(
-                            f"[NUMERIC_VALIDATOR] Validation failed for streamed response (Session: {session_id}). Yielding warning."
-                        )
-                        yield "\n\n> [!WARNING]\n> Some numbers in this response could not be strictly verified against the retrieved context. Please double check the source documents."
-                except Exception as val_err:
-                    logger.warning(f"[NUMERIC_VALIDATOR] Error validating streamed response: {val_err}")
+                complete_answer = "".join(full_answer).strip()
+                import hashlib
+                ans_sha = hashlib.sha256((complete_answer or "").encode("utf-8")).hexdigest()[:12]
+                logger.info("[RAG_STREAM_COMPLETE] Generated Answer: len=%d sha256=%s", len(complete_answer or ""), ans_sha)
+                empty_fallback_used = False
+                if not complete_answer:
+                    empty_fallback_used = True
+                    fallback_msg = "I'm sorry, but I don't have that specific information in my current knowledge base. Please try a related query or provide additional context."
+                    logger.info(f"[RAG_STREAM] LLM returned empty string. Yielding fallback message.")
+                    full_answer.append(fallback_msg)
+                    yield fallback_msg
+
+                if not chat_history and full_answer:
+                    joined_answer = "".join(full_answer)
+                    if _is_not_found_answer(joined_answer):
+                        logger.info(f"[RAG_CACHE] Skipping cache write — answer is a 'not found' response (Key: {cache_key})")
+                    else:
+                        # Note: 300s TTL means a doc re-ingested mid-window can serve a stale answer for up to 5 minutes.
+                        _rag_cache[cache_key] = {
+                            'timestamp': time.time(),
+                            'metadata': metadata if 'metadata' in locals() else None,
+                            'answer': joined_answer
+                        }
+                        if cache_key in _CACHE_INSERTION_ORDER:
+                            _CACHE_INSERTION_ORDER.remove(cache_key)
+                        _CACHE_INSERTION_ORDER.append(cache_key)
+                        if len(_CACHE_INSERTION_ORDER) > _MAX_CACHE_SIZE:
+                            oldest = _CACHE_INSERTION_ORDER.pop(0)
+                            _rag_cache.pop(oldest, None)
+
+                # 4.5. NUMERIC VALIDATION (Fact-checking streamed response against context)
+                complete_answer = "".join(full_answer)
+                numeric_valid = True
+                if context and context.chunks and complete_answer:
+                    try:
+                        from app.modules.rag.orchestrator.validator import NumericValidator
+                        validator = NumericValidator()
+                        if not validator.validate(complete_answer, context):
+                            numeric_valid = False
+                            logger.warning(
+                                f"[NUMERIC_VALIDATOR] Validation failed for streamed response (Session: {session_id}). Yielding warning."
+                            )
+                            yield "\n\n> [!WARNING]\n> Some numbers in this response could not be strictly verified against the retrieved context. Please double check the source documents."
+                    except Exception as val_err:
+                        logger.warning(f"[NUMERIC_VALIDATOR] Error validating streamed response: {val_err}")
+                if ans_sp is not None:
+                    ans_sp.update(
+                        output=complete_answer,
+                        metadata={
+                            "empty_fallback_used": empty_fallback_used,
+                            "numeric_validation_passed": numeric_valid,
+                        },
+                    )
     
             # 5. ASYNC LOGGING (Background)
             latency_ms = (datetime.now() - start_time).total_seconds() * 1000
@@ -2035,6 +2178,115 @@ class RAGService:
 
 
     async def generate_answer(
+        self,
+        query: str,
+        agent_id: str,
+        kb_id: str | list[str],
+        user_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        top_k: int = 15,
+        max_depth: int = 2,
+        reasoning_enabled: bool = True,
+        memory_enabled: bool = True,
+        target_kb_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        privacy_context: Optional[Any] = None,
+    ) -> dict:
+        kb_list = [kb_id] if isinstance(kb_id, str) else (kb_id or [])
+        active = get_active_trace()
+        own_trace = None
+        if active is None:
+            own_trace = start_trace(
+                name="rag_generate_answer",
+                module="rag",
+                tenant_id=str(self.tenant_id or "default"),
+                user_id=str(user_id or "system"),
+                agent_id=str(agent_id),
+                session_id=str(session_id or "default"),
+                request_id=request_id,
+                input=query,
+                entry_point="RAGService.generate_answer",
+                tags=["rag", "sync"],
+                metadata={
+                    "kb_count": len(kb_list),
+                    "top_k": top_k,
+                    "max_depth": max_depth,
+                    "has_target_kb": bool(target_kb_id),
+                },
+            )
+
+        with (trace_scope(own_trace) if own_trace is not None else nullcontext()):
+            cur_trace = get_active_trace()
+            span_cm = (
+                cur_trace.span(
+                    "rag_generate_answer",
+                    input=query,
+                    metadata={
+                        "kb_count": len(kb_list),
+                        "top_k": top_k,
+                        "max_depth": max_depth,
+                    },
+                )
+                if cur_trace is not None and own_trace is None
+                else nullcontext()
+            )
+            with span_cm as gen_span:
+                try:
+                    response = await self._generate_answer_impl(
+                        query=query,
+                        agent_id=agent_id,
+                        kb_id=kb_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        top_k=top_k,
+                        max_depth=max_depth,
+                        reasoning_enabled=reasoning_enabled,
+                        memory_enabled=memory_enabled,
+                        target_kb_id=target_kb_id,
+                        request_id=request_id,
+                        privacy_context=privacy_context,
+                    )
+                    if isinstance(response, dict):
+                        stats_dict = response.get("stats") or {}
+                        out_meta = {
+                            "source_count": len(response.get("sources", []) or []),
+                            "confidence": response.get("confidence"),
+                            "search_strategy": stats_dict.get("search_strategy"),
+                            "llm_source": stats_dict.get("llm_source"),
+                        }
+                        if "error" in response and response["error"]:
+                            if gen_span is not None:
+                                gen_span.update(
+                                    output=response.get("answer"),
+                                    metadata={**out_meta, "error": str(response["error"])},
+                                )
+                            if own_trace is not None:
+                                own_trace.finish(
+                                    status="error",
+                                    output=response.get("answer"),
+                                    error=str(response["error"]),
+                                    metadata=out_meta,
+                                )
+                        else:
+                            if gen_span is not None:
+                                gen_span.update(output=response.get("answer"), metadata=out_meta)
+                            if own_trace is not None:
+                                own_trace.finish(
+                                    status="success",
+                                    output=response.get("answer"),
+                                    metadata=out_meta,
+                                )
+                    elif own_trace is not None:
+                        own_trace.finish(status="success")
+                    return response
+                except Exception as exc:
+                    if gen_span is not None:
+                        gen_span.set_error(exc)
+                    if own_trace is not None:
+                        own_trace.finish(status="error", error=sanitize_error(exc))
+                    raise
+
+    async def _generate_answer_impl(
         self,
         query: str,
         agent_id: str,
@@ -2155,30 +2407,39 @@ class RAGService:
         structured_result = None
 
         if _has_structured_sources:
-            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
-                GroundedPromptAndCitationContract,
-                UnifiedHybridExecutionService,
-            )
-            hybrid_svc = UnifiedHybridExecutionService(db=self.db, tenant_id=self.tenant_id)
-            hybrid_routing_plan = await hybrid_svc.plan_query(
-                query=query,
-                agent_id=agent_id,
-                has_doc_kbs=bool(doc_kbs or excel_kbs),
-                has_db_kbs=True,
-                doc_kbs=doc_kbs + excel_kbs,
-                use_llm=True,
-            )
-            if "STRUCTURED_DB" in hybrid_routing_plan.sources:
-                structured_result = await hybrid_svc.retrieve_structured_for_plan(
-                    plan=hybrid_routing_plan,
-                    agent_id=agent_id,
-                    user_id=user_id,
-                    top_k=min(top_k, 5),
+            with _rag_svc_span("structured_db_hybrid", input=query) as st_sp:
+                from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                    GroundedPromptAndCitationContract,
+                    UnifiedHybridExecutionService,
                 )
-                if structured_result:
-                    st_block = GroundedPromptAndCitationContract.format_structured_context(structured_result)
-                    if st_block:
-                        hybrid_merge_context = f"{hybrid_merge_context}\n\n{st_block}".strip()
+                hybrid_svc = UnifiedHybridExecutionService(db=self.db, tenant_id=self.tenant_id)
+                hybrid_routing_plan = await hybrid_svc.plan_query(
+                    query=query,
+                    agent_id=agent_id,
+                    has_doc_kbs=bool(doc_kbs or excel_kbs),
+                    has_db_kbs=True,
+                    doc_kbs=doc_kbs + excel_kbs,
+                    use_llm=True,
+                )
+                if "STRUCTURED_DB" in hybrid_routing_plan.sources:
+                    structured_result = await hybrid_svc.retrieve_structured_for_plan(
+                        plan=hybrid_routing_plan,
+                        agent_id=agent_id,
+                        user_id=user_id,
+                        top_k=min(top_k, 5),
+                    )
+                    if structured_result:
+                        st_block = GroundedPromptAndCitationContract.format_structured_context(structured_result)
+                        if st_block:
+                            hybrid_merge_context = f"{hybrid_merge_context}\n\n{st_block}".strip()
+                if st_sp is not None:
+                    st_sp.update(
+                        metadata={
+                            "intent": getattr(hybrid_routing_plan, "intent", None),
+                            "sources": list(getattr(hybrid_routing_plan, "sources", []) or []),
+                            "ticket_evidence_count": len(getattr(structured_result, "ticket_evidence", []) or []) if structured_result else 0,
+                        }
+                    )
 
         # ============= HYBRID RAG: INTERCEPT EXCEL/PARQUET QUERIES =============
         if excel_kbs:
@@ -2232,7 +2493,8 @@ class RAGService:
                 engine = PandasQueryEngine(
                     active_paths[0], all_dataset_paths=active_paths
                 )
-                try:
+                with _rag_svc_span("tabular_analytics", input=query, metadata={"dataset_count": len(active_paths)}) as tab_sp:
+                  try:
                     result = await engine.execute_query(query)
                     result_str = str(result)
                     unmatched_signals = [
@@ -2247,6 +2509,8 @@ class RAGService:
                     is_unmatched = any(
                         sig in result_str.lower() for sig in unmatched_signals
                     )
+                    if tab_sp is not None:
+                        tab_sp.update(metadata={"is_unmatched": is_unmatched})
                     if is_unmatched and effective_target_kb_id:
                         chosen_name = getattr(excel_kbs[0], "name", "the selected file")
                         return {
@@ -2287,8 +2551,10 @@ class RAGService:
                             "context": {"type": "duckdb_parquet"},
                             "stats": {},
                         }
-                except Exception as e:
+                  except Exception as e:
                     logger.error(f"PandasQueryEngine failed in generate_answer: {e}")
+                    if tab_sp is not None:
+                        tab_sp.set_error(e)
                     if not doc_kbs:
                         return {"error": str(e), "answer": None, "sources": []}
 
@@ -2357,17 +2623,22 @@ class RAGService:
         )
 
         if is_memory_enabled and user_id:
-            try:
-                from app.modules.chats.service import _fetch_memory_guidance
-                episodic_guidance = await _fetch_memory_guidance(
-                    query=query,
-                    session_id=session_id or "",
-                    agent_id=agent_id,
-                    user_id=user_id,
-                    tenant_id=self.tenant_id,
-                )
-            except Exception as mem_err:
-                logger.warning(f"Memory guidance fetch failed in generate_answer: {mem_err}")
+            with _rag_svc_span("memory_guidance_fetch") as mem_sp:
+                try:
+                    from app.modules.chats.service import _fetch_memory_guidance
+                    episodic_guidance = await _fetch_memory_guidance(
+                        query=query,
+                        session_id=session_id or "",
+                        agent_id=agent_id,
+                        user_id=user_id,
+                        tenant_id=self.tenant_id,
+                    )
+                    if mem_sp is not None:
+                        mem_sp.update(metadata={"has_guidance": bool(episodic_guidance)})
+                except Exception as mem_err:
+                    logger.warning(f"Memory guidance fetch failed in generate_answer: {mem_err}")
+                    if mem_sp is not None:
+                        mem_sp.update(metadata={"error": sanitize_error(mem_err)})
 
         # Determine if tabular/CSV rules are needed
         tabular_rules = ""
@@ -2481,6 +2752,8 @@ RESPONSE FORMAT
         )
         cached_response = None if (db_kbs and structured_result is not None) else self._get_cached_response(cache_key)
         if cached_response:
+            with _rag_svc_span("rag_cache_lookup", metadata={"cache_hit": True}):
+                pass
             self._track_metrics(
                 cache_hit=True,
                 seed_chunks_count=len(cached_response.get("sources", [])),
@@ -2616,38 +2889,41 @@ RESPONSE FORMAT
             and not hybrid_merge_context
             and (not context or not context.chunks or top_rest_doc_score < 0.55)
         ):
-            from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
-                ExtractedEntities,
-                GroundedPromptAndCitationContract,
-                RoutingPlan,
-                UnifiedHybridExecutionService,
-            )
-            rescue_svc = UnifiedHybridExecutionService(db=self.db, tenant_id=self.tenant_id)
-            rescue_plan = RoutingPlan(
-                resolved_query=hybrid_routing_plan.resolved_query if hybrid_routing_plan else query,
-                intent="ISSUE_INVESTIGATION",
-                sources=["STRUCTURED_DB"],
-                entities=ExtractedEntities(issue_summary=query),
-                operations=["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"],
-                confidence=0.75,
-                safety_override_applied="low_evidence_secondary_rescue",
-            )
-            structured_result = await rescue_svc.retrieve_structured_for_plan(
-                plan=rescue_plan,
-                agent_id=agent_id,
-                user_id=user_id,
-                top_k=min(top_k, 5),
-            )
-            if structured_result and (
-                structured_result.ticket_evidence
-                or structured_result.duckdb_context_text
-                or structured_result.freshness_warnings
-            ):
-                st_block = GroundedPromptAndCitationContract.format_structured_context(structured_result)
-                if st_block:
-                    hybrid_merge_context = st_block
-                    injected_system_prompt += "\n\n" + GroundedPromptAndCitationContract.TICKET_GROUNDING_RULES
-                    agent_persona["system_prompt"] = injected_system_prompt
+            with _rag_svc_span("low_evidence_structured_rescue", input=query, metadata={"top_doc_score": top_rest_doc_score}) as rsc_sp:
+                from app.modules.database_knowledgebase.structured_records.hybrid_orchestrator import (
+                    ExtractedEntities,
+                    GroundedPromptAndCitationContract,
+                    RoutingPlan,
+                    UnifiedHybridExecutionService,
+                )
+                rescue_svc = UnifiedHybridExecutionService(db=self.db, tenant_id=self.tenant_id)
+                rescue_plan = RoutingPlan(
+                    resolved_query=hybrid_routing_plan.resolved_query if hybrid_routing_plan else query,
+                    intent="ISSUE_INVESTIGATION",
+                    sources=["STRUCTURED_DB"],
+                    entities=ExtractedEntities(issue_summary=query),
+                    operations=["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"],
+                    confidence=0.75,
+                    safety_override_applied="low_evidence_secondary_rescue",
+                )
+                structured_result = await rescue_svc.retrieve_structured_for_plan(
+                    plan=rescue_plan,
+                    agent_id=agent_id,
+                    user_id=user_id,
+                    top_k=min(top_k, 5),
+                )
+                if rsc_sp is not None:
+                    rsc_sp.update(metadata={"ticket_evidence_count": len(getattr(structured_result, "ticket_evidence", []) or []) if structured_result else 0})
+                if structured_result and (
+                    structured_result.ticket_evidence
+                    or structured_result.duckdb_context_text
+                    or structured_result.freshness_warnings
+                ):
+                    st_block = GroundedPromptAndCitationContract.format_structured_context(structured_result)
+                    if st_block:
+                        hybrid_merge_context = st_block
+                        injected_system_prompt += "\n\n" + GroundedPromptAndCitationContract.TICKET_GROUNDING_RULES
+                        agent_persona["system_prompt"] = injected_system_prompt
 
         is_social = context.search_type == "SOCIAL" if context else False
         is_support = context.search_type == "SUPPORT_INTENT" if context else False
@@ -2788,22 +3064,42 @@ RESPONSE FORMAT
             ) + formatted_context
 
         model_to_use = getattr(self.settings, "model_intent", None) if is_social else None
-        llm_response = await self._generate_answer_llm(
-            query=query,
-            context=formatted_context,
-            tenant_id=self.tenant_id,
-            agent_id=agent_id,
-            agent_persona=agent_persona,
-            model=model_to_use,
-            privacy_context=pgw_ctx,
-        )
-        answer = llm_response.answer
+        with _rag_svc_span(
+            "answer_generation",
+            input=query,
+            metadata={
+                "source_count": len(context.chunks) if (context and context.chunks) else 0,
+                "is_social": is_social,
+                "has_hybrid_merge": bool(hybrid_merge_context),
+            },
+        ) as ans_sp:
+            llm_response = await self._generate_answer_llm(
+                query=query,
+                context=formatted_context,
+                tenant_id=self.tenant_id,
+                agent_id=agent_id,
+                agent_persona=agent_persona,
+                model=model_to_use,
+                privacy_context=pgw_ctx,
+            )
+            answer = llm_response.answer
 
-        from app.modules.rag.orchestrator.validator import NumericValidator
+            from app.modules.rag.orchestrator.validator import NumericValidator
 
-        validator = NumericValidator()
-        if context and not validator.validate(answer, context):
-            answer += "\n\n> [!WARNING]\n> Some numbers in this response could not be strictly verified against the retrieved context. Please double check the source documents."
+            validator = NumericValidator()
+            numeric_valid = True
+            if context and not validator.validate(answer, context):
+                numeric_valid = False
+                answer += "\n\n> [!WARNING]\n> Some numbers in this response could not be strictly verified against the retrieved context. Please double check the source documents."
+            if ans_sp is not None:
+                ans_sp.update(
+                    output=answer,
+                    metadata={
+                        "llm_source": getattr(llm_response, "source", None),
+                        "fallback_to_template": getattr(llm_response, "source", None) == "Template",
+                        "numeric_validation_passed": numeric_valid,
+                    },
+                )
 
         from app.modules.rag.citation_utils import enrich_chunk_citations
         doc_chunks = context.chunks if context else []
@@ -3238,6 +3534,104 @@ async def execute_rag(
     request_id: Optional[str] = None,
     privacy_context: Optional[Any] = None,
 ) -> dict:
+    """Unified RAG Execution Service (with fail-open centralized Langfuse trace lifecycle)."""
+    safe_source = "".join(ch if ch.isalnum() or ch in "_.:-" else "_" for ch in str(source or "api"))[:48]
+    trace_module = "slack" if "slack" in safe_source.lower() else "rag"
+    active = get_active_trace()
+    own_trace = None
+    if active is None:
+        own_trace = start_trace(
+            name=f"rag_execute_{safe_source}",
+            module=trace_module,
+            tenant_id=str(tenant_id or "default"),
+            user_id=str(user_id or "system"),
+            agent_id=str(agent_id),
+            session_id=str(session_id or "default"),
+            request_id=request_id,
+            input=query,
+            entry_point=f"execute_rag:{safe_source}",
+            tags=[trace_module, safe_source],
+            metadata={
+                "source": safe_source,
+                "enable_memory": enable_memory,
+                "kb_count": len(kb_ids or []),
+            },
+        )
+
+    with (trace_scope(own_trace) if own_trace is not None else nullcontext()):
+        cur_trace = get_active_trace()
+        span_cm = (
+            cur_trace.span(
+                "rag_execute",
+                input=query,
+                metadata={"source": safe_source, "enable_memory": enable_memory},
+            )
+            if cur_trace is not None and own_trace is None
+            else nullcontext()
+        )
+        with span_cm as exec_span:
+            try:
+                result = await _execute_rag_impl(
+                    db=db,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    query=query,
+                    session_id=session_id,
+                    user_id=user_id,
+                    source=source,
+                    enable_memory=enable_memory,
+                    top_k=top_k,
+                    max_depth=max_depth,
+                    target_kb_id=target_kb_id,
+                    kb_ids=kb_ids,
+                    on_event=on_event,
+                    request_id=request_id,
+                    privacy_context=privacy_context,
+                )
+                out_meta = {
+                    "session_id": result.get("session_id") if isinstance(result, dict) else session_id,
+                    "source_count": len((result.get("sources") or []) if isinstance(result, dict) else []),
+                    "escalation_detected": bool(result.get("escalation_detected")) if isinstance(result, dict) else False,
+                }
+                has_err = bool(isinstance(result, dict) and result.get("error"))
+                if exec_span is not None:
+                    exec_span.update(
+                        output=result.get("answer") if isinstance(result, dict) else None,
+                        metadata={**out_meta, **({"error": result.get("error")} if has_err else {})},
+                    )
+                if own_trace is not None:
+                    own_trace.finish(
+                        status="error" if has_err else "success",
+                        output=result.get("answer") if isinstance(result, dict) else None,
+                        error=result.get("error") if has_err else None,
+                        metadata=out_meta,
+                    )
+                return result
+            except Exception as exc:
+                if exec_span is not None:
+                    exec_span.set_error(exc)
+                if own_trace is not None:
+                    own_trace.finish(status="error", error=sanitize_error(exc))
+                raise
+
+
+async def _execute_rag_impl(
+    db: AsyncSession,
+    tenant_id: str,
+    agent_id: str,
+    query: str,
+    session_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    source: str = "api",
+    enable_memory: bool = True,
+    top_k: int = 15,
+    max_depth: int = 2,
+    target_kb_id: Optional[str] = None,
+    kb_ids: Optional[List[str]] = None,
+    on_event: Optional[Callable[[Any], Any]] = None,
+    request_id: Optional[str] = None,
+    privacy_context: Optional[Any] = None,
+) -> dict:
     """
     Unified RAG Execution Service.
 
@@ -3349,23 +3743,30 @@ async def execute_rag(
 
     async def _fetch_memory_triage():
         if enable_memory:
-            async with httpx.AsyncClient() as client:
-                try:
-                    resp = await client.post(
-                        f"{memory_api_url.rstrip('/')}/api/v1/memory/process-turn",
-                        json={
-                            "query": query,
-                            "session_id": active_session_id,
-                            "agent_id": agent_id,
-                            "user_id": default_user_id,
-                            "tenant_id": tenant_id,
-                        },
-                        timeout=1.0,
-                    )
-                    if resp.status_code == 200:
-                        return resp.json()
-                except Exception as e:
-                    logger.warning(f"memory-api process-turn note: {e}")
+            with _rag_svc_span("memory_triage_call"):
+                async with httpx.AsyncClient() as client:
+                    try:
+                        tp_headers = inject_traceparent()
+                        post_kwargs = {
+                            "json": {
+                                "query": query,
+                                "session_id": active_session_id,
+                                "agent_id": agent_id,
+                                "user_id": default_user_id,
+                                "tenant_id": tenant_id,
+                            },
+                            "timeout": 1.0,
+                        }
+                        if tp_headers:
+                            post_kwargs["headers"] = tp_headers
+                        resp = await client.post(
+                            f"{memory_api_url.rstrip('/')}/api/v1/memory/process-turn",
+                            **post_kwargs,
+                        )
+                        if resp.status_code == 200:
+                            return resp.json()
+                    except Exception as e:
+                        logger.warning(f"memory-api process-turn note: {e}")
         return {}
 
     async def _fetch_chat_history():
@@ -3436,9 +3837,9 @@ async def execute_rag(
                         router_category = parsed.get("router_category")
                         async with httpx.AsyncClient() as client:
                             try:
-                                await client.post(
-                                    f"{memory_api_url.rstrip('/')}/api/v1/memory/save-turn",
-                                    json={
+                                tp_headers = inject_traceparent()
+                                save_kwargs = {
+                                    "json": {
                                         "query": query,
                                         "ai_response": ack,
                                         "session_id": active_session_id,
@@ -3448,7 +3849,13 @@ async def execute_rag(
                                         "is_feedback_only": True,
                                         "metadata": {"router_category": router_category},
                                     },
-                                    timeout=3.0,
+                                    "timeout": 3.0,
+                                }
+                                if tp_headers:
+                                    save_kwargs["headers"] = tp_headers
+                                await client.post(
+                                    f"{memory_api_url.rstrip('/')}/api/v1/memory/save-turn",
+                                    **save_kwargs,
                                 )
                             except Exception:
                                 pass
@@ -3544,23 +3951,30 @@ async def execute_rag(
 
     # Memory API turn save
     if enable_memory and not has_error and full_response:
-        async with httpx.AsyncClient() as client:
-            try:
-                await client.post(
-                    f"{memory_api_url.rstrip('/')}/api/v1/memory/save-turn",
-                    json={
-                        "query": query,
-                        "ai_response": full_response,
-                        "session_id": active_session_id,
-                        "agent_id": agent_id,
-                        "user_id": default_user_id,
-                        "tenant_id": tenant_id,
-                        "metadata": {"router_category": router_category},
-                    },
-                    timeout=3.0,
-                )
-            except Exception as mem_save_err:
-                logger.warning(f"memory-api save-turn note: {mem_save_err}")
+        with _rag_svc_span("memory_turn_save"):
+            async with httpx.AsyncClient() as client:
+                try:
+                    tp_headers = inject_traceparent()
+                    save_kwargs = {
+                        "json": {
+                            "query": query,
+                            "ai_response": full_response,
+                            "session_id": active_session_id,
+                            "agent_id": agent_id,
+                            "user_id": default_user_id,
+                            "tenant_id": tenant_id,
+                            "metadata": {"router_category": router_category},
+                        },
+                        "timeout": 3.0,
+                    }
+                    if tp_headers:
+                        save_kwargs["headers"] = tp_headers
+                    await client.post(
+                        f"{memory_api_url.rstrip('/')}/api/v1/memory/save-turn",
+                        **save_kwargs,
+                    )
+                except Exception as mem_save_err:
+                    logger.warning(f"memory-api save-turn note: {mem_save_err}")
 
     # Knowledge Flywheel Background Sync
     if enable_memory and collected_sources and not has_error:
@@ -3569,13 +3983,21 @@ async def execute_rag(
         if top_chunk_id and kb_id:
             try:
                 from ..chats.knowledge_service import ChatKnowledgeService
+                cur_tr = get_active_trace()
+                flywheel_corr = get_current_trace_correlation(source_module="rag_execute") if (cur_tr is not None and not cur_tr.is_noop) else None
+                flywheel_enabled = False if (cur_tr is not None and cur_tr.is_noop) else None
                 asyncio.create_task(ChatKnowledgeService.run_sync_background(
                     tenant_id=tenant_id,
                     session_id=active_session_id,
                     kb_id=kb_id,
                     chunk_id=top_chunk_id,
                     user_message=query,
-                    assistant_message=full_response
+                    assistant_message=full_response,
+                    user_id=pgw_user_id,
+                    agent_id=agent_id,
+                    request_id=request_id,
+                    parent_correlation=flywheel_corr,
+                    trace_enabled=flywheel_enabled,
                 ))
             except Exception as sync_err:
                 logger.debug("Flywheel sync note: %s", sync_err)

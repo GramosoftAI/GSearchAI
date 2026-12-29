@@ -29,6 +29,12 @@ from ..repositories.job_run_repository import JobRunRepository
 from ..repositories.knowledge_item_repository import KnowledgeItemRepository
 from ..models.knowledge_items import KB2JobRun
 from .profiler import run_stage_profiler
+from ...observability.langfuse_bridge import (
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+)
+from app.core.observability import extract_traceparent, get_current_trace_correlation, inject_traceparent
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +208,7 @@ async def run_phase2_pipeline(
     force_recompute: bool = False,
     target_stages: Optional[List[str]] = None,
     dry_run: bool = False,
+    traceparent: Optional[str] = None,
 ) -> JobRunRecord:
     """Main Phase 2 pipeline orchestrator.
     
@@ -577,9 +584,26 @@ async def run_phase2_pipeline(
             await stage_heartbeat_cb()
 
             try:
-                metrics = await stage_fn(t_id, k_id, schema_version, heartbeat_cb=stage_heartbeat_cb)
-                stage_duration = time.perf_counter() - t_stage_start
-                metrics["duration_seconds"] = round(stage_duration, 2)
+                with dbkb_stage_span(
+                    f"knowledge_stage_{stage_name.value}",
+                    metadata={
+                        "stage_index": stage_idx,
+                        "total_stages": total_stages,
+                        "schema_version": schema_version,
+                    },
+                ) as stage_sp:
+                    metrics = await stage_fn(t_id, k_id, schema_version, heartbeat_cb=stage_heartbeat_cb)
+                    stage_duration = time.perf_counter() - t_stage_start
+                    metrics["duration_seconds"] = round(stage_duration, 2)
+                    safe_stage_update(
+                        stage_sp,
+                        output={
+                            "status": "completed_with_errors"
+                            if (stage_name == StageStatus.ENRICH and metrics.get("tables_failed", 0) > 0)
+                            else "succeeded",
+                            "metrics": metrics,
+                        },
+                    )
                 stage_rec.finished_at = datetime.now(timezone.utc)
                 stage_rec.metrics = metrics
 
@@ -673,29 +697,57 @@ async def run_phase2_pipeline(
         logger.info(f"[Phase 2 Pipeline] Run {r_id} finished with status={run_record.status.value}")
         return run_record
 
-    if session_override:
-        try:
-            return await _execute_with_session(session_override)
-        except Exception:
+    corr = (
+        extract_traceparent({"traceparent": traceparent})
+        if traceparent
+        else get_current_trace_correlation(source_module="database_knowledgebase")
+    )
+    with dbkb_workflow_trace(
+        name="dbkb_knowledge_pipeline",
+        module="database_knowledgebase",
+        entry_point="arq_worker" if ctx else "knowledge_pipeline",
+        tenant_id=t_id,
+        kb_id=k_id,
+        request_id=(ctx.get("job_id") if isinstance(ctx, dict) else None) or str(r_id),
+        correlation=corr,
+        metadata={
+            "schema_version": schema_version,
+            "run_id": str(r_id),
+            "force_recompute": force_recompute,
+            "dry_run": dry_run,
+            "target_stages": target_stages,
+        },
+        is_background_job=True,
+        flush_on_exit=True,
+        reuse_active_trace=False,
+    ) as obs:
+        if session_override:
             try:
-                await session_override.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            await reset_rls_tenant_context(session_override)
-    else:
-        async with AsyncSessionLocal() as session:
-            try:
-                return await _execute_with_session(session)
+                res_rec = await _execute_with_session(session_override)
+                obs.set_output({"status": res_rec.status.value, "stages_count": len(res_rec.stages)})
+                return res_rec
             except Exception:
                 try:
-                    await session.rollback()
+                    await session_override.rollback()
                 except Exception:
                     pass
                 raise
             finally:
-                await reset_rls_tenant_context(session)
+                await reset_rls_tenant_context(session_override)
+        else:
+            async with AsyncSessionLocal() as session:
+                try:
+                    res_rec = await _execute_with_session(session)
+                    obs.set_output({"status": res_rec.status.value, "stages_count": len(res_rec.stages)})
+                    return res_rec
+                except Exception:
+                    try:
+                        await session.rollback()
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    await reset_rls_tenant_context(session)
 
 
 # ==============================================================================
@@ -787,6 +839,14 @@ async def trigger_phase2_sync_job(
         }
         if defer_by_seconds:
             enqueue_kwargs["_defer_by"] = defer_by_seconds
+        try:
+            from app.core.observability import get_langfuse_config
+            if get_langfuse_config().enabled:
+                tp = inject_traceparent().get("traceparent")
+                if tp:
+                    enqueue_kwargs["traceparent"] = tp
+        except Exception:
+            pass
 
         await redis_pool.enqueue_job("run_phase2_pipeline", **enqueue_kwargs)
 

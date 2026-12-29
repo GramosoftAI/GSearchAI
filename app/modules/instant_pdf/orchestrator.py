@@ -49,7 +49,11 @@ class InstantPDFOrchestrator:
         user_id: str,
         session_id: Optional[str] = None,
         agent_id: Optional[str] = None,
+        *,
+        request_id: Optional[str] = None,
     ) -> UploadPDFResponse:
+        from app.core.observability import get_active_trace, start_trace, trace_scope
+
         clean_tenant = _require_non_sentinel_id(tenant_id, "tenant_id")
         clean_user = _require_non_sentinel_id(user_id, "user_id")
         target_agent = _require_non_sentinel_id(agent_id, "agent_id")
@@ -58,65 +62,153 @@ class InstantPDFOrchestrator:
             if session_id is not None
             else f"ephem_sess_{uuid.uuid4().hex}"
         )
-        payload = await self.upload_handler.receive_and_validate(upload_file)
 
-        # Deduplicate identical PDF already uploaded for this (tenant, user, agent)
-        existing = await self.context_manager.find_by_hash(
-            tenant_id=clean_tenant,
-            user_id=clean_user,
-            agent_id=target_agent,
-            file_hash=payload.file_hash,
-        )
-        if existing is not None:
-            payload.discard_raw_bytes()
-            logger.info(
-                f"[INSTANT_PDF] Deduplicated upload doc_id={existing.doc_id} agent={target_agent} filename={existing.filename}"
-            )
-            return UploadPDFResponse(
-                doc_id=existing.doc_id,
-                session_id=existing.session_id,
-                agent_id=existing.agent_id,
-                filename=existing.filename,
-                status=existing.status,
-                page_count=existing.page_count,
-                file_size_bytes=existing.file_size_bytes,
-                deduplicated=True,
-                message="Reusing previously processed temporary PDF for this agent.",
-            )
-
-        doc_id = f"ephem_{uuid.uuid4().hex[:16]}"
-
-        try:
-            await self.context_manager.create_context(
-                doc_id=doc_id,
+        active_trace = get_active_trace()
+        owns_upload_trace = False
+        trace_enabled_flag: Optional[bool] = None
+        trace_user_override: Optional[str] = None
+        if active_trace is not None and not active_trace.closed:
+            upload_trace = active_trace
+            if active_trace.is_noop:
+                trace_enabled_flag = False
+            else:
+                trace_user_override = active_trace.user_id
+        else:
+            owns_upload_trace = True
+            upload_trace = start_trace(
+                name="instant_pdf_upload",
+                module="instant_pdf",
                 tenant_id=clean_tenant,
                 user_id=clean_user,
+                agent_id=target_agent,
+                session_id=target_session,
+                request_id=request_id,
+                entry_point="instant_pdf_upload",
+                input={"filename": getattr(upload_file, "filename", None)},
+                tags=["instant_pdf", "upload"],
+            )
+
+        try:
+            with trace_scope(upload_trace):
+                with upload_trace.span(
+                    "upload_validation",
+                    input={"filename": getattr(upload_file, "filename", None)},
+                ) as val_span:
+                    payload = await self.upload_handler.receive_and_validate(upload_file)
+
+                    # Deduplicate identical PDF already uploaded for this (tenant, user, agent)
+                    existing = await self.context_manager.find_by_hash(
+                        tenant_id=clean_tenant,
+                        user_id=clean_user,
+                        agent_id=target_agent,
+                        file_hash=payload.file_hash,
+                    )
+                    if existing is not None:
+                        val_span.update(
+                            output={
+                                "doc_id": existing.doc_id,
+                                "page_count": existing.page_count,
+                                "file_size_bytes": existing.file_size_bytes,
+                                "deduplicated": True,
+                            }
+                        )
+                        payload.discard_raw_bytes()
+                        logger.info(
+                            f"[INSTANT_PDF] Deduplicated upload doc_id={existing.doc_id} agent={target_agent} filename={existing.filename}"
+                        )
+                        resp = UploadPDFResponse(
+                            doc_id=existing.doc_id,
+                            session_id=existing.session_id,
+                            agent_id=existing.agent_id,
+                            filename=existing.filename,
+                            status=existing.status,
+                            page_count=existing.page_count,
+                            file_size_bytes=existing.file_size_bytes,
+                            deduplicated=True,
+                            message="Reusing previously processed temporary PDF for this agent.",
+                        )
+                        if owns_upload_trace:
+                            upload_trace.finish(
+                                status="deduplicated",
+                                output={
+                                    "doc_id": existing.doc_id,
+                                    "page_count": existing.page_count,
+                                    "deduplicated": True,
+                                },
+                            )
+                        return resp
+
+                    doc_id = f"ephem_{uuid.uuid4().hex[:16]}"
+                    val_span.update(
+                        output={
+                            "doc_id": doc_id,
+                            "page_count": payload.page_count,
+                            "file_size_bytes": payload.file_size_bytes,
+                            "deduplicated": False,
+                        }
+                    )
+
+                with upload_trace.span(
+                    "queue_submission",
+                    input={"doc_id": doc_id, "page_count": payload.page_count},
+                ) as queue_span:
+                    try:
+                        await self.context_manager.create_context(
+                            doc_id=doc_id,
+                            tenant_id=clean_tenant,
+                            user_id=clean_user,
+                            session_id=target_session,
+                            agent_id=target_agent,
+                            file_hash=payload.file_hash,
+                            filename=payload.filename,
+                            file_size_bytes=payload.file_size_bytes,
+                            page_count=payload.page_count,
+                        )
+                        corr = upload_trace.get_correlation_context() if not upload_trace.is_noop else None
+                        try:
+                            await self.processing_manager.submit(
+                                doc_id,
+                                payload,
+                                correlation=corr,
+                                trace_enabled=trace_enabled_flag,
+                                trace_user_id=trace_user_override,
+                            )
+                        except TypeError:
+                            await self.processing_manager.submit(doc_id, payload)
+                        queue_span.update(output={"doc_id": doc_id, "status": "queued"})
+                    except Exception:
+                        payload.discard_raw_bytes()
+                        await self.context_manager.delete_document(
+                            doc_id, clean_tenant, clean_user, agent_id=target_agent
+                        )
+                        raise
+
+            logger.info(
+                f"[INSTANT_PDF] Queued doc_id={doc_id} agent={target_agent} session={target_session} "
+                f"pages={payload.page_count} size={payload.file_size_bytes}"
+            )
+            if owns_upload_trace:
+                upload_trace.finish(
+                    status="queued",
+                    output={
+                        "doc_id": doc_id,
+                        "page_count": payload.page_count,
+                        "file_size_bytes": payload.file_size_bytes,
+                    },
+                )
+            return UploadPDFResponse(
+                doc_id=doc_id,
                 session_id=target_session,
                 agent_id=target_agent,
-                file_hash=payload.file_hash,
                 filename=payload.filename,
-                file_size_bytes=payload.file_size_bytes,
+                status=DocumentStatus.QUEUED,
                 page_count=payload.page_count,
+                file_size_bytes=payload.file_size_bytes,
             )
-            await self.processing_manager.submit(doc_id, payload)
-        except Exception:
-            payload.discard_raw_bytes()
-            await self.context_manager.delete_document(doc_id, clean_tenant, clean_user, agent_id=target_agent)
+        except Exception as exc:
+            if owns_upload_trace:
+                upload_trace.finish(error=exc)
             raise
-
-        logger.info(
-            f"[INSTANT_PDF] Queued doc_id={doc_id} agent={target_agent} session={target_session} "
-            f"pages={payload.page_count} size={payload.file_size_bytes}"
-        )
-        return UploadPDFResponse(
-            doc_id=doc_id,
-            session_id=target_session,
-            agent_id=target_agent,
-            filename=payload.filename,
-            status=DocumentStatus.QUEUED,
-            page_count=payload.page_count,
-            file_size_bytes=payload.file_size_bytes,
-        )
 
     async def get_status(
         self, doc_id: str, tenant_id: str, user_id: str

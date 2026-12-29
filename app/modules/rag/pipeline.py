@@ -21,10 +21,9 @@ Phase 2 Step 4: Transforms Graph Intelligence into Production RAG
 import json
 import logging
 import asyncio
+from contextlib import nullcontext
 
-
-
-from typing import List, Dict, Tuple, Set, Optional
+from typing import List, Dict, Tuple, Set, Optional, Any
 
 
 
@@ -55,7 +54,7 @@ from app.core.embeddings import EmbeddingGenerator
 
 from app.core.config import get_settings
 
-
+from app.core.observability import get_active_trace, sanitize_error, start_trace, trace_scope
 
 from .query_router import QueryRouter, SearchType
 
@@ -415,7 +414,96 @@ class RAGPipeline:
         
         return final_kbs
 
+    @staticmethod
+    def _pipe_span(name: str, *, input: Any = None, metadata: Optional[Dict[str, Any]] = None):
+        trace = get_active_trace()
+        if trace is None:
+            return nullcontext()
+        return trace.span(name, input=input, metadata=metadata)
+
     async def query(
+        self,
+        query: str,
+        agent_id: str,
+        kb_id: str | list[str],
+        user_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        top_k: int = 3,
+        max_depth: int = 2,
+        max_tokens: int = 24000,
+        kb_context: str = "",
+        analysis=None,
+        query_embedding_tuple: tuple = None,
+    ) -> RAGContext:
+        kb_list = [kb_id] if isinstance(kb_id, str) else (kb_id or [])
+        active = get_active_trace()
+        own_trace = None
+        if active is None:
+            own_trace = start_trace(
+                name="rag_pipeline_query",
+                module="rag",
+                tenant_id=str(self.tenant_id or "default"),
+                user_id=str(user_id or "system"),
+                agent_id=str(agent_id),
+                session_id=str(session_id or "default"),
+                input=query,
+                entry_point="RAGPipeline.query",
+                tags=["rag", "pipeline"],
+                metadata={
+                    "kb_count": len(kb_list),
+                    "top_k": top_k,
+                    "max_depth": max_depth,
+                },
+            )
+
+        with (trace_scope(own_trace) if own_trace is not None else nullcontext()):
+            cur_trace = get_active_trace()
+            pipe_cm = (
+                cur_trace.span(
+                    "rag_pipeline_query",
+                    input=query,
+                    metadata={
+                        "kb_count": len(kb_list),
+                        "top_k": top_k,
+                        "max_depth": max_depth,
+                    },
+                )
+                if cur_trace is not None and own_trace is None
+                else nullcontext()
+            )
+            with pipe_cm as pipe_span:
+                try:
+                    result = await self._query_impl(
+                        query=query,
+                        agent_id=agent_id,
+                        kb_id=kb_id,
+                        user_id=user_id,
+                        session_id=session_id,
+                        top_k=top_k,
+                        max_depth=max_depth,
+                        max_tokens=max_tokens,
+                        kb_context=kb_context,
+                        analysis=analysis,
+                        query_embedding_tuple=query_embedding_tuple,
+                    )
+                    res_meta = {
+                        "search_type": getattr(result, "search_type", None),
+                        "chunk_count": len(getattr(result, "chunks", []) or []),
+                        "total_tokens": getattr(result, "total_tokens", 0),
+                    }
+                    if pipe_span is not None:
+                        pipe_span.update(metadata=res_meta)
+                    if own_trace is not None:
+                        own_trace.finish(status="success", metadata=res_meta)
+                    return result
+                except Exception as exc:
+                    if pipe_span is not None:
+                        pipe_span.set_error(exc)
+                    if own_trace is not None:
+                        own_trace.finish(status="error", error=sanitize_error(exc))
+                    raise
+
+    async def _query_impl(
         self,
         query: str,
         agent_id: str,
@@ -738,6 +826,7 @@ class RAGPipeline:
         )
 
         async def _execute_sql_cascade() -> Optional[str]:
+          with self._pipe_span("sql_analytics_cascade", input=query, metadata={"candidate_kb_count": len(candidate_kbs)}) as sql_sp:
             target_kb_id = getattr(analysis.metadata, "target_kb_id", None) if analysis and getattr(analysis, "metadata", None) else None
             cascade_kb_ids = []
             if target_kb_id:
@@ -755,10 +844,14 @@ class RAGPipeline:
                     logger.info(f"   -> [SQL Cascade {i+1}/{len(cascade_kb_ids)}] returned 0 rows or not present.")
                     continue
                 elif "Error executing SQL" not in str(table_res) and "Error:" not in str(table_res):
+                    if sql_sp is not None:
+                        sql_sp.update(metadata={"matched_kb_id": str(kbid), "attempt": i + 1})
                     return str(table_res)
                 else:
                     logger.error(f"   -> [SQL Cascade {i+1}/{len(cascade_kb_ids)}] failed: {table_res}")
                     continue
+            if sql_sp is not None:
+                sql_sp.update(metadata={"matched_kb_id": None, "attempts": len(cascade_kb_ids)})
             return None
 
         # STAGE 0.5: EXECUTION BRANCHING (SQL_ONLY vs VECTOR_ONLY vs PARALLEL)
@@ -796,7 +889,8 @@ class RAGPipeline:
         from app.modules.rag.orchestrator.query_analyzer import QueryIntent
         if getattr(analysis, "intent", None) == QueryIntent.GRAPH:
             logger.info("   -> Intercepting query for Graph Cypher Generator!")
-            try:
+            with self._pipe_span("graph_cypher_query", input=query) as graph_sp:
+              try:
                 from app.core.llm.cypher_generator import CypherGenerator
                 from app.core.neo4j import get_neo4j_driver
                 driver = await get_neo4j_driver()
@@ -816,6 +910,8 @@ class RAGPipeline:
                 
                 # Execute the Cypher via Neo4jRepository to enforce rules
                 results = await self.neo4j_repo.execute_read(cypher_res.cypher)
+                if graph_sp is not None:
+                    graph_sp.update(metadata={"row_count": len(results) if results else 0})
                 
                 if results:
                     formatted_res = str(results)
@@ -838,8 +934,10 @@ class RAGPipeline:
                         triplet_context=f"### Knowledge Graph Query Results\n\nGenerated Cypher: `{cypher_res.cypher}`\n\nResults:\n{formatted_res}",
                         search_type="GRAPH_CYPHER"
                     )
-            except Exception as e:
+              except Exception as e:
                 logger.error(f"   -> Graph Cypher Generator failed: {e}. Falling back to RRF vector search.", exc_info=True)
+                if graph_sp is not None:
+                    graph_sp.update(metadata={"fallback_to_rrf": True, "error": sanitize_error(e)})
                 if self.db:
                     await self.db.rollback()
             
@@ -1111,13 +1209,23 @@ class RAGPipeline:
                 else:
                     target_sections = original_target_sections
                 # WAVE 2
-                triplet_res, keyword_res, vector_res, exact_match_res = await asyncio.gather(
-                    _run_triplet_search(target_sections),
-                    _run_keyword_search(target_sections),
-                    _run_vector_search(target_sections),
-                    _run_postgres_exact_match(target_sections),
-                    return_exceptions=True
-                )
+                with self._pipe_span("hybrid_search_fanout", metadata={"attempt": _retrieval_attempt + 1}) as fan_sp:
+                    triplet_res, keyword_res, vector_res, exact_match_res = await asyncio.gather(
+                        _run_triplet_search(target_sections),
+                        _run_keyword_search(target_sections),
+                        _run_vector_search(target_sections),
+                        _run_postgres_exact_match(target_sections),
+                        return_exceptions=True
+                    )
+                    if fan_sp is not None:
+                        fan_sp.update(
+                            metadata={
+                                "triplet_count": len(triplet_res) if not isinstance(triplet_res, Exception) else 0,
+                                "keyword_count": len(keyword_res) if not isinstance(keyword_res, Exception) else 0,
+                                "vector_count": len(vector_res) if not isinstance(vector_res, Exception) else 0,
+                                "exact_count": len(exact_match_res) if not isinstance(exact_match_res, Exception) else 0,
+                            }
+                        )
                 engine_time = time.time() - engine_start
 
                 # Handle exceptions cleanly
@@ -1529,8 +1637,11 @@ class RAGPipeline:
                     if getattr(get_settings(), "model_reranker", None) and len(final_chunks) > 1:
                         if (final_chunks[0].rrf_score / (final_chunks[1].rrf_score or 0.001)) > 2.0:
                             logger.info("[RERANK] Clear winner detected in RRF scores (skipped_reranking=true). Skipping LLM reranking.")
+                            with self._pipe_span("document_reranking", metadata={"skipped_reranking": True, "candidate_count": len(final_chunks)}):
+                                pass
                         else:
-                            try:
+                            with self._pipe_span("document_reranking", metadata={"skipped_reranking": False, "candidate_count": len(final_chunks)}) as rr_sp:
+                              try:
                                 logger.info("[RERANK] Starting DeepInfra LLM Reranking on top RRF chunks...")
                                 from app.core.llm.deepinfra_llm import get_llm_client
                                 llm = await get_llm_client()
@@ -1593,11 +1704,17 @@ class RAGPipeline:
                                         seen_cids.add(orig_chunk.chunk_id)
 
                                 final_chunks = new_final_chunks
+                                if rr_sp is not None:
+                                    rr_sp.update(metadata={"reranked_count": len(final_chunks), "fallback_to_rrf": False})
                                 logger.info(f"[RERANK] Successfully reranked top {len(final_chunks)} chunks using LLM (Narrative Preserved).")
-                            except Exception as e:
+                              except Exception as e:
                                 from app.core.llm.gateway.exceptions import AIGatewayError
                                 if isinstance(e, AIGatewayError):
+                                    if rr_sp is not None:
+                                        rr_sp.set_error(e)
                                     raise
+                                if rr_sp is not None:
+                                    rr_sp.update(metadata={"fallback_to_rrf": True, "error": sanitize_error(e)})
                                 logger.error(f"[RERANK] LLM Reranking failed, falling back to pure RRF: {e}")
                 
                     # Check and incorporate parallel SQL results if parallel branch was executed
@@ -1747,11 +1864,14 @@ class RAGPipeline:
                     )
                 
                     # Pre-generation conflict detection
-                    detector = ConflictDetector()
-                    conflict_res = await detector.detect_conflicts(rag_context)
-                    if conflict_res.get("conflict_found"):
-                        logger.warning(f"Conflict detected in evidence: {conflict_res.get('explanation')}")
-                        rag_context.triplet_context += f"\n\n### SYSTEM WARNING: CONFLICTING EVIDENCE DETECTED\n{conflict_res.get('explanation')}\nExplicitly address and resolve this conflict in your response based on the provided snippets."
+                    with self._pipe_span("conflict_detection", metadata={"chunk_count": len(final_chunks)}) as cf_sp:
+                        detector = ConflictDetector()
+                        conflict_res = await detector.detect_conflicts(rag_context)
+                        if cf_sp is not None:
+                            cf_sp.update(metadata={"conflict_found": bool(conflict_res.get("conflict_found"))})
+                        if conflict_res.get("conflict_found"):
+                            logger.warning(f"Conflict detected in evidence: {conflict_res.get('explanation')}")
+                            rag_context.triplet_context += f"\n\n### SYSTEM WARNING: CONFLICTING EVIDENCE DETECTED\n{conflict_res.get('explanation')}\nExplicitly address and resolve this conflict in your response based on the provided snippets."
                     
                     # Telemetry logging
                     TelemetryLogger.log_query(
@@ -1784,8 +1904,11 @@ class RAGPipeline:
         # Fallback to standard router using the first structured query or original query if all fail
         fallback_query = structured_queries[0] if structured_queries else original_query
         logger.warning("All structured queries failed. Falling back to standard router with query: %r", fallback_query)
-        route_result = await self.router.route_query(fallback_query, tenant_id=str(self.tenant_id), user_id=user_id)
-        search_type = route_result.intent
+        with self._pipe_span("standard_router_fallback", input=fallback_query) as fb_rt_sp:
+            route_result = await self.router.route_query(fallback_query, tenant_id=str(self.tenant_id), user_id=user_id)
+            search_type = route_result.intent
+            if fb_rt_sp is not None:
+                fb_rt_sp.update(metadata={"intent": search_type.name, "confidence": route_result.confidence})
         
         rewritten_data = route_result.rewritten or {}
         extracted_keywords = rewritten_data.get("keywords", [])

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Callable, Set, Tuple
 from pydantic import BaseModel, Field
 from ....core.config import get_settings
+from ....core.observability import safe_span_update, sanitize_source_label, stage_span
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -637,7 +638,22 @@ class ScraperService:
             client = GCrawlClient()
             crawler = WebsiteCrawler(client=client, progress_cb=progress_cb)
 
-            documents = await crawler.run_pipeline(url, crawl_type=crawl_type, context=context)
+            with stage_span(
+                "website_crawl_pipeline",
+                input={"url": sanitize_source_label(url), "crawl_type": crawl_type},
+                metadata={"provider": provider, "crawl_type": crawl_type},
+                omit_content=True,
+            ) as crawl_sp:
+                documents = await crawler.run_pipeline(url, crawl_type=crawl_type, context=context)
+                safe_span_update(
+                    crawl_sp,
+                    output={
+                        "documents_extracted": len(documents),
+                        "links_found": context.links_found,
+                        "pages_scraped": context.pages_scraped,
+                        "pages_failed": context.pages_failed,
+                    },
+                )
             return [doc.to_legacy_dict() for doc in documents]
 
         except InvalidURLException as e:
@@ -766,64 +782,73 @@ class ScraperService:
         
         logger.info(f"Bulk scraping {len(urls)} user-selected URLs in parallel sub-batches of {batch_size} (timeout per sub-batch: {sub_batch_timeout}s)...")
         
-        all_documents = []
-        failed_urls = []
-        
-        async def process_sub_batch(sub_urls: List[str]) -> Tuple[List[WebsiteDocument], List[str]]:
-            crawler = WebsiteCrawler(client=client, config=config)
-            batch_docs: List[WebsiteDocument] = []
-            batch_failed: List[str] = []
-
-            try:
-                async def scrape_sub_batch():
-                    gsearch_id = await crawler.scrape(sub_urls, context)
-                    scraped_data = await crawler.poll_scraping(gsearch_id, context)
-                    return crawler.convert(scraped_data, root_url, context)
-                
-                batch_docs = await asyncio.wait_for(scrape_sub_batch(), timeout=sub_batch_timeout)
-            except asyncio.TimeoutError:
-                logger.warning(f"Scraping sub-batch timed out after {sub_batch_timeout}s for: {sub_urls}. Trying direct fetch fallback.")
-                batch_docs = []
-            except Exception as e:
-                logger.warning(f"Scraping sub-batch failed ({e}) for: {sub_urls}. Trying direct fetch fallback.")
-                batch_docs = []
-
-            # Check which URLs succeeded from GCrawl
-            succeeded_urls = {doc.url.rstrip("/").lower() for doc in batch_docs}
-
-            # For any URL in sub_urls that did not succeed in GCrawl, attempt direct fallback
-            for u in sub_urls:
-                norm_u = u.rstrip("/").lower()
-                matched = any(norm_u == s or norm_u.endswith(s.replace("https://", "").replace("http://", "")) for s in succeeded_urls)
-                if not matched:
-                    logger.info(f"URL {u} was not successfully returned by GCrawl. Attempting direct fallback fetch...")
-                    direct_doc = await ScraperService.extract_url_direct(u)
-                    if direct_doc:
-                        batch_docs.append(direct_doc)
-                    else:
-                        batch_failed.append(u)
-
-            return batch_docs, batch_failed
-
-        # Create tasks for all sub-batches
-        tasks = []
-        for i in range(0, len(urls), batch_size):
-            tasks.append(process_sub_batch(urls[i:i+batch_size]))
+        with stage_span(
+            "website_bulk_scrape_selected_urls",
+            input={"url_count": len(urls), "batch_size": batch_size},
+            omit_content=True,
+        ) as bulk_sp:
+            all_documents = []
+            failed_urls = []
             
-        results = await asyncio.gather(*tasks)
-        
-        for docs, failed in results:
-            if docs:
-                all_documents.extend([doc.to_legacy_dict() for doc in docs])
-            if failed:
-                failed_urls.extend(failed)
+            async def process_sub_batch(sub_urls: List[str]) -> Tuple[List[WebsiteDocument], List[str]]:
+                crawler = WebsiteCrawler(client=client, config=config)
+                batch_docs: List[WebsiteDocument] = []
+                batch_failed: List[str] = []
+
+                try:
+                    async def scrape_sub_batch():
+                        gsearch_id = await crawler.scrape(sub_urls, context)
+                        scraped_data = await crawler.poll_scraping(gsearch_id, context)
+                        return crawler.convert(scraped_data, root_url, context)
+                    
+                    batch_docs = await asyncio.wait_for(scrape_sub_batch(), timeout=sub_batch_timeout)
+                except asyncio.TimeoutError:
+                    logger.warning(f"Scraping sub-batch timed out after {sub_batch_timeout}s for: {sub_urls}. Trying direct fetch fallback.")
+                    batch_docs = []
+                except Exception as e:
+                    logger.warning(f"Scraping sub-batch failed ({e}) for: {sub_urls}. Trying direct fetch fallback.")
+                    batch_docs = []
+
+                # Check which URLs succeeded from GCrawl
+                succeeded_urls = {doc.url.rstrip("/").lower() for doc in batch_docs}
+
+                # For any URL in sub_urls that did not succeed in GCrawl, attempt direct fallback
+                for u in sub_urls:
+                    norm_u = u.rstrip("/").lower()
+                    matched = any(norm_u == s or norm_u.endswith(s.replace("https://", "").replace("http://", "")) for s in succeeded_urls)
+                    if not matched:
+                        logger.info(f"URL {u} was not successfully returned by GCrawl. Attempting direct fallback fetch...")
+                        direct_doc = await ScraperService.extract_url_direct(u)
+                        if direct_doc:
+                            batch_docs.append(direct_doc)
+                        else:
+                            batch_failed.append(u)
+
+                return batch_docs, batch_failed
+
+            # Create tasks for all sub-batches
+            tasks = []
+            for i in range(0, len(urls), batch_size):
+                tasks.append(process_sub_batch(urls[i:i+batch_size]))
                 
-        if failed_urls:
-            logger.warning(f"Scraping completed with partial failures. {len(all_documents)} succeeded, {len(failed_urls)} failed: {failed_urls}")
-        else:
-            logger.info(f"Scraping successfully completed for all {len(urls)} URLs.")
+            results = await asyncio.gather(*tasks)
             
-        return all_documents, failed_urls
+            for docs, failed in results:
+                if docs:
+                    all_documents.extend([doc.to_legacy_dict() for doc in docs])
+                if failed:
+                    failed_urls.extend(failed)
+                    
+            safe_span_update(
+                bulk_sp,
+                output={"succeeded_count": len(all_documents), "failed_count": len(failed_urls)},
+            )
+            if failed_urls:
+                logger.warning(f"Scraping completed with partial failures. {len(all_documents)} succeeded, {len(failed_urls)} failed: {failed_urls}")
+            else:
+                logger.info(f"Scraping successfully completed for all {len(urls)} URLs.")
+                
+            return all_documents, failed_urls
 
 
 

@@ -494,7 +494,7 @@ class Settings(BaseSettings):
     db_kb_deterministic_answer_enabled: bool = True
     db_kb_pipeline_mode: str = "grounded_docs"  # "grounded_docs" (D:\DB\main architecture) or "legacy_planner"
 
-    # ============= LANGFUSE OBSERVABILITY (INSTANT PDF ONLY) =============
+    # ============= LANGFUSE OBSERVABILITY (APPLICATION-WIDE) =============
     langfuse_enabled: bool = False
     langfuse_public_key: Optional[str] = None
     langfuse_secret_key: Optional[str] = None
@@ -509,6 +509,11 @@ class Settings(BaseSettings):
     langfuse_capture_full_text: bool = False
     langfuse_input_preview_chars: int = 500
     langfuse_output_preview_chars: int = 800
+    langfuse_trace_embed: bool = False
+    langfuse_trace_background_jobs: bool = True
+    langfuse_trace_ingestion_chunks: bool = False
+    langfuse_trace_unparented_gateway: bool = True
+    langfuse_service_name: str = "gsearchai-backend"
 
     # ============= PRIVACY GATEWAY (PHASE 1 & 2) =============
     privacy_gateway_enabled: bool = True

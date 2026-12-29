@@ -11,6 +11,8 @@ import uuid
 import logging
 
 from app.core.database import get_db
+from app.core.observability import extract_traceparent
+from app.modules.database_knowledgebase.observability.langfuse_bridge import dbkb_workflow_trace
 from .service import NewDBService
 from .schemas import (
     DBConnectionConfig,
@@ -33,7 +35,11 @@ router = APIRouter(
 def get_new_db_service(request: Request, db: AsyncSession = Depends(get_db)) -> NewDBService:
     """Dependency helper injecting tenant-scoped NewDBService."""
     tenant_id = str(getattr(request.state, "tenant_id", "00000000-0000-0000-0000-000000000000"))
-    return NewDBService(db=db, tenant_id=tenant_id)
+    user_id = getattr(getattr(request, "state", None), "user_id", None)
+    svc = NewDBService(db=db, tenant_id=tenant_id, user_id=user_id)
+    svc._request_id = getattr(getattr(request, "state", None), "request_id", None)
+    svc._trace_correlation = extract_traceparent(getattr(request, "headers", None))
+    return svc
 
 
 @router.post(
@@ -82,7 +88,17 @@ async def sync_database(
     service: NewDBService = Depends(get_new_db_service),
 ):
     try:
-        return await service.sync_database(kb_id=id)
+        with dbkb_workflow_trace(
+            name="new_db_sync",
+            module="new_db",
+            entry_point="new_db_http",
+            tenant_id=service.tenant_id,
+            user_id=getattr(service, "user_id", None),
+            kb_id=id,
+            request_id=getattr(service, "_request_id", None),
+            correlation=getattr(service, "_trace_correlation", None),
+        ):
+            return await service.sync_database(kb_id=id)
     except Exception as e:
         logger.error(f"[NEW_DB] Sync failed for KB {id}: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Sync failed: {e}")
@@ -100,13 +116,25 @@ async def query_database(
     service: NewDBService = Depends(get_new_db_service),
 ):
     try:
-        return await service.query_database(
+        with dbkb_workflow_trace(
+            name="new_db_query",
+            module="new_db",
+            entry_point="new_db_http",
+            tenant_id=service.tenant_id,
+            user_id=getattr(service, "user_id", None),
             kb_id=id,
-            user_query=payload.query,
-            top_k=payload.top_k_tables,
-            model=payload.model,
-            resolved_entities=payload.resolved_entities,
-        )
+            request_id=getattr(service, "_request_id", None),
+            query=payload.query,
+            correlation=getattr(service, "_trace_correlation", None),
+            metadata={"top_k_tables": payload.top_k_tables, "model": payload.model},
+        ):
+            return await service.query_database(
+                kb_id=id,
+                user_query=payload.query,
+                top_k=payload.top_k_tables,
+                model=payload.model,
+                resolved_entities=payload.resolved_entities,
+            )
     except ValueError as val_err:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(val_err))
     except Exception as e:

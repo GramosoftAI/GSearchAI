@@ -48,6 +48,11 @@ from app.core.embeddings import EmbeddingGenerator
 from ..adapters.phase1_adapter import Phase1Adapter
 from ..models.knowledge_items import KB2QueryMemory, KB2KnowledgeItem
 from ..sensitivity import is_sensitive_column, is_sensitive_for_values
+from ...observability.langfuse_bridge import (
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+)
 from .analyzer import QuestionAnalyzer, QuestionFrame
 from .table_retriever import TableRetriever, TableCandidate
 from .column_retriever import ColumnRetriever, ColumnCandidate, TableColumnBundle
@@ -279,6 +284,42 @@ class ContextPackBuilder:
         clarification_answers: Optional[Dict[str, Any]] = None,
     ) -> ContextPack:
         """Run complete retrieval pipeline and produce token-bounded ContextPack."""
+        with dbkb_workflow_trace(
+            name="context_pack_build",
+            module="database_knowledgebase",
+            entry_point="context_pack_builder",
+            tenant_id=self.tenant_id,
+            kb_id=db_knowledgebase_id,
+            query=question,
+            metadata={"token_budget": self.token_budget},
+        ) as obs:
+            pack = await self._build_impl(
+                db_knowledgebase_id=db_knowledgebase_id,
+                question=question,
+                reference_date=reference_date,
+                clarification_answers=clarification_answers,
+            )
+            obs.set_output(
+                {
+                    "tables_count": len(pack.tables),
+                    "columns_count": len(pack.columns),
+                    "joins_count": len(pack.joins),
+                    "entities_count": len(pack.entities),
+                    "confidence": pack.confidence,
+                    "tokens_used": pack.tokens_used,
+                    "unanswerable": bool((pack.unanswerable or {}).get("flag")),
+                }
+            )
+            return pack
+
+    async def _build_impl(
+        self,
+        db_knowledgebase_id: uuid.UUID,
+        question: str,
+        reference_date: Optional[date] = None,
+        clarification_answers: Optional[Dict[str, Any]] = None,
+    ) -> ContextPack:
+        """Internal ContextPack assembly pipeline."""
         timings: Dict[str, float] = {}
 
         # 1. Question Analyzer (Instant in-memory parsing)
@@ -289,10 +330,11 @@ class ContextPackBuilder:
         if not self.session_factory:
             # Sequential execution fallback for environments without a session pool (e.g. SQLite / single-session mocks)
             t1 = time.perf_counter()
-            entity_res: EntityResolutionResult = await self.entity_resolver.resolve(
-                db_knowledgebase_id=db_knowledgebase_id,
-                frame=frame,
-            )
+            with dbkb_stage_span("entity_resolution"):
+                entity_res: EntityResolutionResult = await self.entity_resolver.resolve(
+                    db_knowledgebase_id=db_knowledgebase_id,
+                    frame=frame,
+                )
             timings["entity_resolution_ms"] = round((time.perf_counter() - t1) * 1000, 2)
 
             if entity_res.unanswerable:
@@ -306,21 +348,24 @@ class ContextPackBuilder:
             t_emb_start = time.perf_counter()
             query_embedding: Optional[List[float]] = None
             try:
-                query_embedding = await EmbeddingGenerator.generate_embedding(
-                    question,
-                    is_query=True,
-                )
+                with dbkb_stage_span("query_embedding_generation"):
+                    query_embedding = await EmbeddingGenerator.generate_embedding(
+                        question,
+                        is_query=True,
+                    )
             except Exception as e:
                 logger.warning(f"[ContextPackBuilder] Failed to generate query embedding: {e}")
             timings["embedding_ms"] = round((time.perf_counter() - t_emb_start) * 1000, 2)
 
             t2 = time.perf_counter()
-            raw_c_tables: List[TableCandidate] = await self.table_retriever.retrieve_tables(
-                db_knowledgebase_id=db_knowledgebase_id,
-                frame=frame,
-                top_k=8,
-                query_embedding=query_embedding,
-            )
+            with dbkb_stage_span("table_retrieval") as tbl_sp:
+                raw_c_tables: List[TableCandidate] = await self.table_retriever.retrieve_tables(
+                    db_knowledgebase_id=db_knowledgebase_id,
+                    frame=frame,
+                    top_k=8,
+                    query_embedding=query_embedding,
+                )
+                safe_stage_update(tbl_sp, output={"candidates_count": len(raw_c_tables)})
             timings["table_retrieval_ms"] = round((time.perf_counter() - t2) * 1000, 2)
             if hasattr(raw_c_tables, "stage_timings"):
                 timings["table_fts_ms"] = raw_c_tables.stage_timings.get("table_fts_ms", 0.0)
@@ -340,13 +385,14 @@ class ContextPackBuilder:
             )
 
             t3 = time.perf_counter()
-            column_bundles: List[TableColumnBundle] = await self.column_retriever.retrieve_for_tables(
-                db_knowledgebase_id=db_knowledgebase_id,
-                frame=frame,
-                candidate_tables=candidate_tables,
-                top_k_columns_per_table=5,
-                query_embedding=query_embedding,
-            )
+            with dbkb_stage_span("column_retrieval"):
+                column_bundles: List[TableColumnBundle] = await self.column_retriever.retrieve_for_tables(
+                    db_knowledgebase_id=db_knowledgebase_id,
+                    frame=frame,
+                    candidate_tables=candidate_tables,
+                    top_k_columns_per_table=5,
+                    query_embedding=query_embedding,
+                )
             timings["column_retrieval_ms"] = round((time.perf_counter() - t3) * 1000, 2)
 
             t4 = time.perf_counter()
@@ -382,21 +428,24 @@ class ContextPackBuilder:
                 t_emb_start = time.perf_counter()
                 query_embedding: Optional[List[float]] = None
                 try:
-                    query_embedding = await EmbeddingGenerator.generate_embedding(
-                        question,
-                        is_query=True,
-                    )
+                    with dbkb_stage_span("query_embedding_generation"):
+                        query_embedding = await EmbeddingGenerator.generate_embedding(
+                            question,
+                            is_query=True,
+                        )
                 except Exception as e:
                     logger.warning(f"[ContextPackBuilder] Failed to generate query embedding: {e}")
                 timings["embedding_ms"] = round((time.perf_counter() - t_emb_start) * 1000, 2)
 
                 t2 = time.perf_counter()
-                c_tables = await self.table_retriever.retrieve_tables(
-                    db_knowledgebase_id=db_knowledgebase_id,
-                    frame=frame,
-                    top_k=8,
-                    query_embedding=query_embedding,
-                )
+                with dbkb_stage_span("table_retrieval") as tbl_sp:
+                    c_tables = await self.table_retriever.retrieve_tables(
+                        db_knowledgebase_id=db_knowledgebase_id,
+                        frame=frame,
+                        top_k=8,
+                        query_embedding=query_embedding,
+                    )
+                    safe_stage_update(tbl_sp, output={"candidates_count": len(c_tables)})
                 timings["table_retrieval_ms"] = round((time.perf_counter() - t2) * 1000, 2)
                 if hasattr(c_tables, "stage_timings"):
                     timings["table_fts_ms"] = c_tables.stage_timings.get("table_fts_ms", 0.0)
@@ -406,14 +455,15 @@ class ContextPackBuilder:
             async def _run_entity_resolution():
                 t1 = time.perf_counter()
                 try:
-                    async with self._get_branch_session() as sess:
-                        res = await self.entity_resolver.resolve(
-                            db_knowledgebase_id=db_knowledgebase_id,
-                            frame=frame,
-                            session=sess,
-                        )
-                        timings["entity_resolution_ms"] = round((time.perf_counter() - t1) * 1000, 2)
-                        return res
+                    with dbkb_stage_span("entity_resolution"):
+                        async with self._get_branch_session() as sess:
+                            res = await self.entity_resolver.resolve(
+                                db_knowledgebase_id=db_knowledgebase_id,
+                                frame=frame,
+                                session=sess,
+                            )
+                            timings["entity_resolution_ms"] = round((time.perf_counter() - t1) * 1000, 2)
+                            return res
                 except Exception as e:
                     logger.error(f"[ContextPackBuilder] Entity resolution error: {e}")
                     timings["entity_resolution_ms"] = round((time.perf_counter() - t1) * 1000, 2)
@@ -489,10 +539,11 @@ class ContextPackBuilder:
             # 3. Retrieve columns for pruned candidates & Similar queries
             async def _run_columns():
                 t3 = time.perf_counter()
-                c_bundles = await self.column_retriever.retrieve_for_tables(
-                    db_knowledgebase_id=db_knowledgebase_id,
-                    frame=frame,
-                    candidate_tables=candidate_tables,
+                with dbkb_stage_span("column_retrieval"):
+                    c_bundles = await self.column_retriever.retrieve_for_tables(
+                        db_knowledgebase_id=db_knowledgebase_id,
+                        frame=frame,
+                        candidate_tables=candidate_tables,
                     top_k_columns_per_table=5,
                     query_embedding=query_embedding,
                 )

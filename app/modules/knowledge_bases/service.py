@@ -80,11 +80,16 @@ from ...core.config import get_settings
 
 from ...core.embeddings import EmbeddingGenerator
 
-
-
 from ...core.entity_extraction import EntityExtractor
 
-
+from ...core.observability import (
+    capture_trace_correlation,
+    get_active_trace,
+    safe_span_update,
+    sanitize_source_label,
+    stage_span,
+    workflow_trace,
+)
 
 from ...utils.formatters import format_success, format_error
 
@@ -1027,6 +1032,59 @@ class KnowledgeBaseService:
 
 
     async def ingest_document(
+        self,
+        kb_id: str,
+        document_text: str,
+        source: Optional[str] = None,
+        s3_path: Optional[str] = None,
+        parsed_path: Optional[str] = None,
+        document_category: str = "general_document",
+        structured_records: Optional[list] = None,
+        progress_callback: Optional[callable] = None,
+        documents_list: Optional[list] = None,
+    ) -> dict:
+        """
+        Ingest a document with FULL RAG INTELLIGENCE (Optimized).
+        """
+        async with workflow_trace(
+            name="kb_document_ingestion",
+            module="knowledge_bases",
+            entry_point="kb_service",
+            tenant_id=str(self.tenant_id),
+            session_id=f"ingestion-{kb_id}",
+            input={
+                "kb_id": kb_id,
+                "source": sanitize_source_label(source),
+                "document_category": document_category,
+                "char_count": len(document_text or ""),
+                "docs_count": len(documents_list or []),
+            },
+            metadata={"kb_id": kb_id, "document_category": document_category},
+            omit_content=True,
+        ) as wf_obs:
+            result = await self._ingest_document_impl(
+                kb_id=kb_id,
+                document_text=document_text,
+                source=source,
+                s3_path=s3_path,
+                parsed_path=parsed_path,
+                document_category=document_category,
+                structured_records=structured_records,
+                progress_callback=progress_callback,
+                documents_list=documents_list,
+            )
+            res_data = result.get("data") if isinstance(result, dict) else {}
+            wf_obs.set_output(
+                {
+                    "success": bool(result.get("success")) if isinstance(result, dict) else False,
+                    "chunks_created": (res_data or {}).get("chunks_created", 0) if isinstance(res_data, dict) else 0,
+                    "embeddings_generated": (res_data or {}).get("embeddings_generated", 0) if isinstance(res_data, dict) else 0,
+                    "entities_extracted": (res_data or {}).get("entities_extracted", 0) if isinstance(res_data, dict) else 0,
+                }
+            )
+            return result
+
+    async def _ingest_document_impl(
 
 
 
@@ -1280,6 +1338,18 @@ class KnowledgeBaseService:
 
             t_chunk_start = _time.time()
 
+            _chunk_trace = get_active_trace()
+            _chunk_span = (
+                _chunk_trace.start_span(
+                    "kb_chunking",
+                    input={"kb_id": kb_id, "source_type": source_type, "char_count": len(document_text or "")},
+                    metadata={"kb_id": kb_id, "source_type": source_type},
+                    omit_content=True,
+                )
+                if _chunk_trace is not None and not _chunk_trace.is_noop
+                else None
+            )
+
             if structured_records:
 
                 from ...core.structured_chunker import StructuredChunker
@@ -1474,11 +1544,19 @@ class KnowledgeBaseService:
 
             if not chunks:
 
+                if _chunk_span is not None:
+                    safe_span_update(_chunk_span, output={"chunk_count": 0})
+                    _chunk_span.end()
+
                 return format_error("Document produced no chunks", meta={"status_code": 400})
 
 
 
             t_chunk_end = _time.time()
+
+            if _chunk_span is not None:
+                safe_span_update(_chunk_span, output={"chunk_count": len(chunks), "source_type": source_type})
+                _chunk_span.end()
 
             logger.info(f" Chunked document into {len(chunks)} chunks using Adaptive/Structured Chunking ({source_type}) in {t_chunk_end - t_chunk_start:.1f}s")
 
@@ -1596,10 +1674,25 @@ class KnowledgeBaseService:
                 purpose="kb_chunk_embedding",
             )
 
-            embeddings, emb_tokens = await EmbeddingGenerator.generate_embeddings_batch_with_usage(
-                embedding_inputs,
-                privacy_context=kb_embed_ctx,
-            )
+            with stage_span(
+                "kb_chunk_embeddings",
+                input={"chunk_count": len(embedding_inputs)},
+                metadata={"kb_id": kb_id, "chunk_count": len(embedding_inputs)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as emb_sp:
+                embeddings, emb_tokens = await EmbeddingGenerator.generate_embeddings_batch_with_usage(
+                    embedding_inputs,
+                    privacy_context=kb_embed_ctx,
+                )
+                safe_span_update(
+                    emb_sp,
+                    output={
+                        "embedding_count": len(embeddings),
+                        "embedding_usage_count": emb_tokens,
+                        "usage_unit": "tokens",
+                    },
+                )
 
             audit_run.embedding_tokens = emb_tokens
 
@@ -1889,9 +1982,28 @@ class KnowledgeBaseService:
 
             t_extract_start = _time.time()
 
-            all_tasks = [safe_extract_unified(f"idx_{i}", chunks[i], i) for i in range(len(chunks))]
+            with stage_span(
+                "kb_unified_extraction",
+                input={"total_chunks": len(chunks), "skip_all": skip_all_llm_extraction},
+                metadata={"kb_id": kb_id, "total_chunks": len(chunks)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as ext_sp:
+                all_tasks = [safe_extract_unified(f"idx_{i}", chunks[i], i) for i in range(len(chunks))]
 
-            unified_results = await asyncio.gather(*all_tasks)
+                unified_results = await asyncio.gather(*all_tasks)
+
+                safe_span_update(
+                    ext_sp,
+                    output={
+                        "total_chunks": len(chunks),
+                        "processed": routing_stats["processed"],
+                        "kg_calls": routing_stats["kg_calls"],
+                        "fluff_skipped": routing_stats["fluff"],
+                        "cache_hits": routing_stats["cache_hits"],
+                        "fast_regex": routing_stats["fast_regex"],
+                    },
+                )
 
             t_extract_end = _time.time()
 
@@ -2493,6 +2605,63 @@ class KnowledgeBaseService:
 
                 has_triplets: bool,
 
+                t_results: list,
+
+                trace_correlation=None,
+
+            ):
+
+                async with workflow_trace(
+                    name="kb_background_neo4j_sync",
+                    module="knowledge_bases",
+                    entry_point="background_task",
+                    tenant_id=str(tenant_id_str),
+                    session_id=f"ingestion-{kb_id_str}",
+                    correlation=trace_correlation,
+                    link_as_child=False,
+                    is_background_job=True,
+                    detach_from_parent=True,
+                    flush_on_exit=True,
+                    metadata={
+                        "kb_id": kb_id_str,
+                        "chunk_count": len(c_data),
+                        "has_triplets": bool(has_triplets),
+                    },
+                    omit_content=True,
+                ):
+                    await _run_neo4j_sync_impl(
+                        neo4j_repo,
+                        tenant_id_str,
+                        kb_id_str,
+                        doc_filename,
+                        c_data,
+                        n_data,
+                        s_pairs,
+                        m_data,
+                        has_triplets,
+                        t_results,
+                    )
+
+            async def _run_neo4j_sync_impl(
+
+                neo4j_repo,
+
+                tenant_id_str: str,
+
+                kb_id_str: str,
+
+                doc_filename: str,
+
+                c_data: list,
+
+                n_data: list,
+
+                s_pairs: list,
+
+                m_data: list,
+
+                has_triplets: bool,
+
                 t_results: list
 
             ):
@@ -2755,6 +2924,8 @@ class KnowledgeBaseService:
 
             # Start Neo4j sync in background only after PostgreSQL commit succeeds
 
+            bg_corr = capture_trace_correlation(source_module="knowledge_base_service")
+
             asyncio.create_task(run_neo4j_sync_async(
 
                 self.neo4j_repo,
@@ -2775,7 +2946,9 @@ class KnowledgeBaseService:
 
                 use_triplets,
 
-                triplet_results if use_triplets else []
+                triplet_results if use_triplets else [],
+
+                trace_correlation=bg_corr,
 
             ))
 
@@ -2785,7 +2958,7 @@ class KnowledgeBaseService:
 
             from .tasks import generate_kb_noisy_words
 
-            asyncio.create_task(generate_kb_noisy_words(kb_id, str(self.tenant_id)))
+            asyncio.create_task(generate_kb_noisy_words(kb_id, str(self.tenant_id), trace_correlation=bg_corr))
 
 
 
@@ -2814,6 +2987,10 @@ class KnowledgeBaseService:
 
 
         except Exception as e:
+
+            if "_chunk_span" in locals() and _chunk_span is not None and not _chunk_span._ended:
+                _chunk_span.set_error(e)
+                _chunk_span.end()
 
             from sqlalchemy import inspect as sa_inspect
 
@@ -2918,6 +3095,50 @@ class KnowledgeBaseService:
 
 
     async def ingest_excel_or_csv(
+        self,
+        kb_id: str,
+        file_bytes: bytes,
+        filename: str,
+        mime_type: Optional[str] = None,
+        source: Optional[str] = None,
+        s3_path: Optional[str] = None,
+    ) -> dict:
+        """
+        Ingest an Excel or CSV file by parsing it, discovering relationships,
+        and loading structured chunks & entities into PostgreSQL & Neo4j.
+        """
+        async with workflow_trace(
+            name="kb_ingest_excel_or_csv",
+            module="knowledge_bases",
+            entry_point="kb_service",
+            tenant_id=str(self.tenant_id),
+            session_id=f"ingestion-{kb_id}",
+            input={
+                "kb_id": kb_id,
+                "filename": sanitize_source_label(filename),
+                "byte_count": len(file_bytes),
+            },
+            metadata={"kb_id": kb_id},
+            omit_content=True,
+        ) as obs:
+            res = await self._ingest_excel_or_csv_impl(
+                kb_id=kb_id,
+                file_bytes=file_bytes,
+                filename=filename,
+                mime_type=mime_type,
+                source=source,
+                s3_path=s3_path,
+            )
+            res_data = res.get("data") if isinstance(res, dict) else {}
+            obs.set_output(
+                {
+                    "success": bool(res.get("success")) if isinstance(res, dict) else False,
+                    "chunks_created": (res_data or {}).get("chunks_created", 0) if isinstance(res_data, dict) else 0,
+                }
+            )
+            return res
+
+    async def _ingest_excel_or_csv_impl(
 
 
 
@@ -3185,27 +3406,43 @@ class KnowledgeBaseService:
 
             # Trigger graph cleanup asynchronously in the background
 
-            async def run_cleanup_async(tenant_id_str: str, kb_id_str: str):
+            cleanup_corr = capture_trace_correlation(source_module="knowledge_base_service")
 
-                try:
+            async def run_cleanup_async(tenant_id_str: str, kb_id_str: str, trace_correlation=None):
 
-                    logger.info(f"Background graph cleanup started for tenant {tenant_id_str} and KB {kb_id_str}...")
+                async with workflow_trace(
+                    name="kb_excel_background_graph_cleanup",
+                    module="graph_cleanup",
+                    entry_point="background_task",
+                    tenant_id=tenant_id_str,
+                    session_id=f"ingestion-{kb_id_str}",
+                    correlation=trace_correlation,
+                    link_as_child=False,
+                    is_background_job=True,
+                    detach_from_parent=True,
+                    flush_on_exit=True,
+                    metadata={"kb_id": kb_id_str},
+                    omit_content=True,
+                ):
+                    try:
 
-                    from ...core.graph_cleanup import GraphCleanupService
+                        logger.info(f"Background graph cleanup started for tenant {tenant_id_str} and KB {kb_id_str}...")
 
-                    cleanup_service = GraphCleanupService(tenant_id=tenant_id_str, kb_id=kb_id_str)
+                        from ...core.graph_cleanup import GraphCleanupService
 
-                    stats = await cleanup_service.cleanup_graph()
+                        cleanup_service = GraphCleanupService(tenant_id=tenant_id_str, kb_id=kb_id_str)
 
-                    logger.info(f"Background graph cleanup completed for tenant {tenant_id_str} and KB {kb_id_str}: {stats}")
+                        stats = await cleanup_service.cleanup_graph()
 
-                except Exception as cleanup_err:
+                        logger.info(f"Background graph cleanup completed for tenant {tenant_id_str} and KB {kb_id_str}: {stats}")
 
-                    logger.error(f"Background graph cleanup failed for tenant {tenant_id_str} and KB {kb_id_str}: {cleanup_err}", exc_info=True)
+                    except Exception as cleanup_err:
+
+                        logger.error(f"Background graph cleanup failed for tenant {tenant_id_str} and KB {kb_id_str}: {cleanup_err}", exc_info=True)
 
 
 
-            asyncio.create_task(run_cleanup_async(str(self.tenant_id), str(kb_id)))
+            asyncio.create_task(run_cleanup_async(str(self.tenant_id), str(kb_id), trace_correlation=cleanup_corr))
 
 
 
@@ -5307,7 +5544,15 @@ class KnowledgeBaseService:
                 )
             )
             with ctx_mgr:
-                embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts)
+                with stage_span(
+                    "kb_database_sync_embeddings",
+                    input={"chunk_count": len(texts)},
+                    metadata={"kb_id": str(kb.id), "chunk_count": len(texts)},
+                    omit_content=True,
+                    aggregate_gateway=True,
+                ) as dbs_sp:
+                    embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts)
+                    safe_span_update(dbs_sp, output={"embedding_count": len(embeddings)})
 
 
 
@@ -5833,11 +6078,27 @@ class KnowledgeBaseService:
 
         sync_start_timestamp = int(sync_start_time * 1000)
 
-
-
-        
-
-
+        crawl_sp_cm = None
+        crawl_sp = None
+        wf_cm = workflow_trace(
+            name="kb_sync_google_drive",
+            module="google_drive_connector",
+            entry_point="knowledge_bases.service.sync_google_drive_source",
+            tenant_id=str(self.tenant_id),
+            user_id="system",
+            session_id=f"kb-{kb_id}",
+            reuse_active_trace=True,
+            omit_content=True,
+            tags=["connector", "google_drive", "sync"],
+            metadata={
+                "kb_id": str(kb_id),
+                "folder_url_count": len(folder_urls or []),
+                "file_id_count": len(file_ids or []),
+                "folder_id_count": len(folder_ids or []),
+            },
+        )
+        obs = await wf_cm.__aenter__()
+        wf_exc_info = (None, None, None)
 
         try:
 
@@ -6272,6 +6533,15 @@ class KnowledgeBaseService:
             
 
 
+
+            crawl_sp_cm = stage_span(
+                "crawl_and_ingest_drive",
+                metadata={
+                    "kb_id": str(kb_id),
+                    "selective": bool(file_ids or folder_ids),
+                },
+            )
+            crawl_sp = crawl_sp_cm.__enter__()
 
             async for item in generator:
 
@@ -7061,6 +7331,20 @@ class KnowledgeBaseService:
 
 
 
+            if crawl_sp is not None:
+                safe_span_update(
+                    crawl_sp,
+                    metadata={
+                        "files_synced": files_synced,
+                        "folders_synced": folders_synced,
+                        "partial_failure_count": len(partial_failures),
+                    },
+                )
+            if crawl_sp_cm is not None:
+                crawl_sp_cm.__exit__(None, None, None)
+                crawl_sp_cm = None
+                crawl_sp = None
+
             # Ensure initial root_kb has its clean final name if only 1 file or if named
 
             if synced_filenames and len(synced_filenames) == 1:
@@ -7115,6 +7399,7 @@ class KnowledgeBaseService:
 
 
 
+                obs.set_error("duplicate_skipped")
                 return format_error(
 
                     f"File(s) already uploaded: {', '.join(dup_files)}. Duplicates are not allowed.",
@@ -7133,6 +7418,15 @@ class KnowledgeBaseService:
 
 
 
+            obs.set_output(
+                {
+                    "success": True,
+                    "kb_id": kb_id,
+                    "files_synced": files_synced,
+                    "folders_synced": folders_synced,
+                    "partial_failure_count": len(partial_failures),
+                }
+            )
             return format_success(
 
 
@@ -7196,10 +7490,22 @@ class KnowledgeBaseService:
 
 
             logger.error(f" Google Drive synchronization failed: {e}", exc_info=True)
-
-
-
+            if crawl_sp is not None:
+                crawl_sp.set_error(e)
+            obs.set_error(e)
             return format_error(f"Failed to synchronize Google Drive: {str(e)}")
+        except BaseException as _wf_exc:
+            wf_exc_info = (type(_wf_exc), _wf_exc, _wf_exc.__traceback__)
+            raise
+        finally:
+            if crawl_sp_cm is not None:
+                try:
+                    crawl_sp_cm.__exit__(*wf_exc_info)
+                except Exception:
+                    pass
+                crawl_sp_cm = None
+                crawl_sp = None
+            await wf_cm.__aexit__(*wf_exc_info)
 
 
 
@@ -7423,7 +7729,27 @@ class KnowledgeBaseService:
 
         sync_start_timestamp = int(sync_start_time * 1000)
 
-        
+        sp_crawl_cm = None
+        sp_crawl_sp = None
+        sp_wf_cm = workflow_trace(
+            name="kb_sync_sharepoint",
+            module="sharepoint_connector",
+            entry_point="knowledge_bases.service.sync_sharepoint_source",
+            tenant_id=str(self.tenant_id),
+            user_id="system",
+            session_id=f"kb-{kb_id}",
+            reuse_active_trace=True,
+            omit_content=True,
+            tags=["connector", "sharepoint", "sync"],
+            metadata={
+                "kb_id": str(kb_id),
+                "site_url_count": len(site_urls or []),
+                "file_id_count": len(file_ids or []),
+                "folder_id_count": len(folder_ids or []),
+            },
+        )
+        sp_obs = await sp_wf_cm.__aenter__()
+        sp_exc_info = (None, None, None)
 
         try:
 
@@ -7553,7 +7879,14 @@ class KnowledgeBaseService:
 
                 generator = connector.load_from_checkpoint(0.0, 0.0, checkpoint)
 
-            
+            sp_crawl_cm = stage_span(
+                "crawl_and_ingest_sharepoint",
+                metadata={
+                    "kb_id": str(kb_id),
+                    "selective": bool(file_ids or folder_ids),
+                },
+            )
+            sp_crawl_sp = sp_crawl_cm.__enter__()
 
             async for item in generator:
 
@@ -7923,6 +8256,20 @@ class KnowledgeBaseService:
 
             
 
+            if sp_crawl_sp is not None:
+                safe_span_update(
+                    sp_crawl_sp,
+                    metadata={
+                        "files_synced": files_synced,
+                        "folders_synced": folders_synced,
+                        "partial_failure_count": len(partial_failures),
+                    },
+                )
+            if sp_crawl_cm is not None:
+                sp_crawl_cm.__exit__(None, None, None)
+                sp_crawl_cm = None
+                sp_crawl_sp = None
+
             if synced_filenames:
 
                 final_kb_name = f"{synced_filenames[0]} (sharepoint)" if len(synced_filenames) == 1 else f"{synced_filenames[0]} + {len(synced_filenames) - 1} files (sharepoint)"
@@ -7979,6 +8326,7 @@ class KnowledgeBaseService:
 
 
 
+                sp_obs.set_error("duplicate_skipped")
                 return format_error(
 
                     f"File(s) already uploaded: {', '.join(dup_files)}. Duplicates are not allowed.",
@@ -8027,6 +8375,14 @@ class KnowledgeBaseService:
 
 
 
+            sp_obs.set_output(
+                {
+                    "success": True,
+                    "kb_id": kb_id,
+                    "files_synced": files_synced,
+                    "folders_synced": folders_synced,
+                }
+            )
             return format_success(
 
                 {
@@ -8052,8 +8408,22 @@ class KnowledgeBaseService:
         except Exception as e:
 
             logger.error(f" SharePoint synchronization failed: {e}", exc_info=True)
-
+            if sp_crawl_sp is not None:
+                sp_crawl_sp.set_error(e)
+            sp_obs.set_error(e)
             return format_error(f"Failed to synchronize SharePoint: {str(e)}")
+        except BaseException as _sp_exc:
+            sp_exc_info = (type(_sp_exc), _sp_exc, _sp_exc.__traceback__)
+            raise
+        finally:
+            if sp_crawl_cm is not None:
+                try:
+                    sp_crawl_cm.__exit__(*sp_exc_info)
+                except Exception:
+                    pass
+                sp_crawl_cm = None
+                sp_crawl_sp = None
+            await sp_wf_cm.__aexit__(*sp_exc_info)
 
 
 
@@ -8123,6 +8493,27 @@ class KnowledgeBaseService:
 
         sync_start_time = time.time()
         sync_start_timestamp = int(sync_start_time * 1000)
+
+        od_crawl_cm = None
+        od_crawl_sp = None
+        od_wf_cm = workflow_trace(
+            name="kb_sync_onedrive",
+            module="onedrive_connector",
+            entry_point="knowledge_bases.service.sync_onedrive_source",
+            tenant_id=str(self.tenant_id),
+            user_id="system",
+            session_id=f"kb-{kb_id}",
+            reuse_active_trace=True,
+            omit_content=True,
+            tags=["connector", "onedrive", "sync"],
+            metadata={
+                "kb_id": str(kb_id),
+                "file_id_count": len(file_ids or []),
+                "folder_id_count": len(folder_ids or []),
+            },
+        )
+        od_obs = await od_wf_cm.__aenter__()
+        od_exc_info = (None, None, None)
 
         try:
             from app.modules.connectors.onedrive.crawler import OneDriveConnector
@@ -8208,6 +8599,15 @@ class KnowledgeBaseService:
                                     }
                                 )
                 pipeline_stream = full_drive_generator()
+
+            od_crawl_cm = stage_span(
+                "crawl_and_ingest_onedrive",
+                metadata={
+                    "kb_id": str(kb_id),
+                    "selective": bool(file_ids or folder_ids),
+                },
+            )
+            od_crawl_sp = od_crawl_cm.__enter__()
 
             async for item in pipeline_stream:
                 if isinstance(item, HierarchyNode):
@@ -8361,6 +8761,20 @@ class KnowledgeBaseService:
                                     "filename": filename
                                 })
 
+            if od_crawl_sp is not None:
+                safe_span_update(
+                    od_crawl_sp,
+                    metadata={
+                        "files_synced": files_synced,
+                        "folders_synced": folders_synced,
+                        "partial_failure_count": len(partial_failures),
+                    },
+                )
+            if od_crawl_cm is not None:
+                od_crawl_cm.__exit__(None, None, None)
+                od_crawl_cm = None
+                od_crawl_sp = None
+
             if synced_filenames:
                 final_kb_name = f"{synced_filenames[0]} (onedrive)" if len(synced_filenames) == 1 else f"{synced_filenames[0]} + {len(synced_filenames) - 1} files (onedrive)"
             else:
@@ -8382,6 +8796,14 @@ class KnowledgeBaseService:
             except Exception as final_name_err:
                 logger.warning(f"Failed to update final KB name for OneDrive: {final_name_err}")
 
+            od_obs.set_output(
+                {
+                    "success": True,
+                    "kb_id": kb_id,
+                    "files_synced": files_synced,
+                    "folders_synced": folders_synced,
+                }
+            )
             return format_success(
                 {
                     "success": True,
@@ -8394,7 +8816,22 @@ class KnowledgeBaseService:
             )
         except Exception as e:
             logger.error(f"OneDrive synchronization failed: {e}", exc_info=True)
+            if od_crawl_sp is not None:
+                od_crawl_sp.set_error(e)
+            od_obs.set_error(e)
             return format_error(f"Failed to synchronize OneDrive: {str(e)}")
+        except BaseException as _od_exc:
+            od_exc_info = (type(_od_exc), _od_exc, _od_exc.__traceback__)
+            raise
+        finally:
+            if od_crawl_cm is not None:
+                try:
+                    od_crawl_cm.__exit__(*od_exc_info)
+                except Exception:
+                    pass
+                od_crawl_cm = None
+                od_crawl_sp = None
+            await od_wf_cm.__aexit__(*od_exc_info)
 
 
 
@@ -8421,111 +8858,120 @@ class KnowledgeBaseService:
 
         sync_start_time = time.time()
 
-        
+        async with workflow_trace(
+            name="kb_sync_gmail",
+            module="gmail_connector",
+            entry_point="knowledge_bases.service.sync_gmail_source",
+            tenant_id=str(self.tenant_id),
+            user_id="system",
+            session_id=f"kb-{kb_id}",
+            reuse_active_trace=True,
+            omit_content=True,
+            tags=["connector", "gmail", "sync"],
+            metadata={
+                "kb_id": str(kb_id),
+                "folder_count": len(sync_req.get("folder_ids") or []),
+            },
+        ) as obs:
+            query = select(KnowledgeBase).where(KnowledgeBase.id == uuid.UUID(kb_id), KnowledgeBase.tenant_id == self.tenant_id)
 
-        query = select(KnowledgeBase).where(KnowledgeBase.id == uuid.UUID(kb_id), KnowledgeBase.tenant_id == self.tenant_id)
+            res = await self.db.execute(query)
 
-        res = await self.db.execute(query)
+            pg_kb = res.scalar_one_or_none()
 
-        pg_kb = res.scalar_one_or_none()
+            if not pg_kb:
 
-        if not pg_kb:
+                obs.set_error("KB_NOT_FOUND")
+                return format_error('Knowledge Base not found', meta={'error_code': 'KB_NOT_FOUND'})
 
-            return format_error('Knowledge Base not found', meta={'error_code': 'KB_NOT_FOUND'})
+            conn_query = select(DatabaseConnection).where(
 
+                DatabaseConnection.kb_id == uuid.UUID(kb_id),
 
+                DatabaseConnection.tenant_id == self.tenant_id,
 
-        conn_query = select(DatabaseConnection).where(
-
-            DatabaseConnection.kb_id == uuid.UUID(kb_id),
-
-            DatabaseConnection.tenant_id == self.tenant_id,
-
-            DatabaseConnection.db_type == 'gmail'
-
-        )
-
-        conn_res = await self.db.execute(conn_query)
-
-        db_conn = conn_res.scalar_one_or_none()
-
-        if not db_conn:
-
-            return format_error('Gmail connection not configured for this KB.')
-
-
-
-        credentials = db_conn.connection_params
-
-        user_email = sync_req.get('email')
-
-        if not user_email:
-
-            return format_error('user_email is required for Gmail sync.')
-
-
-
-        pg_kb.source = f'gmail({user_email})'
-
-        await self.db.commit()
-
-
-
-        neo_query = "MATCH (kb:KnowledgeBase {id: $kb_id, tenant_id: $tenant_id}) SET kb.source = $new_source"
-
-        try:
-
-            await self.neo4j_repo.execute_write(neo_query, {'kb_id': str(kb_id), 'tenant_id': str(self.tenant_id), 'new_source': f'gmail({user_email})'})
-
-        except Exception as e:
-
-            logger.warning(f'Failed to update source string in Neo4j: {e}')
-
-
-
-        try:
-
-            # Connect to Redis and enqueue the job
-
-            from app.worker.queue import get_redis_pool
-
-            redis = await get_redis_pool()
-
-            
-
-            job = await redis.enqueue_job(
-
-                'gmail_sync_job',
-
-                kb_id=str(kb_id),
-
-                tenant_id=str(self.tenant_id),
-
-                user_email=user_email,
-
-                label_ids=sync_req.get('folder_ids'),
-
-                credentials=credentials
+                DatabaseConnection.db_type == 'gmail'
 
             )
 
-            
+            conn_res = await self.db.execute(conn_query)
 
-            return format_success(
+            db_conn = conn_res.scalar_one_or_none()
 
-                {'kb_id': kb_id, 'job_id': job.job_id}, 
+            if not db_conn:
 
-                meta={'message': 'Gmail sync job queued successfully'}
+                obs.set_error("GMAIL_CONNECTION_MISSING")
+                return format_error('Gmail connection not configured for this KB.')
 
-            )
+            credentials = db_conn.connection_params
 
+            user_email = sync_req.get('email')
 
+            if not user_email:
 
-        except Exception as e:
+                obs.set_error("MISSING_USER_EMAIL")
+                return format_error('user_email is required for Gmail sync.')
 
-            logger.error(f'Gmail sync queue failed: {e}', exc_info=True)
+            pg_kb.source = f'gmail({user_email})'
 
-            return format_error(f'Failed to queue Gmail sync: {e}')
+            await self.db.commit()
+
+            neo_query = "MATCH (kb:KnowledgeBase {id: $kb_id, tenant_id: $tenant_id}) SET kb.source = $new_source"
+
+            try:
+
+                await self.neo4j_repo.execute_write(neo_query, {'kb_id': str(kb_id), 'tenant_id': str(self.tenant_id), 'new_source': f'gmail({user_email})'})
+
+            except Exception as e:
+
+                logger.warning(f'Failed to update source string in Neo4j: {e}')
+
+            try:
+
+                # Connect to Redis and enqueue the job
+
+                from app.worker.queue import get_redis_pool
+
+                with stage_span("enqueue_gmail_sync", metadata={"kb_id": str(kb_id)}) as enq_sp:
+                    redis = await get_redis_pool()
+
+                    tp_out = obs.get_traceparent()
+                    enqueue_kwargs = {"traceparent": tp_out} if tp_out else {}
+
+                    job = await redis.enqueue_job(
+
+                        'gmail_sync_job',
+
+                        kb_id=str(kb_id),
+
+                        tenant_id=str(self.tenant_id),
+
+                        user_email=user_email,
+
+                        label_ids=sync_req.get('folder_ids'),
+
+                        credentials=credentials,
+
+                        **enqueue_kwargs,
+
+                    )
+                    if enq_sp is not None:
+                        enq_sp.update(metadata={"job_id": str(getattr(job, "job_id", ""))})
+
+                obs.set_output({"kb_id": kb_id, "job_id": str(getattr(job, "job_id", "")), "status": "queued"})
+                return format_success(
+
+                    {'kb_id': kb_id, 'job_id': job.job_id}, 
+
+                    meta={'message': 'Gmail sync job queued successfully'}
+
+                )
+
+            except Exception as e:
+
+                logger.error(f'Gmail sync queue failed: {e}', exc_info=True)
+                obs.set_error(e)
+                return format_error(f'Failed to queue Gmail sync: {e}')
 
 
 
@@ -8617,313 +9063,304 @@ class KnowledgeBaseService:
 
         sync_start_time = time.time()
 
-
-
-        query = select(KnowledgeBase).where(
-
-            KnowledgeBase.id == uuid.UUID(kb_id),
-
-            KnowledgeBase.tenant_id == self.tenant_id,
-
-        )
-
-        res = await self.db.execute(query)
-
-        pg_kb = res.scalar_one_or_none()
-
-        if not pg_kb:
-
-            return format_error('Knowledge Base not found', meta={'error_code': 'KB_NOT_FOUND'})
-
-
-
-        conn_query = select(DatabaseConnection).where(
-
-            DatabaseConnection.kb_id == uuid.UUID(kb_id),
-
-            DatabaseConnection.tenant_id == self.tenant_id,
-
-            DatabaseConnection.db_type == 'outlook'
-
-        )
-
-        conn_res = await self.db.execute(conn_query)
-
-        db_conn = conn_res.scalar_one_or_none()
-
-        if not db_conn:
-
-            return format_error('Outlook connection not configured for this KB.')
-
-
-
-        user_email = sync_req.get('user_email') or sync_req.get('email')
-
-        if not user_email:
-
-            return format_error('user_email is required for Outlook sync.')
-
-
-
-        pg_kb.source = f'outlook({user_email})'
-
-        await self.db.commit()
-
-
-
         raw_folders = sync_req.get('folder_ids') or []
-
         if not raw_folders and sync_req.get('folder_id'):
-
             raw_folders = [sync_req.get('folder_id')]
 
-        target_folders = raw_folders if raw_folders else [None]
+        async with workflow_trace(
+            name="kb_sync_outlook",
+            module="outlook_connector",
+            entry_point="knowledge_bases.service.sync_outlook_source",
+            tenant_id=str(self.tenant_id),
+            user_id="system",
+            session_id=f"kb-{kb_id}",
+            reuse_active_trace=True,
+            omit_content=True,
+            tags=["connector", "outlook", "sync"],
+            metadata={
+                "kb_id": str(kb_id),
+                "folder_count": len(raw_folders),
+                "max_results": sync_req.get('max_results') or 100,
+            },
+        ) as obs:
+            query = select(KnowledgeBase).where(
 
+                KnowledgeBase.id == uuid.UUID(kb_id),
 
-
-        # Preload existing synced Outlook message_ids for this KB to avoid duplicate chunks on re-sync
-
-        existing_res = await self.db.execute(
-
-            select(DocumentChunk.metadata_json).where(
-
-                DocumentChunk.kb_id == uuid.UUID(kb_id),
-
-                DocumentChunk.tenant_id == self.tenant_id,
+                KnowledgeBase.tenant_id == self.tenant_id,
 
             )
 
-        )
+            res = await self.db.execute(query)
 
-        seen_message_ids = set()
+            pg_kb = res.scalar_one_or_none()
 
-        for (meta_json,) in existing_res.all():
+            if not pg_kb:
 
-            if isinstance(meta_json, dict) and meta_json.get("source") == "outlook":
+                obs.set_error("KB_NOT_FOUND")
+                return format_error('Knowledge Base not found', meta={'error_code': 'KB_NOT_FOUND'})
 
-                mid = meta_json.get("message_id")
+            conn_query = select(DatabaseConnection).where(
 
-                if mid:
+                DatabaseConnection.kb_id == uuid.UUID(kb_id),
 
-                    seen_message_ids.add(mid)
+                DatabaseConnection.tenant_id == self.tenant_id,
 
+                DatabaseConnection.db_type == 'outlook'
 
+            )
 
-        max_results = sync_req.get('max_results') or 100
+            conn_res = await self.db.execute(conn_query)
 
-        messages_synced = 0
+            db_conn = conn_res.scalar_one_or_none()
 
-        neo4j_nodes = []
+            if not db_conn:
 
-        last_crawler: Optional[OutlookConnector] = None
+                obs.set_error("OUTLOOK_CONNECTION_MISSING")
+                return format_error('Outlook connection not configured for this KB.')
 
+            user_email = sync_req.get('user_email') or sync_req.get('email')
 
+            if not user_email:
 
-        try:
+                obs.set_error("MISSING_USER_EMAIL")
+                return format_error('user_email is required for Outlook sync.')
 
-            for folder_id in target_folders:
+            pg_kb.source = f'outlook({user_email})'
 
-                crawler = OutlookConnector(folder_id=folder_id, max_results=max_results)
+            await self.db.commit()
 
-                crawler.load_credentials(db_conn.connection_params)
+            target_folders = raw_folders if raw_folders else [None]
 
-                last_crawler = crawler
+            # Preload existing synced Outlook message_ids for this KB to avoid duplicate chunks on re-sync
 
-                checkpoint = ConnectorCheckpoint(
+            existing_res = await self.db.execute(
 
-                    user_emails=[user_email],
+                select(DocumentChunk.metadata_json).where(
 
-                    has_more=True,
+                    DocumentChunk.kb_id == uuid.UUID(kb_id),
 
-                    completion_stage='start',
-
-                    all_retrieved_file_ids=set(seen_message_ids),
+                    DocumentChunk.tenant_id == self.tenant_id,
 
                 )
 
+            )
 
+            seen_message_ids = set()
 
-                async for doc in crawler.load_from_checkpoint(0, time.time(), checkpoint):
+            for (meta_json,) in existing_res.all():
 
-                    if hasattr(doc, 'node_type'):
+                if isinstance(meta_json, dict) and meta_json.get("source") == "outlook":
 
-                        continue
+                    mid = meta_json.get("message_id")
 
-                    if doc.id in seen_message_ids:
+                    if mid:
 
-                        continue
+                        seen_message_ids.add(mid)
 
-                    seen_message_ids.add(doc.id)
+            max_results = sync_req.get('max_results') or 100
 
+            messages_synced = 0
 
+            neo4j_nodes = []
 
-                    msg_data = await crawler.get_message_content(user_email, doc.id)
+            last_crawler: Optional[OutlookConnector] = None
 
-                    if not msg_data or not msg_data.get('body'):
+            try:
 
-                        continue
+                with stage_span(
+                    "sync_and_embed_messages",
+                    aggregate_gateway=True,
+                    metadata={
+                        "kb_id": str(kb_id),
+                        "folder_count": len(target_folders),
+                        "preexisting_message_count": len(seen_message_ids),
+                    },
+                ) as proc_sp:
+                    for folder_id in target_folders:
 
+                        crawler = OutlookConnector(folder_id=folder_id, max_results=max_results)
 
+                        crawler.load_credentials(db_conn.connection_params)
 
-                    chunk_id = str(uuid4())
+                        last_crawler = crawler
 
-                    chunk_text = f"Subject: {msg_data.get('subject')}\nFrom: {msg_data.get('sender')}\nDate: {msg_data.get('date')}\n\n{msg_data.get('body')}"
+                        checkpoint = ConnectorCheckpoint(
 
+                            user_emails=[user_email],
 
+                            has_more=True,
 
-                    from app.core.entity_extraction import EntityExtractor
+                            completion_stage='start',
 
-                    entities = await EntityExtractor.extract_entities(msg_data.get('body') or "")
+                            all_retrieved_file_ids=set(seen_message_ids),
 
-
-
-                    neo4j_nodes.append({
-
-                        'chunk_id': chunk_id,
-
-                        'message_id': doc.id,
-
-                        'subject': msg_data.get('subject'),
-
-                        'sender': msg_data.get('sender'),
-
-                        'date': msg_data.get('date'),
-
-                        'entities': [{'text': e.text, 'type': e.entity_type} for e in entities[:50]]
-
-                    })
-
-
-
-                    from contextlib import nullcontext
-                    from app.core.embeddings import EmbeddingGenerator
-                    from app.core.llm.deepinfra_runtime import (
-                        build_trusted_privacy_context,
-                        get_active_privacy_context,
-                        privacy_request_context,
-                    )
-
-                    outlook_ctx_mgr = (
-                        nullcontext()
-                        if get_active_privacy_context() is not None
-                        else privacy_request_context(
-                            build_trusted_privacy_context(
-                                request_id=f"kb-outlook-{pg_kb.id}",
-                                tenant_id=str(pg_kb.tenant_id),
-                                user_id=str(pg_kb.user_id) if getattr(pg_kb, "user_id", None) is not None else None,
-                                session_id=f"ingestion-{pg_kb.id}",
-                                agent_id=str(pg_kb.agent_id) if getattr(pg_kb, "agent_id", None) is not None else None,
-                                source_module="knowledge_base_service",
-                                purpose="kb_outlook_embedding",
-                            )
                         )
-                    )
-                    with outlook_ctx_mgr:
-                        emb = await EmbeddingGenerator.generate_embedding(chunk_text)
 
+                        async for doc in crawler.load_from_checkpoint(0, time.time(), checkpoint):
 
+                            if hasattr(doc, 'node_type'):
 
-                    pg_chunk = DocumentChunk(
+                                continue
 
-                        id=uuid.UUID(chunk_id),
+                            if doc.id in seen_message_ids:
 
-                        tenant_id=self.tenant_id,
+                                continue
 
-                        kb_id=uuid.UUID(kb_id),
+                            seen_message_ids.add(doc.id)
 
-                        text=chunk_text,
+                            msg_data = await crawler.get_message_content(user_email, doc.id)
 
-                        chunk_index=messages_synced,
+                            if not msg_data or not msg_data.get('body'):
 
-                        embedding=emb,
+                                continue
 
-                        metadata_json={
+                            chunk_id = str(uuid4())
 
-                            "source": "outlook",
+                            chunk_text = f"Subject: {msg_data.get('subject')}\nFrom: {msg_data.get('sender')}\nDate: {msg_data.get('date')}\n\n{msg_data.get('body')}"
 
-                            "message_id": doc.id,
+                            from app.core.entity_extraction import EntityExtractor
 
-                            "subject": msg_data.get("subject"),
+                            entities = await EntityExtractor.extract_entities(msg_data.get('body') or "")
 
-                            "sender": msg_data.get("sender"),
+                            neo4j_nodes.append({
 
-                            "folder_id": folder_id,
+                                'chunk_id': chunk_id,
 
-                        }
+                                'message_id': doc.id,
 
-                    )
+                                'subject': msg_data.get('subject'),
 
-                    self.db.add(pg_chunk)
+                                'sender': msg_data.get('sender'),
 
-                    messages_synced += 1
+                                'date': msg_data.get('date'),
 
+                                'entities': [{'text': e.text, 'type': e.entity_type} for e in entities[:50]]
 
+                            })
 
-            if neo4j_nodes:
+                            from contextlib import nullcontext
+                            from app.core.embeddings import EmbeddingGenerator
+                            from app.core.llm.deepinfra_runtime import (
+                                build_trusted_privacy_context,
+                                get_active_privacy_context,
+                                privacy_request_context,
+                            )
 
-                neo_query_emails = """
+                            outlook_ctx_mgr = (
+                                nullcontext()
+                                if get_active_privacy_context() is not None
+                                else privacy_request_context(
+                                    build_trusted_privacy_context(
+                                        request_id=f"kb-outlook-{pg_kb.id}",
+                                        tenant_id=str(pg_kb.tenant_id),
+                                        user_id=str(pg_kb.user_id) if getattr(pg_kb, "user_id", None) is not None else None,
+                                        session_id=f"ingestion-{pg_kb.id}",
+                                        agent_id=str(pg_kb.agent_id) if getattr(pg_kb, "agent_id", None) is not None else None,
+                                        source_module="knowledge_base_service",
+                                        purpose="kb_outlook_embedding",
+                                    )
+                                )
+                            )
+                            with outlook_ctx_mgr:
+                                emb = await EmbeddingGenerator.generate_embedding(chunk_text)
 
-                MATCH (kb:KnowledgeBase {id: $kb_id, tenant_id: $tenant_id})
+                            pg_chunk = DocumentChunk(
 
-                UNWIND $chunks AS chunk
+                                id=uuid.UUID(chunk_id),
 
-                MERGE (p:Person {text: chunk.sender, tenant_id: $tenant_id})
+                                tenant_id=self.tenant_id,
 
-                ON CREATE SET p.type = 'PERSON', p.id = randomUUID(), p.created_at = timestamp()
+                                kb_id=uuid.UUID(kb_id),
 
-                MERGE (e:Email {id: chunk.message_id, tenant_id: $tenant_id})
+                                text=chunk_text,
 
-                ON CREATE SET e.subject = chunk.subject, e.date = chunk.date, e.chunk_id = chunk.chunk_id, e.created_at = timestamp()
+                                chunk_index=messages_synced,
 
-                MERGE (p)-[:SENT]->(e)
+                                embedding=emb,
 
-                MERGE (kb)-[:HAS_EMAIL]->(e)
+                                metadata_json={
 
-                WITH e, chunk, $tenant_id AS tenant_id
+                                    "source": "outlook",
 
-                UNWIND chunk.entities AS ent
+                                    "message_id": doc.id,
 
-                MERGE (ent_node:Entity {text: ent.text, type: ent.type, tenant_id: tenant_id})
+                                    "subject": msg_data.get("subject"),
 
-                ON CREATE SET ent_node.id = randomUUID(), ent_node.created_at = timestamp()
+                                    "sender": msg_data.get("sender"),
 
-                MERGE (e)-[:MENTIONS]->(ent_node)
+                                    "folder_id": folder_id,
 
-                """
+                                }
 
-                await self.neo4j_repo.execute_write(neo_query_emails, {
+                            )
 
-                    'kb_id': str(kb_id),
+                            self.db.add(pg_chunk)
 
-                    'tenant_id': str(self.tenant_id),
+                            messages_synced += 1
 
-                    'chunks': neo4j_nodes
+                    if proc_sp is not None:
+                        proc_sp.update(metadata={"messages_synced": messages_synced, "neo4j_node_count": len(neo4j_nodes)})
 
-                })
+                if neo4j_nodes:
 
+                    with stage_span("persist_outlook_graph", metadata={"node_count": len(neo4j_nodes)}):
+                        neo_query_emails = """
 
+                        MATCH (kb:KnowledgeBase {id: $kb_id, tenant_id: $tenant_id})
 
-                pg_kb.total_chunks = (pg_kb.total_chunks or 0) + messages_synced
+                        UNWIND $chunks AS chunk
 
-                await self.db.commit()
+                        MERGE (p:Person {text: chunk.sender, tenant_id: $tenant_id})
 
+                        ON CREATE SET p.type = 'PERSON', p.id = randomUUID(), p.created_at = timestamp()
 
+                        MERGE (e:Email {id: chunk.message_id, tenant_id: $tenant_id})
 
-            if last_crawler:
+                        ON CREATE SET e.subject = chunk.subject, e.date = chunk.date, e.chunk_id = chunk.chunk_id, e.created_at = timestamp()
 
-                await self._persist_ms_connector_tokens(db_conn, last_crawler.export_credentials())
+                        MERGE (p)-[:SENT]->(e)
 
+                        MERGE (kb)-[:HAS_EMAIL]->(e)
 
+                        WITH e, chunk, $tenant_id AS tenant_id
 
-            return format_success({'kb_id': kb_id, 'messages_synced': messages_synced, 'sync_duration_seconds': time.time() - sync_start_time}, meta={'message': 'Outlook synchronized successfully'})
+                        UNWIND chunk.entities AS ent
 
+                        MERGE (ent_node:Entity {text: ent.text, type: ent.type, tenant_id: tenant_id})
 
+                        ON CREATE SET ent_node.id = randomUUID(), ent_node.created_at = timestamp()
 
-        except Exception as e:
+                        MERGE (e)-[:MENTIONS]->(ent_node)
 
-            logger.error(f'Outlook sync failed: {e}', exc_info=True)
+                        """
 
-            return format_error(f'Failed to sync Outlook: {e}')
+                        await self.neo4j_repo.execute_write(neo_query_emails, {
+
+                            'kb_id': str(kb_id),
+
+                            'tenant_id': str(self.tenant_id),
+
+                            'chunks': neo4j_nodes
+
+                        })
+
+                        pg_kb.total_chunks = (pg_kb.total_chunks or 0) + messages_synced
+
+                        await self.db.commit()
+
+                if last_crawler:
+
+                    await self._persist_ms_connector_tokens(db_conn, last_crawler.export_credentials())
+
+                obs.set_output({"kb_id": kb_id, "messages_synced": messages_synced, "status": "success"})
+                return format_success({'kb_id': kb_id, 'messages_synced': messages_synced, 'sync_duration_seconds': time.time() - sync_start_time}, meta={'message': 'Outlook synchronized successfully'})
+
+            except Exception as e:
+
+                logger.error(f'Outlook sync failed: {e}', exc_info=True)
+                obs.set_error(e)
+                return format_error(f'Failed to sync Outlook: {e}')
 
 
 
@@ -9203,7 +9640,15 @@ class KnowledgeBaseService:
                     )
 
                 with table_ctx_mgr:
-                    embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
+                    with stage_span(
+                        "kb_table_row_embeddings",
+                        input={"chunk_count": len(chunk_texts)},
+                        metadata={"kb_id": kb_id, "chunk_count": len(chunk_texts)},
+                        omit_content=True,
+                        aggregate_gateway=True,
+                    ) as tbl_sp:
+                        embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
+                        safe_span_update(tbl_sp, output={"embedding_count": len(embeddings)})
 
                 chunk_rows = []
 

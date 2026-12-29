@@ -11,11 +11,21 @@ import json
 import difflib
 import logging
 import asyncio
+from contextlib import nullcontext
 from typing import Dict, Any, Optional, List, Tuple, Set
 
 from app.modules.rag.orchestrator.query_analyzer import QueryIntent, QueryMetadata, AnalysisResult
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient
 from app.core.llm.routing import LLMTask
+from app.core.observability import (
+    TraceCorrelationContext,
+    get_active_trace,
+    get_current_trace_correlation,
+    get_langfuse_config,
+    sanitize_error,
+    start_trace,
+    trace_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -600,7 +610,18 @@ Return strict JSON only:
   "confidence": 0.90
 }}"""
 
-        try:
+        trace = get_active_trace()
+        span_cm = (
+            trace.span(
+                "compact_llm_fallback",
+                input=query,
+                metadata={"tier": "compact_llm_fallback"},
+            )
+            if trace is not None
+            else nullcontext()
+        )
+        with span_cm as fallback_span:
+          try:
             raw_resp = await asyncio.wait_for(
                 self.llm_client.generate_cloud(
                     prompt=compact_prompt,
@@ -620,12 +641,21 @@ Return strict JSON only:
             json_match = re.search(r'\{.*\}', raw_resp, re.DOTALL)
             if json_match:
                 data = json.loads(json_match.group(0))
+                if fallback_span is not None:
+                    fallback_span.update(
+                        output=data,
+                        metadata={"intent": data.get("intent"), "is_tabular": data.get("is_tabular")},
+                    )
                 return data
-        except Exception as e:
+          except Exception as e:
             from app.core.llm.gateway.exceptions import AIGatewayError
             if isinstance(e, AIGatewayError):
+                if fallback_span is not None:
+                    fallback_span.set_error(e)
                 raise
             logger.warning("[FAST_ANALYZER] Compact LLM fallback bypassed or timed out (%s)", type(e).__name__)
+            if fallback_span is not None:
+                fallback_span.update(metadata={"fallback_failed": True, "error": sanitize_error(e)})
 
         return None
 
@@ -634,7 +664,8 @@ Return strict JSON only:
         unresolved_acronyms: List[str],
         query: str,
         tenant_id: Optional[str] = None,
-        user_id: Optional[str] = None
+        user_id: Optional[str] = None,
+        parent_correlation: Optional[TraceCorrelationContext] = None,
     ) -> None:
         """
         Dynamically learns acronym expansions in the background without blocking the query pipeline.
@@ -642,8 +673,23 @@ Return strict JSON only:
         """
         if not unresolved_acronyms:
             return
-            
-        try:
+
+        cfg = get_langfuse_config()
+        bg_trace = start_trace(
+            name="acronym_learning_background",
+            module="rag",
+            tenant_id=str(tenant_id or "default"),
+            user_id=str(user_id or "system"),
+            input=query,
+            entry_point="fast_query_analyzer.acronym_background",
+            tags=["rag", "background", "acronym_learning"],
+            correlation=parent_correlation,
+            link_as_child=False,
+            enabled_override=bool(cfg.is_active and cfg.trace_background_jobs),
+            metadata={"acronym_count": len(unresolved_acronyms)},
+        )
+        with trace_scope(bg_trace):
+          try:
             acronym_prompt = (
                 f"Identify candidate acronyms {unresolved_acronyms} in this query '{query}' "
                 f"and return their likely full corporate, technical, domain, or business expansions in a strict JSON array of strings "
@@ -671,11 +717,17 @@ Return strict JSON only:
                     if expanded_list:
                         _DYNAMIC_ACRONYM_CACHE[ac_low] = expanded_list
                         logger.info(f"[FAST_ANALYZER] Dynamically learned acronym '{ac}' -> {expanded_list}")
-        except Exception as e:
+            bg_trace.finish(
+                status="success",
+                metadata={"learned": bool(match)},
+            )
+          except Exception as e:
             from app.core.llm.gateway.exceptions import AIGatewayError
             if isinstance(e, AIGatewayError):
+                bg_trace.finish(status="error", error=sanitize_error(e))
                 raise
             logger.debug("[FAST_ANALYZER] Background acronym learning finished or skipped (%s)", type(e).__name__)
+            bg_trace.finish(status="error", error=sanitize_error(e))
 
     # ----------------------------------------------------------------------
     # MAIN ENTRY POINT (100% Compatible with QueryAnalyzer.analyze_query)
@@ -800,12 +852,14 @@ Return strict JSON only:
         # It never blocks the active user request, preserving <5ms analyzer SLA and 3-5s total RAG response time.
         if unresolved_acronyms:
             try:
+                parent_corr = get_current_trace_correlation(source_module="fast_query_analyzer")
                 asyncio.create_task(
                     self._learn_acronym_expansions_background(
                         unresolved_acronyms=list(set(unresolved_acronyms)),
                         query=q_strip,
                         tenant_id=tenant_id,
-                        user_id=user_id
+                        user_id=user_id,
+                        parent_correlation=parent_corr,
                     )
                 )
             except Exception as bg_err:

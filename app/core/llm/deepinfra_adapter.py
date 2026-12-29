@@ -386,8 +386,13 @@ class DeepInfraProviderAdapter(ProviderAdapter):
         sem = _get_semaphore(_llm_semaphores, self._llm_concurrency)
 
         t0 = time.perf_counter()
+        attempts_count = 0
+        tried_models: list[str] = []
         for attempt in range(max_attempts):
             target_model = models[min(attempt, len(models) - 1)]
+            attempts_count += 1
+            if target_model not in tried_models:
+                tried_models.append(target_model)
             body = _build_chat_body(
                 model_id=target_model,
                 messages=payload.messages,
@@ -462,6 +467,10 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                         finish_reason=_safe_finish_reason(choice0.get("finish_reason")),
                         latency_ms=elapsed_ms,
                         fallback_used=(target_model != payload.target.model_id),
+                        requested_model_id=payload.target.model_id,
+                        attempts=attempts_count,
+                        retry_count=max(0, attempts_count - 1),
+                        fallback_chain=tuple(tried_models) if len(tried_models) > 1 else (),
                     ),
                     usage=usage,
                     receipt=receipt,
@@ -535,10 +544,14 @@ class DeepInfraProviderAdapter(ProviderAdapter):
         )
         max_attempts_primary = max(1, min(payload.target.max_retries + 1, 2))
         t0 = time.perf_counter()
+        total_attempts = 0
+        tried_models: list[str] = []
 
         for model_idx, target_model in enumerate(models_to_try):
             is_fallback = model_idx > 0
             max_attempts = 1 if is_fallback else max_attempts_primary
+            if target_model not in tried_models:
+                tried_models.append(target_model)
             body = _build_chat_body(
                 model_id=target_model,
                 messages=payload.messages,
@@ -547,6 +560,7 @@ class DeepInfraProviderAdapter(ProviderAdapter):
             )
 
             for attempt in range(max_attempts):
+                total_attempts += 1
                 chunk_yielded = False
                 saw_done = False
                 pending_usage: Optional[UsageMetadata] = None
@@ -659,6 +673,10 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                             finish_reason=final_fr,
                             latency_ms=(time.perf_counter() - t0) * 1000.0,
                             fallback_used=is_fallback,
+                            requested_model_id=payload.target.model_id,
+                            attempts=max(1, total_attempts),
+                            retry_count=max(0, total_attempts - 1),
+                            fallback_chain=tuple(tried_models) if len(tried_models) > 1 else (),
                         ),
                         finish_reason=final_fr,
                         receipt=stream_receipt,
@@ -747,6 +765,8 @@ class DeepInfraProviderAdapter(ProviderAdapter):
         total_prompt_tokens = 0
         reported_model = payload.target.model_id
         expected_dim = payload.expected_dimension
+        total_attempts = 0
+        total_retries = 0
         t0 = time.perf_counter()
 
         chunks = [
@@ -761,6 +781,9 @@ class DeepInfraProviderAdapter(ProviderAdapter):
             chunk_done = False
 
             for attempt in range(max_attempts):
+                total_attempts += 1
+                if attempt > 0:
+                    total_retries += 1
                 try:
                     async with sem:
                         response = await client.post(url, headers=headers, json=body, timeout=payload.target.timeout_seconds)
@@ -901,6 +924,9 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                 model_id=reported_model,
                 operation=op,
                 latency_ms=(time.perf_counter() - t0) * 1000.0,
+                requested_model_id=payload.target.model_id,
+                attempts=max(1, total_attempts),
+                retry_count=total_retries,
             ),
             usage=UsageMetadata(
                 prompt_tokens=total_prompt_tokens,
@@ -1038,6 +1064,9 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                     model_id=payload.target.model_id,
                     operation=op,
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    requested_model_id=payload.target.model_id,
+                    attempts=1,
+                    retry_count=0,
                 ),
                 usage=UsageMetadata(
                     prompt_tokens=input_tokens,
@@ -1166,6 +1195,9 @@ class DeepInfraProviderAdapter(ProviderAdapter):
                     provider_response_id=ocr_resp_id,
                     finish_reason=_safe_finish_reason(choice0.get("finish_reason")),
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    requested_model_id=payload.target.model_id,
+                    attempts=1,
+                    retry_count=0,
                 ),
                 usage=usage,
                 receipt=ocr_receipt,

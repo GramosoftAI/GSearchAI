@@ -5,6 +5,7 @@ from dataclasses import asdict
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.modules.knowledge_bases.models import DocumentChunk
 from app.core.embeddings import EmbeddingGenerator
+from app.core.observability import safe_span_update, stage_span
 from ..domain.pipeline_context import PipelineContext
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,15 @@ class PostgresWriter:
             )
         )
         with ctx_mgr:
-            embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
+            with stage_span(
+                "esdip_business_object_embeddings",
+                input={"object_count": len(chunk_texts)},
+                metadata={"object_count": len(chunk_texts)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as emb_sp:
+                embeddings = await EmbeddingGenerator.generate_embeddings_batch(chunk_texts)
+                safe_span_update(emb_sp, output={"embedding_count": len(embeddings)})
 
         chunk_ids = [str(uuid.uuid4()) for _ in range(total_chunks)]
         

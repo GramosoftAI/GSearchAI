@@ -84,9 +84,14 @@ from ..knowledge_bases.service import KnowledgeBaseService
 
 from ..knowledge_bases.schemas import KBCreate, KBURLIngest, URLDiscoverRequest, URLSelectIngestRequest
 
-
-
 from ..knowledge_bases.services.scraper_service import ScraperService
+
+from ...core.observability import (
+    capture_trace_correlation,
+    extract_traceparent,
+    sanitize_source_label,
+    workflow_trace,
+)
 
 
 
@@ -2340,6 +2345,14 @@ async def instant_ingest_pdf(
 
 
 
+        parent_corr = extract_traceparent(dict(request.headers))
+        if not (parent_corr.trace_id or parent_corr.traceparent):
+            parent_corr = capture_trace_correlation(
+                request_id=request.headers.get("X-Request-ID"),
+                source_module="agents_routes",
+            )
+        corr_kwargs = {"trace_correlation": parent_corr} if (parent_corr.trace_id or parent_corr.traceparent) else {}
+
         if is_spreadsheet:
 
             from app.modules.jobs.worker import run_excel_ingestion_job
@@ -2358,7 +2371,9 @@ async def instant_ingest_pdf(
 
                     filename=filename,
 
-                    content=content
+                    content=content,
+
+                    **corr_kwargs,
 
                 )
 
@@ -2382,7 +2397,9 @@ async def instant_ingest_pdf(
 
                     filename=filename,
 
-                    content=content
+                    content=content,
+
+                    **corr_kwargs,
 
                 )
 
@@ -2616,45 +2633,63 @@ async def instant_ingest_text(
 
             # 4. Ingest
 
-            try:
+            corr = extract_traceparent(dict(request.headers))
+            async with workflow_trace(
+                name="agent_instant_ingest_text",
+                module="agents",
+                entry_point="http_agent_ingest",
+                tenant_id=str(tenant_id),
+                user_id=str(user_id),
+                agent_id=str(agent_id),
+                session_id=f"ingestion-{kb_id}",
+                request_id=request.headers.get("X-Request-ID"),
+                correlation=corr,
+                input={"agent_id": agent_id, "kb_id": kb_id, "char_count": len(document_text)},
+                metadata={"agent_id": agent_id, "kb_id": kb_id},
+                omit_content=True,
+            ) as obs:
 
-                ingest_result = await kb_service.ingest_document(kb_id, document_text)
+                try:
 
-                if not ingest_result.get("success"):
+                    ingest_result = await kb_service.ingest_document(kb_id, document_text)
+
+                    if not ingest_result.get("success"):
+
+                        try:
+
+                            logger.info(f"Instant Ingest Text failed. Cleaning up KnowledgeBase {kb_id}.")
+
+                            await kb_service.delete_kb(kb_id, user_id=user_id)
+
+                        except Exception as cleanup_err:
+
+                            logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion failure: {cleanup_err}")
+
+                        error_msg = ingest_result.get("error", "Unknown error")
+
+                        status_code = ingest_result.get("status_code", 400)
+
+                        raise HTTPException(status_code=status_code, detail=error_msg)
+
+                    obs.set_output({"success": True, "chunks_created": (ingest_result.get("data") or {}).get("chunks_created", 0)})
+
+                except Exception as ingest_err:
+
+                    if isinstance(ingest_err, HTTPException):
+
+                        raise
 
                     try:
 
-                        logger.info(f"Instant Ingest Text failed. Cleaning up KnowledgeBase {kb_id}.")
+                        logger.info(f"Instant Ingest Text encountered error. Cleaning up KnowledgeBase {kb_id}.")
 
                         await kb_service.delete_kb(kb_id, user_id=user_id)
 
                     except Exception as cleanup_err:
 
-                        logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion failure: {cleanup_err}")
+                        logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion error: {cleanup_err}")
 
-                    error_msg = ingest_result.get("error", "Unknown error")
-
-                    status_code = ingest_result.get("status_code", 400)
-
-                    raise HTTPException(status_code=status_code, detail=error_msg)
-
-            except Exception as ingest_err:
-
-                if isinstance(ingest_err, HTTPException):
-
-                    raise
-
-                try:
-
-                    logger.info(f"Instant Ingest Text encountered error. Cleaning up KnowledgeBase {kb_id}.")
-
-                    await kb_service.delete_kb(kb_id, user_id=user_id)
-
-                except Exception as cleanup_err:
-
-                    logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion error: {cleanup_err}")
-
-                raise ingest_err
+                    raise ingest_err
 
 
 
@@ -2926,45 +2961,63 @@ async def instant_ingest_url(
 
             # 4. Ingest
 
-            try:
+            corr = extract_traceparent(dict(request.headers))
+            async with workflow_trace(
+                name="agent_instant_ingest_url",
+                module="agents",
+                entry_point="http_agent_ingest",
+                tenant_id=str(tenant_id),
+                user_id=str(user_id),
+                agent_id=str(agent_id),
+                session_id=f"ingestion-{kb_id}",
+                request_id=request.headers.get("X-Request-ID"),
+                correlation=corr,
+                input={"agent_id": agent_id, "kb_id": kb_id, "char_count": len(document_text)},
+                metadata={"agent_id": agent_id, "kb_id": kb_id},
+                omit_content=True,
+            ) as obs:
 
-                ingest_result = await kb_service.ingest_document(kb_id, document_text)
+                try:
 
-                if not ingest_result.get("success"):
+                    ingest_result = await kb_service.ingest_document(kb_id, document_text)
+
+                    if not ingest_result.get("success"):
+
+                        try:
+
+                            logger.info(f"Instant Ingest Text failed. Cleaning up KnowledgeBase {kb_id}.")
+
+                            await kb_service.delete_kb(kb_id, user_id=user_id)
+
+                        except Exception as cleanup_err:
+
+                            logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion failure: {cleanup_err}")
+
+                        error_msg = ingest_result.get("error", "Unknown error")
+
+                        status_code = ingest_result.get("status_code", 400)
+
+                        raise HTTPException(status_code=status_code, detail=error_msg)
+
+                    obs.set_output({"success": True, "chunks_created": (ingest_result.get("data") or {}).get("chunks_created", 0)})
+
+                except Exception as ingest_err:
+
+                    if isinstance(ingest_err, HTTPException):
+
+                        raise
 
                     try:
 
-                        logger.info(f"Instant Ingest Text failed. Cleaning up KnowledgeBase {kb_id}.")
+                        logger.info(f"Instant Ingest Text encountered error. Cleaning up KnowledgeBase {kb_id}.")
 
                         await kb_service.delete_kb(kb_id, user_id=user_id)
 
                     except Exception as cleanup_err:
 
-                        logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion failure: {cleanup_err}")
+                        logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion error: {cleanup_err}")
 
-                    error_msg = ingest_result.get("error", "Unknown error")
-
-                    status_code = ingest_result.get("status_code", 400)
-
-                    raise HTTPException(status_code=status_code, detail=error_msg)
-
-            except Exception as ingest_err:
-
-                if isinstance(ingest_err, HTTPException):
-
-                    raise
-
-                try:
-
-                    logger.info(f"Instant Ingest Text encountered error. Cleaning up KnowledgeBase {kb_id}.")
-
-                    await kb_service.delete_kb(kb_id, user_id=user_id)
-
-                except Exception as cleanup_err:
-
-                    logger.error(f"Failed to clean up KnowledgeBase {kb_id} after text ingestion error: {cleanup_err}")
-
-                raise ingest_err
+                    raise ingest_err
 
 
 
@@ -3292,6 +3345,14 @@ async def instant_ingest_url(
 
             import asyncio
 
+            parent_corr = extract_traceparent(dict(request.headers))
+            if not (parent_corr.trace_id or parent_corr.traceparent):
+                parent_corr = capture_trace_correlation(
+                    request_id=request.headers.get("X-Request-ID"),
+                    source_module="agents_routes",
+                )
+            corr_kwargs = {"trace_correlation": parent_corr} if (parent_corr.trace_id or parent_corr.traceparent) else {}
+
             asyncio.create_task(run_url_ingestion_job(
 
                 tenant_id=str(tenant_id),
@@ -3304,7 +3365,9 @@ async def instant_ingest_url(
 
                 url=url_data.url,
 
-                crawl_type=url_data.crawl_type
+                crawl_type=url_data.crawl_type,
+
+                **corr_kwargs,
 
             ))
 
@@ -3432,11 +3495,57 @@ async def _background_scrape_and_ingest_detached(
 
     urls: list,
 
-    job_id: str
+    job_id: str,
+
+    trace_correlation=None,
 
 ):
 
     """Fully detached background task using asyncio and JobService tracking."""
+
+    async with workflow_trace(
+        name="bg_selected_urls_ingestion_job",
+        module="agents",
+        entry_point="background_task",
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        agent_id=str(agent_id),
+        session_id=f"job-{job_id}",
+        request_id=f"job-{job_id}",
+        correlation=trace_correlation,
+        link_as_child=False,
+        is_background_job=True,
+        detach_from_parent=True,
+        flush_on_exit=True,
+        input={"job_id": job_id, "kb_id": kb_id, "url_count": len(urls)},
+        metadata={"job_id": job_id, "kb_id": kb_id},
+        omit_content=True,
+    ):
+        return await _background_scrape_and_ingest_detached_impl(
+            tenant_id,
+            user_id,
+            agent_id,
+            kb_id,
+            urls,
+            job_id,
+        )
+
+
+async def _background_scrape_and_ingest_detached_impl(
+
+    tenant_id: str,
+
+    user_id: str,
+
+    agent_id: str,
+
+    kb_id: str,
+
+    urls: list,
+
+    job_id: str
+
+):
 
     try:
 
@@ -3760,6 +3869,14 @@ async def ingest_selected_url_links(
 
         # Enqueue fully detached background task using asyncio
 
+        parent_corr = extract_traceparent(dict(request.headers))
+        if not (parent_corr.trace_id or parent_corr.traceparent):
+            parent_corr = capture_trace_correlation(
+                request_id=request.headers.get("X-Request-ID"),
+                source_module="agents_routes",
+            )
+        corr_kwargs = {"trace_correlation": parent_corr} if (parent_corr.trace_id or parent_corr.traceparent) else {}
+
         asyncio.create_task(
 
             _background_scrape_and_ingest_detached(
@@ -3774,7 +3891,9 @@ async def ingest_selected_url_links(
 
                 request_data.urls,
 
-                job_id
+                job_id,
+
+                **corr_kwargs,
 
             )
 

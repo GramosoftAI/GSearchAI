@@ -19,10 +19,11 @@ from fastapi.responses import JSONResponse, HTMLResponse, RedirectResponse
 
 from app.core.database import AsyncSessionLocal
 from app.core.config import get_settings
+from app.core.observability import start_trace
 from app.utils.formatters import format_success, format_error
 from .service import SlackService
 from .security import verify_slack_signature, decrypt_token
-from .events import clean_slack_text, is_bot_event
+from .events import clean_slack_text, generate_slack_user_id, is_bot_event
 from .worker import process_slack_event_task
 from .schemas import (
     SlackConnectResponse,
@@ -316,6 +317,25 @@ async def slack_events_webhook(
             if not clean_query:
                 return {"status": "ignored_empty_text"}
 
+            ingress_trace = start_trace(
+                name="slack_webhook_dispatch",
+                module="slack",
+                tenant_id=str(conn.tenant_id),
+                user_id=generate_slack_user_id(user_id),
+                agent_id=str(conn.agent_id),
+                request_id=f"slack-{team_id}-{channel_id}-{message_ts or thread_ts or event_id}",
+                input=clean_query,
+                entry_point="webhook:/api/v1/slack/events",
+                tags=["slack", "webhook"],
+                metadata={
+                    "team_id": team_id,
+                    "channel_id": channel_id,
+                    "event_type": event_type,
+                    "is_im": bool(is_im),
+                },
+            )
+            parent_corr = ingress_trace.get_correlation_context()
+
             # Dispatch processing asynchronously in background to return HTTP 200 within 3 seconds
             background_tasks.add_task(
                 process_slack_event_task,
@@ -327,7 +347,9 @@ async def slack_events_webhook(
                 thread_ts=thread_ts,
                 message_ts=message_ts,
                 user_id=user_id,
+                parent_correlation=parent_corr,
             )
+            ingress_trace.finish(status="success", metadata={"queued": True})
 
             return {"status": "queued"}
 

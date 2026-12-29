@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+from typing import Any, Dict, List, Literal, Optional, Tuple
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -16,11 +17,24 @@ from app.core.database import get_db
 from .audit import PrivacyAuditService
 from .config import PrivacyGatewayConfig
 from .detection.custom_detector import CustomDetector
-from .exceptions import PrivacyPolicyError
+from .exceptions import (
+    PrivacyApprovalRequiredError,
+    PrivacyBlockedError,
+    PrivacyPolicyError,
+)
 from .mapping.repository import PersistentMappingRepository, PolicyRepository
 from .models import PrivacyPolicyModel
 from .policy.engine import GLOBAL_MANDATORY_FLOOR_RULES, PolicyEngine
+from .policy.resolver import (
+    MANAGED_NON_SECRET_CATEGORIES,
+    _infer_preset_from_actions,
+    apply_simple_preset,
+    derive_simple_preset_summary,
+    invalidate_tenant_policy_cache,
+    set_cached_tenant_policies,
+)
 from .policy.schemas import ACTION_STRICTNESS, PolicyAction, PolicyRule
+from .service import PrivacyGateway
 from .schemas import (
     CustomEntityDefinition,
     EntityCategory,
@@ -31,6 +45,19 @@ from .schemas import (
 )
 
 router = APIRouter(prefix="/api/v1/privacy-gateway", tags=["Privacy Gateway"])
+
+_preview_gw_lock = threading.Lock()
+_preview_gw_instance: Optional[PrivacyGateway] = None
+
+
+def _get_preview_privacy_gateway() -> PrivacyGateway:
+    global _preview_gw_instance
+    if _preview_gw_instance is None:
+        with _preview_gw_lock:
+            if _preview_gw_instance is None:
+                cfg = PrivacyGatewayConfig.from_app_settings(get_settings())
+                _preview_gw_instance = PrivacyGateway(cfg)
+    return _preview_gw_instance
 
 
 class PolicyCreatePayload(BaseModel):
@@ -79,11 +106,24 @@ class CustomRecognizerValidatePayload(BaseModel):
     is_secret: bool = False
 
 
-async def _require_privacy_admin(
+class SimplePrivacyConfigPayload(BaseModel):
+    scope: Literal["tenant", "agent"] = "tenant"
+    agent_id: Optional[str] = Field(default=None, max_length=64)
+    preset: Literal["inherit", "strict", "balanced", "secrets_only"]
+    change_reason: str = Field(default="admin_ui_toggle", max_length=64)
+
+
+class DryRunMaskPreviewPayload(BaseModel):
+    sample_text: str = Field(..., min_length=1, max_length=10000)
+    agent_id: Optional[str] = Field(default=None, max_length=64)
+    source_module: str = Field(default="admin_preview", max_length=64)
+
+
+async def _require_authenticated_tenant_user(
     request: Request,
     db: AsyncSession = Depends(get_db),
-) -> Tuple[uuid.UUID, uuid.UUID]:
-    """Verify tenant context and admin RBAC before granting Privacy Gateway config access."""
+) -> Tuple[uuid.UUID, uuid.UUID, bool]:
+    """Verify tenant context and active user membership (returns tenant_uuid, user_uuid, is_admin)."""
     raw_tid = getattr(request.state, "tenant_id", None)
     raw_uid = getattr(request.state, "user_id", None)
     if not raw_tid or not raw_uid:
@@ -116,12 +156,6 @@ async def _require_privacy_admin(
         )
 
     is_admin = bool(getattr(db_user, "is_admin", False) or getattr(db_user, "role", "") == "admin")
-    if not is_admin:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Forbidden: Privacy Gateway configuration requires admin privileges.",
-        )
-
     try:
         bind = db.get_bind()
         if getattr(getattr(bind, "dialect", None), "name", "") == "postgresql":
@@ -132,7 +166,69 @@ async def _require_privacy_admin(
     except Exception:
         pass
 
+    return tenant_uuid, user_uuid, is_admin
+
+
+async def _require_privacy_admin(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> Tuple[uuid.UUID, uuid.UUID]:
+    """Verify tenant context and admin RBAC before granting Privacy Gateway config access."""
+    tenant_uuid, user_uuid, is_admin = await _require_authenticated_tenant_user(request, db)
+    if not is_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Privacy Gateway configuration requires admin privileges.",
+        )
     return tenant_uuid, user_uuid
+
+
+async def _validate_optional_agent_in_tenant(
+    db: AsyncSession,
+    *,
+    tenant_uuid: uuid.UUID,
+    agent_id: Optional[str],
+) -> Optional[str]:
+    if agent_id is None or not str(agent_id).strip():
+        return None
+    try:
+        agent_uuid = uuid.UUID(str(agent_id).strip())
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid agent_id UUID.") from exc
+
+    from app.modules.agents.models import Agent
+
+    res = await db.execute(
+        select(Agent.id).where(
+            Agent.id == agent_uuid,
+            Agent.tenant_id == tenant_uuid,
+            Agent.is_active.is_(True),
+        )
+    )
+    if res.scalar_one_or_none() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Agent not found in tenant.",
+        )
+    return str(agent_uuid)
+
+
+def _collect_agent_overrides(rules: List[PolicyRule]) -> Dict[str, str]:
+    per_agent: Dict[str, Dict[str, PolicyAction]] = {}
+    for rule in rules:
+        if not rule.is_active or rule.entity_type != "*" or rule.agent_id == "*":
+            continue
+        cat = (rule.entity_category or "").strip().lower()
+        if cat not in MANAGED_NON_SECRET_CATEGORIES:
+            continue
+        if rule.name.startswith(f"__pgw_ui_agent_{rule.agent_id}__"):
+            per_agent.setdefault(rule.agent_id, {})[cat] = rule.action
+    overrides: Dict[str, str] = {}
+    for aid, cat_map in per_agent.items():
+        inferred = _infer_preset_from_actions(cat_map)
+        if inferred:
+            overrides[aid] = inferred
+    return overrides
 
 
 def _enforce_no_secret_weakening(
@@ -284,11 +380,12 @@ async def create_tenant_policy(
             outcome="success",
             policy_id=str(row.id),
             policy_version=row.current_version,
-            entity_type=row.entity_type,
+            entity_type="ALL" if row.entity_type == "*" else row.entity_type,
             action=row.action,
             details={"reason": "admin_create", "source_module": "privacy_gateway_admin"},
         )
         await db.commit()
+        invalidate_tenant_policy_cache(tenant_uuid)
         return {"policy": _serialize_policy(row)}
     except PrivacyPolicyError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -352,11 +449,12 @@ async def update_tenant_policy(
             outcome="success",
             policy_id=str(row.id),
             policy_version=row.current_version,
-            entity_type=row.entity_type,
+            entity_type="ALL" if row.entity_type == "*" else row.entity_type,
             action=row.action,
             details={"reason": "admin_update", "source_module": "privacy_gateway_admin"},
         )
         await db.commit()
+        invalidate_tenant_policy_cache(tenant_uuid)
         return {"policy": _serialize_policy(row)}
     except PrivacyPolicyError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -497,3 +595,207 @@ async def cleanup_expired_tenant_mappings(
     counts = await repo.cleanup_expired_mappings(db, tenant_id=tenant_uuid, batch_size=batch_size)
     await db.commit()
     return {"tenant_id": str(tenant_uuid), **counts}
+
+
+@router.get("/effective-status")
+async def get_effective_privacy_status(
+    agent_id: Optional[str] = Query(default=None, max_length=64),
+    auth: Tuple[uuid.UUID, uuid.UUID, bool] = Depends(_require_authenticated_tenant_user),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Read-only effective PII masking & secret-redaction status for any authenticated tenant user."""
+    tenant_uuid, _, is_admin = auth
+    clean_agent = await _validate_optional_agent_in_tenant(db, tenant_uuid=tenant_uuid, agent_id=agent_id)
+    repo = PolicyRepository()
+    rules = await repo.get_active_policies(db, tenant_id=tenant_uuid)
+    set_cached_tenant_policies(str(tenant_uuid), rules)
+    summary = derive_simple_preset_summary(rules, agent_id=clean_agent)
+    cfg = PrivacyGatewayConfig.from_app_settings(get_settings())
+    return {
+        "tenant_id": str(tenant_uuid),
+        "is_admin": is_admin,
+        "gateway_enabled": cfg.enabled,
+        "persistent_mappings_enabled": cfg.persistent_mappings_enabled,
+        **summary,
+    }
+
+
+@router.get("/simple-config")
+async def get_simple_privacy_config(
+    agent_id: Optional[str] = Query(default=None, max_length=64),
+    auth: Tuple[uuid.UUID, uuid.UUID] = Depends(_require_privacy_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Admin view returning simple ON/OFF & preset configuration for the tenant and agents."""
+    tenant_uuid, _ = auth
+    clean_agent = await _validate_optional_agent_in_tenant(db, tenant_uuid=tenant_uuid, agent_id=agent_id)
+    repo = PolicyRepository()
+    rules = await repo.get_active_policies(db, tenant_id=tenant_uuid)
+    set_cached_tenant_policies(str(tenant_uuid), rules)
+    summary = derive_simple_preset_summary(rules, agent_id=clean_agent)
+    cfg = PrivacyGatewayConfig.from_app_settings(get_settings())
+    return {
+        "tenant_id": str(tenant_uuid),
+        "gateway_enabled": cfg.enabled,
+        "fail_closed": cfg.fail_closed,
+        "persistent_mappings_enabled": cfg.persistent_mappings_enabled,
+        "audit_enabled": cfg.audit_enabled,
+        "default_mapping_ttl_seconds": cfg.default_mapping_ttl_seconds,
+        "max_mapping_ttl_seconds": cfg.max_mapping_ttl_seconds,
+        "mandatory_floor_rules": len(GLOBAL_MANDATORY_FLOOR_RULES),
+        "agent_overrides": _collect_agent_overrides(rules),
+        **summary,
+    }
+
+
+@router.put("/simple-config")
+async def update_simple_privacy_config(
+    payload: SimplePrivacyConfigPayload,
+    auth: Tuple[uuid.UUID, uuid.UUID] = Depends(_require_privacy_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Update workspace-wide or per-bot PII masking preset while preserving secret redaction."""
+    tenant_uuid, user_uuid = auth
+    clean_agent: Optional[str] = None
+    if payload.scope == "agent":
+        clean_agent = await _validate_optional_agent_in_tenant(
+            db, tenant_uuid=tenant_uuid, agent_id=payload.agent_id
+        )
+        if clean_agent is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="agent_id is required when scope='agent'.",
+            )
+    try:
+        summary, active_rules = await apply_simple_preset(
+            db,
+            tenant_id=tenant_uuid,
+            user_id=user_uuid,
+            scope=payload.scope,
+            preset=payload.preset,
+            agent_id=clean_agent,
+            change_reason=payload.change_reason,
+        )
+        await db.commit()
+        set_cached_tenant_policies(str(tenant_uuid), active_rules)
+        cfg = PrivacyGatewayConfig.from_app_settings(get_settings())
+        return {
+            "tenant_id": str(tenant_uuid),
+            "gateway_enabled": cfg.enabled,
+            "persistent_mappings_enabled": cfg.persistent_mappings_enabled,
+            "agent_overrides": _collect_agent_overrides(active_rules),
+            **summary,
+        }
+    except PrivacyPolicyError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/dry-run-preview")
+async def dry_run_mask_preview(
+    payload: DryRunMaskPreviewPayload,
+    auth: Tuple[uuid.UUID, uuid.UUID] = Depends(_require_privacy_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """Run local-only Privacy Gateway sanitization on sample text using active tenant/agent rules."""
+    tenant_uuid, user_uuid = auth
+    clean_agent = await _validate_optional_agent_in_tenant(
+        db, tenant_uuid=tenant_uuid, agent_id=payload.agent_id
+    )
+    repo = PolicyRepository()
+    rules = await repo.get_active_policies(db, tenant_id=tenant_uuid)
+    set_cached_tenant_policies(str(tenant_uuid), rules)
+    summary = derive_simple_preset_summary(rules, agent_id=clean_agent)
+
+    gw = _get_preview_privacy_gateway()
+    preview_ctx = PrivacyRequestContext(
+        request_id=f"dryrun-{uuid.uuid4().hex[:12]}",
+        tenant_id=str(tenant_uuid),
+        user_id=str(user_uuid),
+        session_id="admin-dry-run",
+        agent_id=clean_agent or "tenant-default",
+        source_module=payload.source_module.strip() or "admin_preview",
+        purpose="admin_dry_run_preview",
+    )
+    scope = None
+    try:
+        san, scope = await gw.sanitize_async(
+            payload.sample_text,
+            context=preview_ctx,
+            policy_rules=rules,
+            allow_ephemeral_only=True,
+        )
+        tx_by_span = {
+            (tx.original_start, tx.original_end, tx.entity_type): tx
+            for tx in san.transformations
+        }
+        det_items = []
+        for d in san.detections:
+            tx = tx_by_span.get((d.start, d.end, d.entity_type))
+            if tx is not None:
+                action = "redact" if tx.mode.value == "redact" else "mask"
+                replacement = tx.replacement
+            else:
+                action = "allow"
+                replacement = None
+            det_items.append(
+                {
+                    "entity_type": d.entity_type,
+                    "category": d.category.value,
+                    "sensitivity": d.sensitivity.value,
+                    "is_secret": d.is_secret,
+                    "confidence": round(float(d.confidence), 3),
+                    "start": d.start,
+                    "end": d.end,
+                    "action": action,
+                    "replacement": replacement,
+                }
+            )
+        return {
+            "effective_preset": summary["effective_preset"],
+            "pii_masking_enabled": summary["pii_masking_enabled"],
+            "mandatory_secret_redaction": True,
+            "sanitized_text": san.sanitized_text,
+            "blocked": False,
+            "approval_required": False,
+            "has_secrets": san.has_secrets,
+            "detection_count": len(san.detections),
+            "masked_count": san.masked_count,
+            "redacted_count": san.redacted_count,
+            "policy_action_counts": dict(san.policy_action_counts),
+            "detections": det_items,
+        }
+    except PrivacyBlockedError as exc:
+        return {
+            "effective_preset": summary["effective_preset"],
+            "pii_masking_enabled": summary["pii_masking_enabled"],
+            "mandatory_secret_redaction": True,
+            "sanitized_text": "",
+            "blocked": True,
+            "approval_required": False,
+            "block_reason": str(exc),
+            "has_secrets": False,
+            "detection_count": 0,
+            "masked_count": 0,
+            "redacted_count": 0,
+            "policy_action_counts": {"block": 1},
+            "detections": [],
+        }
+    except PrivacyApprovalRequiredError as exc:
+        return {
+            "effective_preset": summary["effective_preset"],
+            "pii_masking_enabled": summary["pii_masking_enabled"],
+            "mandatory_secret_redaction": True,
+            "sanitized_text": "",
+            "blocked": False,
+            "approval_required": True,
+            "block_reason": str(exc),
+            "has_secrets": False,
+            "detection_count": 0,
+            "masked_count": 0,
+            "redacted_count": 0,
+            "policy_action_counts": {"require_approval": 1},
+            "detections": [],
+        }
+    finally:
+        if scope is not None:
+            scope.clear()

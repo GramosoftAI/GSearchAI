@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.email import EmailService
 from app.core.config import get_settings
+from app.core.observability import sanitize_source_label, workflow_trace
 from ..models import WebsiteMonitor, MonitoredUrlSnapshot, KnowledgeBase, DocumentChunk
 from .scraper_service import ScraperService
 from ..service import KnowledgeBaseService
@@ -338,76 +339,101 @@ class SitemapMonitorService:
         sitemap_url = monitor.sitemap_url
         logger.info(f"Triggering GCrawl scheduled sync for monitor {monitor.id} ({sitemap_url})")
 
-        # 1. Ensure GCrawl monitor ID is present
-        if not monitor.gcrawl_monitor_id:
-            monitor.gcrawl_monitor_id = await cls.register_gcrawl_monitor(
-                sitemap_url=sitemap_url,
-                manual_trigger=monitor.manual_trigger,
-                schedule_interval_days=monitor.schedule_interval_days or 1
-            )
-            if monitor.gcrawl_monitor_id:
-                await db.commit()
-
-        if not monitor.gcrawl_monitor_id:
-            logger.warning(f"No GCrawl monitor ID available for {sitemap_url}")
-            return {"status": "error", "message": "Failed to register monitor on GCrawl"}
-
-        # 2. Execute run-now on GCrawl
-        diff = await cls.trigger_run_now(monitor.gcrawl_monitor_id)
-        has_changed = diff.get("has_changed", False)
-        added_urls = diff.get("added_urls", [])
-        modified_urls = diff.get("modified_urls", [])
-
-        # 3. Email Alert if changes exist
-        email_sent = False
-        if has_changed and monitor.notify_email and (added_urls or modified_urls):
-            try:
-                email_sent = await EmailService.send_sitemap_monitor_alert(
-                    email=monitor.notify_email,
-                    user_name=user_name or "Subscriber",
+        async with workflow_trace(
+            name="sitemap_monitor_check_and_sync",
+            module="knowledge_bases",
+            entry_point="monitor_service",
+            tenant_id=str(monitor.tenant_id),
+            user_id=str(getattr(monitor, "user_id", None) or "system"),
+            session_id=f"monitor-{monitor.id}",
+            input={"monitor_id": str(monitor.id), "sitemap_url": sanitize_source_label(sitemap_url)},
+            metadata={
+                "monitor_id": str(monitor.id),
+                "kb_id": str(monitor.knowledge_base_id) if monitor.knowledge_base_id else None,
+            },
+            omit_content=True,
+        ) as mon_obs:
+            # 1. Ensure GCrawl monitor ID is present
+            if not monitor.gcrawl_monitor_id:
+                monitor.gcrawl_monitor_id = await cls.register_gcrawl_monitor(
                     sitemap_url=sitemap_url,
-                    total_urls=diff.get("total_urls", 0),
-                    new_urls=added_urls,
-                    modified_urls=modified_urls,
-                    auto_crawled=monitor.auto_crawl and bool(monitor.knowledge_base_id)
+                    manual_trigger=monitor.manual_trigger,
+                    schedule_interval_days=monitor.schedule_interval_days or 1
                 )
-            except Exception as e:
-                logger.error(f"Failed to send sitemap alert email: {e}")
+                if monitor.gcrawl_monitor_id:
+                    await db.commit()
 
-        # 4. Auto-crawl new URLs into KB
-        chunks_created = 0
-        if monitor.auto_crawl and monitor.knowledge_base_id and (added_urls or modified_urls):
-            target_urls = (added_urls + modified_urls)[:20]
-            try:
-                kb_service = KnowledgeBaseService(db, str(monitor.tenant_id))
-                for target_url in target_urls:
-                    try:
-                        docs = await ScraperService.extract_website_content(url=target_url, crawl_type="single")
-                        for doc in docs:
-                            content = f"# SOURCE: {doc['source']}\n\n{doc['content']}"
-                            ingest_res = await kb_service.ingest_document(
-                                kb_id=str(monitor.knowledge_base_id),
-                                text=content,
-                                source=doc["source"]
-                            )
-                            if ingest_res.get("success"):
-                                chunks_created += ingest_res.get("data", {}).get("chunks_created", 0)
-                    except Exception as err:
-                        logger.error(f"Error auto-crawling page {target_url}: {err}")
-            except Exception as e:
-                logger.error(f"Error during auto-ingestion for monitor {monitor.id}: {e}")
+            if not monitor.gcrawl_monitor_id:
+                logger.warning(f"No GCrawl monitor ID available for {sitemap_url}")
+                mon_obs.set_output({"status": "error", "reason": "gcrawl_registration_failed"})
+                return {"status": "error", "message": "Failed to register monitor on GCrawl"}
 
-        monitor.last_checked_at = datetime.now(timezone.utc)
-        monitor.total_urls_detected = diff.get("total_urls", monitor.total_urls_detected)
-        await db.commit()
+            # 2. Execute run-now on GCrawl
+            diff = await cls.trigger_run_now(monitor.gcrawl_monitor_id)
+            has_changed = diff.get("has_changed", False)
+            added_urls = diff.get("added_urls", [])
+            modified_urls = diff.get("modified_urls", [])
 
-        return {
-            "monitor_id": str(monitor.id),
-            "gcrawl_monitor_id": monitor.gcrawl_monitor_id,
-            "status": "success",
-            "has_changed": has_changed,
-            "new_urls": added_urls,
-            "modified_urls": modified_urls,
-            "email_sent": email_sent,
-            "chunks_created": chunks_created
-        }
+            # 3. Email Alert if changes exist
+            email_sent = False
+            if has_changed and monitor.notify_email and (added_urls or modified_urls):
+                try:
+                    email_sent = await EmailService.send_sitemap_monitor_alert(
+                        email=monitor.notify_email,
+                        user_name=user_name or "Subscriber",
+                        sitemap_url=sitemap_url,
+                        total_urls=diff.get("total_urls", 0),
+                        new_urls=added_urls,
+                        modified_urls=modified_urls,
+                        auto_crawled=monitor.auto_crawl and bool(monitor.knowledge_base_id)
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to send sitemap alert email: {e}")
+
+            # 4. Auto-crawl new URLs into KB
+            chunks_created = 0
+            if monitor.auto_crawl and monitor.knowledge_base_id and (added_urls or modified_urls):
+                target_urls = (added_urls + modified_urls)[:20]
+                try:
+                    kb_service = KnowledgeBaseService(db, str(monitor.tenant_id))
+                    for target_url in target_urls:
+                        try:
+                            docs = await ScraperService.extract_website_content(url=target_url, crawl_type="single")
+                            for doc in docs:
+                                content = f"# SOURCE: {doc['source']}\n\n{doc['content']}"
+                                ingest_res = await kb_service.ingest_document(
+                                    kb_id=str(monitor.knowledge_base_id),
+                                    text=content,
+                                    source=doc["source"]
+                                )
+                                if ingest_res.get("success"):
+                                    chunks_created += ingest_res.get("data", {}).get("chunks_created", 0)
+                        except Exception as err:
+                            logger.error(f"Error auto-crawling page {target_url}: {err}")
+                except Exception as e:
+                    logger.error(f"Error during auto-ingestion for monitor {monitor.id}: {e}")
+
+            monitor.last_checked_at = datetime.now(timezone.utc)
+            monitor.total_urls_detected = diff.get("total_urls", monitor.total_urls_detected)
+            await db.commit()
+
+            result = {
+                "monitor_id": str(monitor.id),
+                "gcrawl_monitor_id": monitor.gcrawl_monitor_id,
+                "status": "success",
+                "has_changed": has_changed,
+                "new_urls": added_urls,
+                "modified_urls": modified_urls,
+                "email_sent": email_sent,
+                "chunks_created": chunks_created
+            }
+            mon_obs.set_output(
+                {
+                    "status": "success",
+                    "has_changed": has_changed,
+                    "new_urls_count": len(added_urls),
+                    "modified_urls_count": len(modified_urls),
+                    "chunks_created": chunks_created,
+                }
+            )
+            return result

@@ -1,4 +1,4 @@
-"""Langfuse observability integration strictly scoped to the Instant PDF module."""
+"""Backward-compatible Langfuse observability shims for the Instant PDF module."""
 
 from .client import (
     InstantPDFLangfuseClientManager,

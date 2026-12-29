@@ -6,6 +6,7 @@ from typing import List, Set, Dict
 from dataclasses import dataclass
 
 from .config import get_settings
+from .observability import get_active_span, safe_span_update, should_trace_ingestion_chunks, stage_span
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -381,25 +382,38 @@ class EntityExtractor:
             TEXT: {text}
             """
             
-            response_text = await client.generate(prompt)
-            
-            # Extract JSON from response (handling potential markdown formatting)
-            json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
-            if json_match:
-                data = json.loads(json_match.group(0))
-                entities = []
-                for e in data.get("entities", []):
-                    # Basic validation
-                    if "text" in e and "type" in e:
-                        entities.append(Entity(
-                            text=e["text"].lower().strip(),
-                            entity_type=e["type"].upper(),
-                            confidence=1.0
-                        ))
-                return cls.deduplicate_entities(entities)
-            
-            logger.warning("No JSON found in LLM entity extraction response. Falling back to regex.")
-            return cls._extract_entities_regex(text, entity_types)
+            active_sp = get_active_span()
+            in_aggregated_stage = bool(
+                active_sp is not None and getattr(active_sp, "_aggregate_accumulator", None) is not None
+            )
+            with stage_span(
+                "entity_extraction_llm",
+                input={"char_count": len(text)},
+                omit_content=True,
+                enabled=should_trace_ingestion_chunks() or not in_aggregated_stage,
+            ) as ent_sp:
+                response_text = await client.generate(prompt)
+                
+                # Extract JSON from response (handling potential markdown formatting)
+                json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
+                if json_match:
+                    data = json.loads(json_match.group(0))
+                    entities = []
+                    for e in data.get("entities", []):
+                        # Basic validation
+                        if "text" in e and "type" in e:
+                            entities.append(Entity(
+                                text=e["text"].lower().strip(),
+                                entity_type=e["type"].upper(),
+                                confidence=1.0
+                            ))
+                    deduped = cls.deduplicate_entities(entities)
+                    safe_span_update(ent_sp, output={"entities": len(deduped)})
+                    return deduped
+                
+                safe_span_update(ent_sp, output={"entities": 0, "fallback": "regex"})
+                logger.warning("No JSON found in LLM entity extraction response. Falling back to regex.")
+                return cls._extract_entities_regex(text, entity_types)
 
         except Exception as e:
             logger.error(f"LLM entity extraction failed: {e}. Falling back to regex.")

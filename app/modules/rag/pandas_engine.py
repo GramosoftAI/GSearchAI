@@ -5,14 +5,23 @@ import os
 import re
 import json
 import asyncio
+from contextlib import nullcontext
 from typing import Optional, Dict, Literal, List, Tuple, Any
 from pydantic import BaseModel, Field
 from langchain_core.prompts import ChatPromptTemplate
 from app.core.config import get_settings, settings
 from app.core.llm.gateway import AIGatewayError, DocumentEgressGate, GatewayLangChainChatModel
+from app.core.observability import get_active_trace, sanitize_error
 from sqlalchemy import create_engine, text
 
 logger = logging.getLogger(__name__)
+
+
+def _pd_span(name: str, *, input: Any = None, metadata: Optional[Dict[str, Any]] = None):
+    trace = get_active_trace()
+    if trace is None:
+        return nullcontext()
+    return trace.span(name, input=input, metadata=metadata)
 
 def normalize_query_text(text: str) -> str:
     """Normalizes Unicode dashes, curly quotes, diameter symbols, and non-breaking spaces to standard ASCII."""
@@ -653,39 +662,48 @@ class PandasQueryEngine:
 
     async def _synthesize_analytical_response(self, question: str, table_md: str, explanation: str) -> str:
         """Synthesizes an executive natural-language answer from SQL table results for comparative or analytical queries."""
-        try:
-            synth_prompt = ChatPromptTemplate.from_messages([
-                ("system",
-                 "You are an Executive Data Analyst. Given a user's question and the retrieved database result from an enterprise spreadsheet dataset, write a clear, fluent, natural-language executive answer.\n"
-                 "CRITICAL RULES:\n"
-                 "1. Answer ONLY using the retrieved data. Do not invent or assume information.\n"
-                 "2. Answer the user's specific question DIRECTLY in the very first sentence.\n"
-                 "3. FOR SENIORITY / TENURE QUESTIONS: Remember that an employee who joined EARLIER in time (earliest year/date, e.g. 2018 vs 2021) or has MORE years of experience is MORE SENIOR.\n"
-                 "4. Respond naturally, concisely, and use bolding formatting for key names, figures, dates, and comparisons.\n"
-                 "5. Include the formatted Markdown table below your explanation as supporting evidence.\n"
-                 "6. FOR FULL DETAILS OR MOVIE/ENTITY QUERIES: Give the complete details of the movie/entity (Title, Release Date, Overview/Plot, Popularity, Vote Average, Genre, etc.) from the table clearly and accurately. If multiple records are returned, summarize the top items clearly and concisely so the response remains focused and does not exceed token length limits.\n"
-                 "7. IMPORTANT: Do NOT output any <think> tags or internal reasoning. Output ONLY the final answer directly.\n"
-                 "8. DO NOT include the SQL Explanation in your answer. The SQL Explanation is for your internal context only."),
-                ("user", "User Question: {question}\n\nRetrieved Database Result Table:\n{table}")
-            ])
-            from langchain_core.output_parsers import StrOutputParser
-            synth_chain = synth_prompt | self.llm | StrOutputParser()
-            synthesis = await synth_chain.ainvoke({
-                "question": question,
-                "table": table_md
-            })
-            # Strip any <think> tags the LLM may have injected
-            synthesis = re.sub(r'<think>.*?</think>', '', synthesis, flags=re.DOTALL).strip()
-            if '<think>' in synthesis:
-                synthesis = synthesis[:synthesis.index('<think>')].strip()
-            if not synthesis:
+        with _pd_span("analytical_synthesis", input=question, metadata={"table_len": len(table_md or "")}) as sp:
+            try:
+                synth_prompt = ChatPromptTemplate.from_messages([
+                    ("system",
+                     "You are an Executive Data Analyst. Given a user's question and the retrieved database result from an enterprise spreadsheet dataset, write a clear, fluent, natural-language executive answer.\n"
+                     "CRITICAL RULES:\n"
+                     "1. Answer ONLY using the retrieved data. Do not invent or assume information.\n"
+                     "2. Answer the user's specific question DIRECTLY in the very first sentence.\n"
+                     "3. FOR SENIORITY / TENURE QUESTIONS: Remember that an employee who joined EARLIER in time (earliest year/date, e.g. 2018 vs 2021) or has MORE years of experience is MORE SENIOR.\n"
+                     "4. Respond naturally, concisely, and use bolding formatting for key names, figures, dates, and comparisons.\n"
+                     "5. Include the formatted Markdown table below your explanation as supporting evidence.\n"
+                     "6. FOR FULL DETAILS OR MOVIE/ENTITY QUERIES: Give the complete details of the movie/entity (Title, Release Date, Overview/Plot, Popularity, Vote Average, Genre, etc.) from the table clearly and accurately. If multiple records are returned, summarize the top items clearly and concisely so the response remains focused and does not exceed token length limits.\n"
+                     "7. IMPORTANT: Do NOT output any <think> tags or internal reasoning. Output ONLY the final answer directly.\n"
+                     "8. DO NOT include the SQL Explanation in your answer. The SQL Explanation is for your internal context only."),
+                    ("user", "User Question: {question}\n\nRetrieved Database Result Table:\n{table}")
+                ])
+                from langchain_core.output_parsers import StrOutputParser
+                synth_chain = synth_prompt | self.llm | StrOutputParser()
+                synthesis = await synth_chain.ainvoke({
+                    "question": question,
+                    "table": table_md
+                })
+                # Strip any <think> tags the LLM may have injected
+                synthesis = re.sub(r'<think>.*?</think>', '', synthesis, flags=re.DOTALL).strip()
+                if '<think>' in synthesis:
+                    synthesis = synthesis[:synthesis.index('<think>')].strip()
+                if not synthesis:
+                    if sp is not None:
+                        sp.update(metadata={"fallback_used": True, "reason": "empty_synthesis"})
+                    return table_md
+                if sp is not None:
+                    sp.update(output=synthesis)
+                return synthesis
+            except AIGatewayError as gw_err:
+                if sp is not None:
+                    sp.set_error(gw_err)
+                raise
+            except Exception as e:
+                logger.warning(f"Analytical synthesis failed ({e}), returning formatted table.")
+                if sp is not None:
+                    sp.update(metadata={"fallback_used": True, "error": sanitize_error(e)})
                 return table_md
-            return synthesis
-        except AIGatewayError:
-            raise
-        except Exception as e:
-            logger.warning(f"Analytical synthesis failed ({e}), returning formatted table.")
-            return table_md
 
     async def _resolve_to_local_path(self, path: str) -> str:
         """
@@ -738,10 +756,17 @@ class PandasQueryEngine:
         # DUCKDB BINDING (CSV or PARQUET)
         logger.info(f"Acquiring pooled DuckDB engine on dataset(s): {target_path} | total_paths: {len(paths_to_register)}")
         engine = None
-        try:
+        with _pd_span(
+            "pandas_duckdb_query",
+            input=query,
+            metadata={"dataset_count": len(paths_to_register), "disambiguation_mode": disambiguation_mode},
+        ) as pq_span:
+          try:
 
             engine, columns, acq_ms = await asyncio.to_thread(get_pooled_duckdb_engine, paths_to_register)
             logger.info(f"[TELEMETRY] DuckDB engine acquisition completed in {acq_ms:.2f}ms")
+            if pq_span is not None:
+                pq_span.update(metadata={"duckdb_acq_ms": round(acq_ms, 2), "column_count": len(columns or [])})
 
             # 2.4 TWO-STAGE ENTITY RESOLUTION PRE-PROCESSING
             resolved_query = query
@@ -836,6 +861,8 @@ class PandasQueryEngine:
                             fast_path_rows, fast_path_col_names = await asyncio.to_thread(_execute_fast_sql, fast_sql, params)
                             if fast_path_rows:
                                 logger.info(f"Fast-path matched and returned {len(fast_path_rows)} rows. Bypassing LLM generation.")
+                                if pq_span is not None:
+                                    pq_span.update(metadata={"fast_path_used": True, "row_count": len(fast_path_rows)})
                                 return self._format_table_results(fast_path_rows, fast_path_col_names)
                             else:
                                 logger.info(f"Fast-path executed cleanly but returned 0 rows. Falling through to full LLM generation.")
@@ -902,17 +929,20 @@ class PandasQueryEngine:
             from langchain_core.output_parsers import StrOutputParser
             chain = prompt | self.llm | StrOutputParser() | parse_json_from_thinking
             
-            try:
-                query_plan_dict = await chain.ainvoke({
-                    "columns": ", ".join(f'"{c}"' if ' ' in str(c) or not str(c).isalnum() else str(c) for c in columns), 
-                    "question": resolved_query
-                })
-            except Exception as plan_err:
-                logger.warning(f"LLM SQL generation failed: {plan_err}. Generating heuristic SQL query.")
-                query_plan_dict = {
-                    "sql": build_heuristic_sql(resolved_query, columns),
-                    "explanation": "Heuristic match based on query parameters."
-                }
+            with _pd_span("duckdb_sql_generation", input=resolved_query, metadata={"column_count": len(columns or [])}) as sql_gen_span:
+                try:
+                    query_plan_dict = await chain.ainvoke({
+                        "columns": ", ".join(f'"{c}"' if ' ' in str(c) or not str(c).isalnum() else str(c) for c in columns), 
+                        "question": resolved_query
+                    })
+                except Exception as plan_err:
+                    logger.warning(f"LLM SQL generation failed: {plan_err}. Generating heuristic SQL query.")
+                    query_plan_dict = {
+                        "sql": build_heuristic_sql(resolved_query, columns),
+                        "explanation": "Heuristic match based on query parameters."
+                    }
+                    if sql_gen_span is not None:
+                        sql_gen_span.update(metadata={"heuristic_fallback": True, "error": sanitize_error(plan_err)})
             
             # If the LLM defaulted to a generic limit 10 sample query but the user had specific keywords/part numbers, refine it
             raw_sql = str(query_plan_dict.get("sql", "")).strip()
@@ -957,10 +987,12 @@ class PandasQueryEngine:
                     
             failed_sql_query = sql_query
             try:
-                rows, col_names = await asyncio.to_thread(_execute_sql, sql_query)
+                with _pd_span("duckdb_sql_execution"):
+                    rows, col_names = await asyncio.to_thread(_execute_sql, sql_query)
             except Exception as e:
                 logger.warning(f"Initial SQL execution failed ({sql_query}): {e}. Attempting self-healing repair...")
-                try:
+                with _pd_span("duckdb_sql_self_heal", metadata={"initial_error": sanitize_error(e)}):
+                  try:
                     repair_prompt = ChatPromptTemplate.from_messages([
                         ("system",
                          "You are an enterprise DuckDB SQL expert. Fix the syntax error in the DuckDB SELECT SQL query on table 'dataset'.\n\n"
@@ -1047,18 +1079,25 @@ class PandasQueryEngine:
                     
                     rows, col_names = await asyncio.to_thread(_execute_sql, sql_query)
                     query_plan = repaired_plan
-                except Exception as e_retry:
+                    if pq_span is not None:
+                        pq_span.update(metadata={"self_healed": True})
+                  except Exception as e_retry:
                     logger.error(f"Self-healing SQL retry failed: {e_retry}", exc_info=True)
+                    if pq_span is not None:
+                        pq_span.update(metadata={"self_heal_failed": True, "error": sanitize_error(e_retry)})
                     return f"Error executing SQL ({sql_query}): {str(e)}"
                     
             # Final fallback semantic exit
             if "WHERE FALSE" in sql_query.upper() or "not present in dataset" in query_plan.explanation.lower():
+                if pq_span is not None:
+                    pq_span.update(metadata={"row_count": 0, "not_present": True})
                 return f"{query_plan.explanation}\nNo records matched your query."
 
                     
             if not rows and "WHERE " in sql_query.upper():
                 logger.warning(f"Query returned 0 rows with WHERE filter ({sql_query}). Attempting Layer 3 fuzzy string matching retry...")
-                try:
+                with _pd_span("duckdb_sql_fuzzy_retry"):
+                  try:
                     fuzzy_prompt = ChatPromptTemplate.from_messages([
                         ("system",
                          "You are an enterprise DuckDB SQL expert. The previous SQL query returned 0 rows because the WHERE filter was too strict or queried the wrong column.\n"
@@ -1108,12 +1147,15 @@ class PandasQueryEngine:
                     
                     rows, col_names = await asyncio.to_thread(_execute_sql, sql_query)
                     query_plan = fuzzy_plan
-                except Exception as fuzzy_err:
+                    if pq_span is not None and rows:
+                        pq_span.update(metadata={"layer3_fuzzy_used": True})
+                  except Exception as fuzzy_err:
                     logger.warning(f"Fuzzy retry failed: {fuzzy_err}")
 
             if not rows:
                 logger.info(f"Layer 3 returned 0 rows. Attempting Layer 4 programmatic ILIKE fallback for semantic search replacement.")
-                try:
+                with _pd_span("duckdb_ilike_fallback"):
+                  try:
                     stopwords = {"what", "when", "this", "that", "code", "data", "info", "find", "how", "why", "where", "which", "with", "does", "then", "from", "they", "tell", "about", "show", "give", "list", "all", "some"}
                     keywords = [w.strip("?'\".,!") for w in query.split() if len(w.strip("?'\".,!")) > 3 and w.lower() not in stopwords]
                     if keywords:
@@ -1129,8 +1171,13 @@ class PandasQueryEngine:
                             rows, col_names = await asyncio.to_thread(_execute_sql, fallback_sql)
                             if rows:
                                 query_plan.explanation = "Used fuzzy semantic keyword search across all columns."
-                except Exception as l4_err:
+                                if pq_span is not None:
+                                    pq_span.update(metadata={"layer4_fallback_used": True})
+                  except Exception as l4_err:
                     logger.warning(f"Layer 4 programmatic fallback failed: {l4_err}")
+
+            if pq_span is not None:
+                pq_span.update(metadata={"row_count": len(rows), "col_count": len(col_names or [])})
 
             if not rows:
                 return f"Error: {query_plan.explanation}\nNo records matched your query. Not present in dataset."
@@ -1138,8 +1185,10 @@ class PandasQueryEngine:
             formatted_table = self._format_table_results(rows, col_names)
             return f"[Context: {query_plan.explanation}]\n\n{formatted_table}"
             
-        except Exception as e:
+          except Exception as e:
             logger.error(f"PandasQueryEngine Execution Failed: {e}", exc_info=True)
+            if pq_span is not None:
+                pq_span.set_error(e)
             if paths_to_register:
                 invalidate_duckdb_engine_cache(paths_to_register)
             return f"Error during data analysis: {str(e)}"

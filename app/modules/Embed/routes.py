@@ -12,6 +12,7 @@ by validating agent ownership against tenant_id and setting PostgreSQL RLS.
 
 
 
+import hashlib
 import os
 import io
 import uuid
@@ -23,6 +24,8 @@ from fastapi import APIRouter, Body, File, Form, Request, HTTPException, status,
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from pydantic import BaseModel, Field
+
+from ...core.observability import get_langfuse_config, sanitize_error, start_trace, trace_scope
 
 
 
@@ -279,6 +282,12 @@ async def _assert_plugin_active_or_503(
             resp.headers["Access-Control-Allow-Origin"] = "*"
         return resp
     return None
+
+
+def _anonymize_embed_visitor(tenant_id: str, visitor_key: str) -> str:
+    """Create a tenant-salted pseudonymous embed user identifier (no PII/cross-tenant correlation)."""
+    digest = hashlib.sha256(f"{tenant_id}:{visitor_key}".encode("utf-8")).hexdigest()[:20]
+    return f"embed:{digest}"
 
 
 def _build_embed_ephemeral_user_id(visitor_id: str) -> str:
@@ -620,16 +629,43 @@ async def send_widget_message(
                 transport="http",
                 chat_session_id=session_id,
             )
+            obs_cfg = get_langfuse_config()
+            embed_obs_enabled = bool(obs_cfg.is_active and obs_cfg.trace_embed)
+            anon_visitor = _anonymize_embed_visitor(str(tenant_id), visitor_key)
+            embed_req_id = f"embed-http-{uuid.uuid4().hex[:16]}"
+            embed_trace = start_trace(
+                name="embed_http_message",
+                module="embed",
+                tenant_id=str(tenant_id),
+                user_id=anon_visitor,
+                agent_id=str(agent_id),
+                session_id=str(session_id),
+                request_id=embed_req_id,
+                input=message_text,
+                entry_point="http:/api/v1/embed/message",
+                tags=["embed", "http", "public_widget"],
+                enabled_override=embed_obs_enabled,
+                metadata={
+                    "transport": "http",
+                    "has_ephemeral_docs": bool(body.ephemeral_doc_ids),
+                    "session_key_hash": hashlib.sha256(plugin_session_key.encode("utf-8")).hexdigest()[:12],
+                },
+            )
             try:
-                # 4. Generate RAG-grounded response
-                result = await chat_service.send_message(
-                    agent_id=agent_id,
-                    user_id=str(widget_user.id),
-                    message=message_text,
-                    session_id=session_id,
-                    top_k=body.top_k or 10,
-                    max_depth=body.max_depth or 2,
-                )
+                # 4. Generate RAG-grounded response inside explicit trace_scope (suppressed when LANGFUSE_TRACE_EMBED=false)
+                with trace_scope(embed_trace):
+                    result = await chat_service.send_message(
+                        agent_id=agent_id,
+                        user_id=str(widget_user.id),
+                        message=message_text,
+                        session_id=session_id,
+                        top_k=body.top_k or 10,
+                        max_depth=body.max_depth or 2,
+                        request_id=embed_req_id,
+                    )
+            except Exception as send_exc:
+                embed_trace.finish(status="error", error=sanitize_error(send_exc))
+                raise
             finally:
                 await WebsitePluginServiceManager.end_request(
                     tenant_id=tenant_id,
@@ -644,6 +680,7 @@ async def send_widget_message(
                 kb_id = result.get("context", {}).get("kb_id")
                 
                 if top_chunk_id and kb_id:
+                    parent_corr = embed_trace.get_correlation_context() if embed_obs_enabled else None
                     background_tasks.add_task(
                         ChatKnowledgeService.run_sync_background,
                         tenant_id=tenant_id,
@@ -651,7 +688,12 @@ async def send_widget_message(
                         kb_id=kb_id,
                         chunk_id=top_chunk_id,
                         user_message=message_text,
-                        assistant_message=result["answer"]
+                        assistant_message=result["answer"],
+                        user_id=anon_visitor,
+                        agent_id=str(agent_id),
+                        request_id=embed_req_id,
+                        parent_correlation=parent_corr,
+                        trace_enabled=embed_obs_enabled,
                     )
 
             from ..rag.escalation import detect_escalation_intent
@@ -659,6 +701,14 @@ async def send_widget_message(
                 query=message_text,
                 sources=result.get("sources"),
                 response_text=result.get("answer")
+            )
+            embed_trace.finish(
+                status="success",
+                output=result.get("answer"),
+                metadata={
+                    "source_count": len(result.get("sources") or []),
+                    "escalation_detected": bool(result.get("escalation_detected")),
+                },
             )
             return format_success(result)
             
@@ -701,16 +751,43 @@ async def upload_embed_attachment(
             return blocked
 
     orchestrator = get_instant_pdf_orchestrator()
+    obs_cfg = get_langfuse_config()
+    embed_obs_enabled = bool(obs_cfg.is_active and obs_cfg.trace_embed)
+    anon_visitor = _anonymize_embed_visitor(str(tenant_id), str(ephem_user_id or session_id or "anon"))
+    upload_req_id = f"embed-upload-{uuid.uuid4().hex[:16]}"
+    embed_upload_trace = start_trace(
+        name="embed_attachment_upload",
+        module="embed",
+        tenant_id=str(tenant_id),
+        user_id=anon_visitor,
+        agent_id=str(agent_id),
+        session_id=str(session_id or "ephem_pending"),
+        request_id=upload_req_id,
+        entry_point="http:/api/v1/embed/attachments/upload",
+        input={"filename": getattr(file, "filename", None)},
+        tags=["embed", "upload", "public_widget"],
+        enabled_override=embed_obs_enabled,
+    )
     try:
-        upload_res = await orchestrator.upload_and_process(
-            upload_file=file,
-            tenant_id=str(tenant_id),
-            user_id=ephem_user_id,
-            session_id=session_id,
-            agent_id=str(agent_id),
+        with trace_scope(embed_upload_trace):
+            upload_res = await orchestrator.upload_and_process(
+                upload_file=file,
+                tenant_id=str(tenant_id),
+                user_id=ephem_user_id,
+                session_id=session_id,
+                agent_id=str(agent_id),
+                request_id=upload_req_id,
+            )
+        embed_upload_trace.finish(
+            status=str(getattr(upload_res, "status", "queued")),
+            output={"doc_id": getattr(upload_res, "doc_id", None)},
         )
     except InstantPDFError as exc:
+        embed_upload_trace.finish(status="error", error=sanitize_error(exc.message))
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    except Exception as exc:
+        embed_upload_trace.finish(status="error", error=sanitize_error(exc))
+        raise
 
     payload = upload_res.model_dump()
     payload["vtoken"] = issued_vtoken

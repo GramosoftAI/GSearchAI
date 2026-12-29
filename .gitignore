@@ -298,6 +298,10 @@ tests/unit/*
 !tests/unit/privacy_gateway/
 !tests/unit/privacy_gateway/*.py
 !tests/unit/privacy_gateway/**/*.py
+# Application-wide Langfuse Observability tests
+!tests/unit/observability/
+!tests/unit/observability/*.py
+!tests/unit/observability/**/*.py
 !tests/integration/
 tests/integration/*
 !tests/integration/privacy_gateway/

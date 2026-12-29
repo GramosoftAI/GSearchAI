@@ -33,6 +33,11 @@ from app.modules.database_knowledgebase.models.structured_sync import (
     DBSyncCheckpoint,
     DBSyncRun,
 )
+from app.modules.database_knowledgebase.observability.langfuse_bridge import (
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+)
 from .html_normalizer import HTMLNormalizer, compute_record_hashes, normalize_for_json
 from .profile import (
     StructuredEntityProfile,
@@ -1368,37 +1373,64 @@ class SyncOrchestratorService:
     ) -> Dict[str, Any]:
         from .profile_service import EntityProfileService
 
-        kb = await self._get_owned_kb(kb_id)
-        prof_svc = EntityProfileService(self.db, self.tenant_id)
-        profiles = await prof_svc.get_profiles(kb_id)
-        if schema_name and table_name:
-            profiles = [
-                p for p in profiles
-                if p.schema_name == schema_name and p.table_name == table_name
-            ]
-        if not profiles:
-            raise ValueError(f"No StructuredEntityProfile configured for KB '{kb_id}'.")
-
-        adapter = source_adapter or AsyncPGSourceAdapter(kb.encrypted_credentials)
-        strategy = KeysetPollingSyncStrategy(
-            db=self.db,
+        with dbkb_workflow_trace(
+            name="structured_record_sync",
+            module="database_knowledgebase",
+            entry_point="sync_engine",
             tenant_id=self.tenant_id,
-            source_adapter=adapter,
-            embed_batch_fn=embed_batch_fn,
-        )
+            kb_id=kb_id,
+            metadata={"mode": mode, "schema_name": schema_name, "table_name": table_name},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            kb = await self._get_owned_kb(kb_id)
+            prof_svc = EntityProfileService(self.db, self.tenant_id)
+            profiles = await prof_svc.get_profiles(kb_id)
+            if schema_name and table_name:
+                profiles = [
+                    p for p in profiles
+                    if p.schema_name == schema_name and p.table_name == table_name
+                ]
+            if not profiles:
+                raise ValueError(f"No StructuredEntityProfile configured for KB '{kb_id}'.")
 
-        results: List[Dict[str, Any]] = []
-        async with SyncLockManager.acquire(kb_id):
-            for prof in profiles:
-                if mode == "initial":
-                    res = await strategy.sync_initial(kb_id, prof)
-                elif mode == "reconcile":
-                    res = await strategy.reconcile(kb_id, prof)
-                else:
-                    res = await strategy.sync_incremental(kb_id, prof)
-                results.append({"schema_name": prof.schema_name, "table_name": prof.table_name, **res})
+            adapter = source_adapter or AsyncPGSourceAdapter(kb.encrypted_credentials)
+            strategy = KeysetPollingSyncStrategy(
+                db=self.db,
+                tenant_id=self.tenant_id,
+                source_adapter=adapter,
+                embed_batch_fn=embed_batch_fn,
+            )
 
-        return {"success": True, "kb_id": str(kb_id), "mode": mode, "results": results}
+            results: List[Dict[str, Any]] = []
+            async with SyncLockManager.acquire(kb_id):
+                for prof in profiles:
+                    with dbkb_stage_span(
+                        "structured_record_sync_profile",
+                        metadata={
+                            "schema_name": prof.schema_name,
+                            "table_name": prof.table_name,
+                            "mode": mode,
+                        },
+                    ) as prof_sp:
+                        if mode == "initial":
+                            res = await strategy.sync_initial(kb_id, prof)
+                        elif mode == "reconcile":
+                            res = await strategy.reconcile(kb_id, prof)
+                        else:
+                            res = await strategy.sync_incremental(kb_id, prof)
+                        safe_stage_update(prof_sp, output=res)
+                    results.append({"schema_name": prof.schema_name, "table_name": prof.table_name, **res})
+
+            agg_totals = {
+                "profiles_synced": len(results),
+                "rows_scanned": sum(int(r.get("rows_scanned", 0) or 0) for r in results),
+                "rows_inserted": sum(int(r.get("rows_inserted", 0) or 0) for r in results),
+                "rows_updated": sum(int(r.get("rows_updated", 0) or 0) for r in results),
+                "rows_reembedded": sum(int(r.get("rows_reembedded", 0) or 0) for r in results),
+                "rows_marked_deleted": sum(int(r.get("rows_marked_deleted", 0) or 0) for r in results),
+            }
+            obs.set_output({"success": True, "mode": mode, **agg_totals})
+            return {"success": True, "kb_id": str(kb_id), "mode": mode, "results": results}
 
     async def get_sync_status(self, kb_id: uuid.UUID) -> Dict[str, Any]:
         await self._get_owned_kb(kb_id)

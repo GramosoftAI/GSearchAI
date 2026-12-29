@@ -15,6 +15,11 @@ from app.modules.knowledge_bases.schemas import KBCreate
 from app.core.pdf_extractor import PDFExtractor
 from app.core.excel_extractor import ExcelExtractor
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+from app.core.observability import (
+    capture_trace_correlation,
+    sanitize_source_label,
+    workflow_trace,
+)
 from app.modules.knowledge_bases.services.excel_ingestion_service import ExcelIngestionService
 
 logger = logging.getLogger(__name__)
@@ -54,12 +59,42 @@ async def run_pdf_ingestion_job(
     agent_id: str,
     job_id: str,
     filename: str,
-    content: bytes
+    content: bytes,
+    trace_correlation=None,
 ):
     """
     Background task for extracting and ingesting a PDF.
     Updates the ProcessingJob table with progress.
     """
+    async with workflow_trace(
+        name="bg_pdf_ingestion_job",
+        module="jobs_worker",
+        entry_point="background_task",
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        agent_id=str(agent_id),
+        session_id=f"job-{job_id}",
+        request_id=f"job-{job_id}",
+        correlation=trace_correlation,
+        link_as_child=False,
+        is_background_job=True,
+        detach_from_parent=True,
+        flush_on_exit=True,
+        input={"job_id": job_id, "filename": sanitize_source_label(filename), "byte_count": len(content)},
+        metadata={"job_id": job_id},
+        omit_content=True,
+    ):
+        return await _run_pdf_ingestion_job_impl(tenant_id, user_id, agent_id, job_id, filename, content)
+
+
+async def _run_pdf_ingestion_job_impl(
+    tenant_id: str,
+    user_id: str,
+    agent_id: str,
+    job_id: str,
+    filename: str,
+    content: bytes
+):
     kb_id = None
     logger.info(f"Job {job_id}: *** run_pdf_ingestion_job STARTED for {filename} ({len(content)} bytes) ***")
     try:
@@ -517,11 +552,41 @@ async def run_excel_ingestion_job(
     agent_id: str,
     job_id: str,
     filename: str,
-    content: bytes
+    content: bytes,
+    trace_correlation=None,
 ):
     """
     Background task for extracting and ingesting an Excel/CSV file using ESDIP v3.
     """
+    async with workflow_trace(
+        name="bg_excel_ingestion_job",
+        module="jobs_worker",
+        entry_point="background_task",
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        agent_id=str(agent_id),
+        session_id=f"job-{job_id}",
+        request_id=f"job-{job_id}",
+        correlation=trace_correlation,
+        link_as_child=False,
+        is_background_job=True,
+        detach_from_parent=True,
+        flush_on_exit=True,
+        input={"job_id": job_id, "filename": sanitize_source_label(filename), "byte_count": len(content)},
+        metadata={"job_id": job_id},
+        omit_content=True,
+    ):
+        return await _run_excel_ingestion_job_impl(tenant_id, user_id, agent_id, job_id, filename, content)
+
+
+async def _run_excel_ingestion_job_impl(
+    tenant_id: str,
+    user_id: str,
+    agent_id: str,
+    job_id: str,
+    filename: str,
+    content: bytes
+):
     try:
         import hashlib
         file_hash = hashlib.sha256(content).hexdigest()
@@ -682,17 +747,32 @@ async def run_excel_ingestion_job(
                 logger.warning(f"Dual-Ingestion text chunking failed for job {job_id}: {dual_err}")
                 
             # Trigger graph cleanup asynchronously in the background
-            async def run_cleanup_async(tenant_id_str: str, kb_id_str: str):
-                try:
-                    logger.info(f"Background graph cleanup started for tenant {tenant_id_str} and KB {kb_id_str}...")
-                    from app.core.graph_cleanup import GraphCleanupService
-                    cleanup_service = GraphCleanupService(tenant_id=tenant_id_str, kb_id=kb_id_str)
-                    stats = await cleanup_service.cleanup_graph()
-                    logger.info(f"Background graph cleanup completed for tenant {tenant_id_str} and KB {kb_id_str}: {stats}")
-                except Exception as cleanup_err:
-                    logger.error(f"Background graph cleanup failed for tenant {tenant_id_str} and KB {kb_id_str}: {cleanup_err}", exc_info=True)
+            cleanup_corr = capture_trace_correlation(source_module="jobs_worker")
+            async def run_cleanup_async(tenant_id_str: str, kb_id_str: str, trace_correlation=None):
+                async with workflow_trace(
+                    name="bg_excel_graph_cleanup",
+                    module="graph_cleanup",
+                    entry_point="background_task",
+                    tenant_id=tenant_id_str,
+                    session_id=f"ingestion-{kb_id_str}",
+                    correlation=trace_correlation,
+                    link_as_child=False,
+                    is_background_job=True,
+                    detach_from_parent=True,
+                    flush_on_exit=True,
+                    metadata={"kb_id": kb_id_str},
+                    omit_content=True,
+                ):
+                    try:
+                        logger.info(f"Background graph cleanup started for tenant {tenant_id_str} and KB {kb_id_str}...")
+                        from app.core.graph_cleanup import GraphCleanupService
+                        cleanup_service = GraphCleanupService(tenant_id=tenant_id_str, kb_id=kb_id_str)
+                        stats = await cleanup_service.cleanup_graph()
+                        logger.info(f"Background graph cleanup completed for tenant {tenant_id_str} and KB {kb_id_str}: {stats}")
+                    except Exception as cleanup_err:
+                        logger.error(f"Background graph cleanup failed for tenant {tenant_id_str} and KB {kb_id_str}: {cleanup_err}", exc_info=True)
 
-            asyncio.create_task(run_cleanup_async(str(tenant_id), kb_id))
+            asyncio.create_task(run_cleanup_async(str(tenant_id), kb_id, trace_correlation=cleanup_corr))
 
             # Step 3: Generate Semantic Summary
             await job_service.update_job_progress(job_id, status="processing", progress=90, current_step="Generating semantic summary")
@@ -725,12 +805,42 @@ async def run_url_ingestion_job(
     agent_id: str,
     job_id: str,
     url: str,
-    crawl_type: str
+    crawl_type: str,
+    trace_correlation=None,
 ):
     """
     Background task for extracting and ingesting a URL.
     Updates the ProcessingJob table with progress.
     """
+    async with workflow_trace(
+        name="bg_url_ingestion_job",
+        module="jobs_worker",
+        entry_point="background_task",
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        agent_id=str(agent_id),
+        session_id=f"job-{job_id}",
+        request_id=f"job-{job_id}",
+        correlation=trace_correlation,
+        link_as_child=False,
+        is_background_job=True,
+        detach_from_parent=True,
+        flush_on_exit=True,
+        input={"job_id": job_id, "url": sanitize_source_label(url), "crawl_type": crawl_type},
+        metadata={"job_id": job_id, "crawl_type": crawl_type},
+        omit_content=True,
+    ):
+        return await _run_url_ingestion_job_impl(tenant_id, user_id, agent_id, job_id, url, crawl_type)
+
+
+async def _run_url_ingestion_job_impl(
+    tenant_id: str,
+    user_id: str,
+    agent_id: str,
+    job_id: str,
+    url: str,
+    crawl_type: str
+):
     kb_id = None
     try:
         async with AsyncSessionLocal() as db:

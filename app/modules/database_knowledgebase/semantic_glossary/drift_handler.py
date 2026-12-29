@@ -20,6 +20,7 @@ from ..models.concept_glossary import ConceptGlossary
 from ..models.concept_glossary import SchemaWorkspace
 from .enrichment import GlossaryEnrichmentService
 from .workspace_partitioner import DomainWorkspacePartitioner
+from ..observability.langfuse_bridge import dbkb_stage_span, dbkb_workflow_trace
 
 logger = logging.getLogger(__name__)
 
@@ -500,6 +501,42 @@ class SchemaDriftHandler:
         6. Invalidates tenant retrieval cache.
         """
         t_id_str = str(tenant_id)
+        with dbkb_workflow_trace(
+            name="semantic_glossary_drift",
+            module="database_knowledgebase",
+            entry_point="schema_drift_handler",
+            tenant_id=t_id_str,
+            kb_id=kb_id,
+            metadata={"old_fingerprint": old_schema.fingerprint, "new_fingerprint": new_schema.fingerprint},
+            avoid_duplicate_wrapper=True,
+        ):
+            return await cls._handle_drift_async_impl(
+                session=session,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                old_schema=old_schema,
+                new_schema=new_schema,
+                canonical_overrides=canonical_overrides,
+                antonym_overrides=antonym_overrides,
+                non_interchangeable_overrides=non_interchangeable_overrides,
+                enrichment_service=enrichment_service,
+            )
+
+    @classmethod
+    async def _handle_drift_async_impl(
+        cls,
+        *,
+        session: AsyncSession,
+        tenant_id: str,
+        kb_id: Any,
+        old_schema: DatabaseSchema,
+        new_schema: DatabaseSchema,
+        canonical_overrides: Optional[Dict[str, bool]] = None,
+        antonym_overrides: Optional[Set[Tuple[str, str]]] = None,
+        non_interchangeable_overrides: Optional[Set[Tuple[str, str]]] = None,
+        enrichment_service: Optional[GlossaryEnrichmentService] = None,
+    ) -> SchemaDriftResult:
+        t_id_str = str(tenant_id)
         effective_overrides = non_interchangeable_overrides if non_interchangeable_overrides is not None else antonym_overrides
         drift_result = cls.detect_drift(
             old_schema=old_schema,
@@ -577,11 +614,12 @@ class SchemaDriftHandler:
                     f"for tenant {tenant_id} (untouched tables skipped)"
                 )
                 # Enrich only the drifted subset of tables
-                for t_schema in sub_schema_tables.values():
-                    await enrichment_service.enrich_table_batch(
-                        table=t_schema,
-                        columns=list(t_schema.columns.values()),
-                    )
+                with dbkb_stage_span("glossary_drift_re_enrichment", metadata={"tables_count": len(sub_schema_tables)}):
+                    for t_schema in sub_schema_tables.values():
+                        await enrichment_service.enrich_table_batch(
+                            table=t_schema,
+                            columns=list(t_schema.columns.values()),
+                        )
 
         # 3. Incremental Workspace Re-partitioning: re-partition affected subgraphs
         if drift_result.drifted_tables:

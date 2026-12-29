@@ -33,6 +33,12 @@ from app.modules.database_knowledgebase.models.structured_sync import (
     DBSyncCheckpoint,
 )
 from app.modules.database_knowledgebase.observability.logger import AuditEventNames, DatabaseAuditLogger
+from app.modules.database_knowledgebase.observability.langfuse_bridge import (
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+    sanitize_db_sql_summary,
+)
 from app.modules.database_knowledgebase.schemas.canonical import (
     ColumnDataType,
     ColumnSchema,
@@ -1204,6 +1210,55 @@ class StructuredKnowledgeService:
             )
 
         primary_kb = db_kbs[0]
+        with dbkb_workflow_trace(
+            name="structured_knowledge_retrieval",
+            module="database_knowledgebase",
+            entry_point="structured_knowledge_service",
+            tenant_id=self.tenant_id,
+            user_id=user_id,
+            kb_id=primary_kb.id,
+            agent_id=str(agent_id),
+            session_id=f"agent-{agent_id}",
+            request_id=query_id,
+            query=query,
+            metadata={"operations": list(ops), "top_k": top_k, "kb_count": len(db_kbs)},
+        ) as obs:
+            res = await self._retrieve_with_kbs_impl(
+                query_id=query_id,
+                ops=ops,
+                explicit_ids=explicit_ids,
+                db_kbs=db_kbs,
+                primary_kb=primary_kb,
+                query=query,
+                agent_id=agent_id,
+                user_id=user_id,
+                top_k=top_k,
+            )
+            obs.set_output(
+                {
+                    "ticket_evidence_count": len(res.ticket_evidence),
+                    "citations_count": len(res.source_citations),
+                    "analytical_sql_executed": bool(res.analytical_sql and res.analytical_sql.executed),
+                    "analytical_row_count": res.analytical_sql.row_count if res.analytical_sql else 0,
+                    "freshness_warnings_count": len(res.freshness_warnings),
+                    "missing_ticket_notices_count": len(res.missing_ticket_notices),
+                }
+            )
+            return res
+
+    async def _retrieve_with_kbs_impl(
+        self,
+        *,
+        query_id: str,
+        ops: set[str],
+        explicit_ids: List[str],
+        db_kbs: List[DatabaseKnowledgebase],
+        primary_kb: DatabaseKnowledgebase,
+        query: str,
+        agent_id: str | uuid.UUID,
+        user_id: Optional[str] = None,
+        top_k: int = 5,
+    ) -> StructuredEvidenceResult:
         DatabaseAuditLogger.emit_event(
             event_name=AuditEventNames.QUERY_STARTED,
             query_id=query_id,
@@ -1216,25 +1271,37 @@ class StructuredKnowledgeService:
         analytical_result: Optional[AnalyticalSQLResult] = None
         resolved_profiles_cache: Dict[uuid.UUID, List[Tuple[StructuredEntityProfile, int]]] = {}
         if "RUN_SQL_AGGREGATION" in ops:
-            primary_profiles = await self._resolve_profiles_for_kb(primary_kb)
-            resolved_profiles_cache[primary_kb.id] = primary_profiles
-            profile = primary_profiles[0][0] if primary_profiles else self._default_profile_for_kb(primary_kb)
-            allowed_cols = ", ".join(profile.allowed_non_pii_columns())
-            schema_doc = wrap_untrusted_metadata(
-                f"Table: {profile.qualified_table()}\n"
-                f"Primary Key: {profile.primary_key}\n"
-                f"Business Key: {profile.business_key}\n"
-                f"Allowed Columns: {allowed_cols}"
-            )
-            candidate_sql = await self.sql_gen_fn(query, schema_doc, profile)
-            analytical_result = await self.sql_executor.execute_validated_sql(
-                kb_id=str(primary_kb.id),
-                encrypted_credentials=primary_kb.encrypted_credentials,
-                profile=profile,
-                sql_text=candidate_sql,
-                tenant_id=str(self.tenant_id),
-                query_id=query_id,
-            )
+            with dbkb_stage_span("structured_analytical_sql", metadata={"kb_id": str(primary_kb.id)}) as sql_sp:
+                primary_profiles = await self._resolve_profiles_for_kb(primary_kb)
+                resolved_profiles_cache[primary_kb.id] = primary_profiles
+                profile = primary_profiles[0][0] if primary_profiles else self._default_profile_for_kb(primary_kb)
+                allowed_cols = ", ".join(profile.allowed_non_pii_columns())
+                schema_doc = wrap_untrusted_metadata(
+                    f"Table: {profile.qualified_table()}\n"
+                    f"Primary Key: {profile.primary_key}\n"
+                    f"Business Key: {profile.business_key}\n"
+                    f"Allowed Columns: {allowed_cols}"
+                )
+                candidate_sql = await self.sql_gen_fn(query, schema_doc, profile)
+                analytical_result = await self.sql_executor.execute_validated_sql(
+                    kb_id=str(primary_kb.id),
+                    encrypted_credentials=primary_kb.encrypted_credentials,
+                    profile=profile,
+                    sql_text=candidate_sql,
+                    tenant_id=str(self.tenant_id),
+                    query_id=query_id,
+                )
+                safe_summary = sanitize_db_sql_summary(
+                    analytical_result.sql if analytical_result else candidate_sql
+                )
+                safe_summary.update(
+                    {
+                        "executed": bool(analytical_result and analytical_result.executed),
+                        "row_count": analytical_result.row_count if analytical_result else 0,
+                        "truncated": bool(analytical_result and analytical_result.truncated),
+                    }
+                )
+                safe_stage_update(sql_sp, output=safe_summary)
 
         # Stage 1 + Stage 2: Issue Matching + Live Verification
         all_verified: List[TicketEvidence] = []
@@ -1250,14 +1317,19 @@ class StructuredKnowledgeService:
                     prof_pairs = await self._resolve_profiles_for_kb(kb_obj)
                     resolved_profiles_cache[kb_obj.id] = prof_pairs
                 for prof, est_rows in prof_pairs:
-                    live_hits = await self._live_pg_duckdb_style_search(
-                        kb=kb_obj,
-                        profile=prof,
-                        query=query,
-                        explicit_ticket_ids=explicit_ids,
-                        top_k=max(top_k, 5),
-                        estimated_total_rows=est_rows,
-                    )
+                    with dbkb_stage_span(
+                        "structured_live_pg_search",
+                        metadata={"kb_id": str(kb_obj.id), "table": prof.table_name},
+                    ) as live_sp:
+                        live_hits = await self._live_pg_duckdb_style_search(
+                            kb=kb_obj,
+                            profile=prof,
+                            query=query,
+                            explicit_ticket_ids=explicit_ids,
+                            top_k=max(top_k, 5),
+                            estimated_total_rows=est_rows,
+                        )
+                        safe_stage_update(live_sp, output={"hits_count": len(live_hits)})
                     for ev in live_hits:
                         key = (ev.ticket_num or ev.source_pk).upper()
                         if key not in seen_ticket_nums:
@@ -1265,30 +1337,41 @@ class StructuredKnowledgeService:
                             all_verified.append(ev)
 
             if not all_verified:
-                candidates = await self._stage1_hybrid_candidates(
-                    kb_ids=list(kb_map.keys()),
-                    query=query,
-                    ticket_ids=explicit_ids,
-                    top_n=max(top_k * 2, 6),
-                )
+                with dbkb_stage_span("structured_stage1_hybrid_candidates", metadata={"kb_count": len(kb_map)}) as st1_sp:
+                    candidates = await self._stage1_hybrid_candidates(
+                        kb_ids=list(kb_map.keys()),
+                        query=query,
+                        ticket_ids=explicit_ids,
+                        top_n=max(top_k * 2, 6),
+                    )
+                    safe_stage_update(st1_sp, output={"candidate_count": len(candidates)})
 
                 # Group candidates by KB for per-KB live verification
                 by_kb: Dict[uuid.UUID, List[Tuple[DBStructuredRecord, float]]] = {}
                 for rec, sc in candidates:
                     by_kb.setdefault(rec.db_knowledgebase_id, []).append((rec, sc))
 
-                for kb_uuid, kb_cands in by_kb.items():
-                    kb_obj = kb_map[kb_uuid]
-                    prof = self._default_profile_for_kb(kb_obj)
-                    verified, warns, missing = await self._stage2_live_verify(
-                        kb=kb_obj,
-                        profile=prof,
-                        candidates=kb_cands[:5],  # Cap live verification at Top-5 per KB
-                        explicit_ticket_ids=explicit_ids,
+                with dbkb_stage_span("structured_stage2_live_verify", metadata={"kb_count": len(by_kb)}) as st2_sp:
+                    for kb_uuid, kb_cands in by_kb.items():
+                        kb_obj = kb_map[kb_uuid]
+                        prof = self._default_profile_for_kb(kb_obj)
+                        verified, warns, missing = await self._stage2_live_verify(
+                            kb=kb_obj,
+                            profile=prof,
+                            candidates=kb_cands[:5],  # Cap live verification at Top-5 per KB
+                            explicit_ticket_ids=explicit_ids,
+                        )
+                        all_verified.extend(verified)
+                        all_warnings.extend(warns)
+                        all_missing.extend(missing)
+                    safe_stage_update(
+                        st2_sp,
+                        output={
+                            "verified_count": len(all_verified),
+                            "warnings_count": len(all_warnings),
+                            "missing_count": len(all_missing),
+                        },
                     )
-                    all_verified.extend(verified)
-                    all_warnings.extend(warns)
-                    all_missing.extend(missing)
 
         # Two-stage ranking: issue relevance primary, verified usable outcome tie-breaker
         def _rank_key(ev: TicketEvidence) -> float:

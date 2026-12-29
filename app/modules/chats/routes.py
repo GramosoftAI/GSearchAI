@@ -41,6 +41,7 @@ from .schemas import (
 from .service import ChatService
 from .knowledge_service import ChatKnowledgeService
 from ...core.database import AsyncSessionLocal
+from ...core.observability import sanitize_error, start_trace, trace_scope
 from ...utils.formatters import format_success, format_error, format_paginated
 
 logger = logging.getLogger(__name__)
@@ -513,19 +514,35 @@ async def send_message(
             status_code=400, detail="Message cannot be empty"
         )
 
+    req_id = getattr(request.state, "request_id", None)
+    trace = start_trace(
+        name="chat_http_message",
+        module="chats",
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        agent_id=clean_agent_id,
+        session_id=clean_session_id or "pending",
+        request_id=req_id,
+        input=body.message.strip(),
+        entry_point="http:/api/v1/chats/message",
+        tags=["chats", "http"],
+        metadata={"top_k": body.top_k or 10, "max_depth": body.max_depth or 2},
+    )
+
     async with AsyncSessionLocal() as db:
         chat_service = ChatService(db=db, tenant_id=tenant_id)
 
         try:
-            result = await chat_service.send_message(
-                agent_id=clean_agent_id,
-                user_id=user_id,
-                message=body.message.strip(),
-                session_id=clean_session_id,
-                top_k=body.top_k or 10,
-                max_depth=body.max_depth or 2,
-                request_id=getattr(request.state, "request_id", None),
-            )
+            with trace_scope(trace):
+                result = await chat_service.send_message(
+                    agent_id=clean_agent_id,
+                    user_id=user_id,
+                    message=body.message.strip(),
+                    session_id=clean_session_id,
+                    top_k=body.top_k or 10,
+                    max_depth=body.max_depth or 2,
+                    request_id=req_id,
+                )
 
             # ============= KNOWLEDGE FLYWHEEL (Sync Session to Graph) =============
             # Triggered in background to avoid latency. Extract facts from this turn.
@@ -535,6 +552,7 @@ async def send_message(
                 kb_id = result.get("context", {}).get("kb_id")
                 
                 if top_chunk_id and kb_id:
+                    parent_corr = trace.get_correlation_context()
                     background_tasks.add_task(
                         ChatKnowledgeService.run_sync_background,
                         tenant_id=tenant_id,
@@ -542,18 +560,34 @@ async def send_message(
                         kb_id=kb_id,
                         chunk_id=top_chunk_id,
                         user_message=body.message.strip(),
-                        assistant_message=result["answer"]
+                        assistant_message=result["answer"],
+                        user_id=user_id,
+                        agent_id=clean_agent_id,
+                        request_id=req_id,
+                        parent_correlation=parent_corr,
                     )
 
+            trace.finish(
+                status="success",
+                output=result.get("answer"),
+                metadata={
+                    "session_id": result.get("session_id"),
+                    "source_count": len(result.get("sources") or []),
+                    "memory_used": bool(result.get("memory_used", False)),
+                    "conversation_turns": result.get("conversation_turns", 0),
+                },
+            )
             return format_success(result)
 
         except ValueError as e:
+            trace.finish(status="error", error=sanitize_error(e), metadata={"exception_type": "ValueError"})
             logger.warning(f"Invalid UUID: {e}")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid parameter format: {str(e)}"
             )
         except Exception as e:
+            trace.finish(status="error", error=sanitize_error(e), metadata={"exception_type": type(e).__name__})
             logger.error(f" Chat message failed: {e}", exc_info=True)
             raise HTTPException(
                 status_code=500, detail=f"Failed to process message: {str(e)}"

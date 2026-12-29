@@ -24,6 +24,8 @@ from .service import RAGService
 
 from ...core.database import get_db, AsyncSessionLocal
 
+from ...core.observability import sanitize_error, start_trace, trace_scope
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -438,57 +440,117 @@ async def rag_query(
                 detail=f"Unauthorized: {ctx_err}",
             ) from ctx_err
 
-        response = await rag_service.generate_answer(
-            query=query_request.query,
+        reasoning_enabled = str(query_request.Reasoning).strip().lower() in ("true", "1", "yes")
+        memory_enabled = str(query_request.Memory).strip().lower() in ("true", "1", "yes")
+
+        trace = start_trace(
+            name="rag_http_query",
+            module="rag",
+            tenant_id=str(tenant_id),
+            user_id=str(user),
             agent_id=clean_agent_id,
-            kb_id=kb_ids,
-            user_id=user,
             session_id=active_session_id,
-            top_k=query_request.top_k or 15,
-            max_depth=query_request.max_depth or 2,
-            reasoning_enabled=(str(query_request.Reasoning).strip().lower() in ("true", "1", "yes")),
-            memory_enabled=(str(query_request.Memory).strip().lower() in ("true", "1", "yes")),
-            target_kb_id=query_request.target_kb_id,
             request_id=clean_request_id,
-            privacy_context=pgw_ctx,
+            input=query_request.query,
+            entry_point="http:/api/v1/rag/query",
+            tags=["rag", "http"],
+            metadata={
+                "kb_count": len(kb_ids),
+                "top_k": query_request.top_k or 15,
+                "max_depth": query_request.max_depth or 2,
+                "reasoning_enabled": reasoning_enabled,
+                "memory_enabled": memory_enabled,
+                "has_target_kb": bool(query_request.target_kb_id),
+            },
         )
+        try:
+            with trace_scope(trace):
+                response = await rag_service.generate_answer(
+                    query=query_request.query,
+                    agent_id=clean_agent_id,
+                    kb_id=kb_ids,
+                    user_id=user,
+                    session_id=active_session_id,
+                    top_k=query_request.top_k or 15,
+                    max_depth=query_request.max_depth or 2,
+                    reasoning_enabled=reasoning_enabled,
+                    memory_enabled=memory_enabled,
+                    target_kb_id=query_request.target_kb_id,
+                    request_id=clean_request_id,
+                    privacy_context=pgw_ctx,
+                )
 
-        if isinstance(response, dict) and response.get("type") == "clarification_needed":
-            return {**response, "session_id": active_session_id}
+                if isinstance(response, dict) and response.get("type") == "clarification_needed":
+                    trace.finish(
+                        status="success",
+                        output=response.get("message") or response.get("type"),
+                        metadata={
+                            "outcome": "clarification_needed",
+                            "candidate_count": len(response.get("candidates", []) or []),
+                        },
+                    )
+                    return {**response, "session_id": active_session_id}
 
+                # Check if response contains error
 
+                if "error" in response:
 
-        # Check if response contains error
+                    logger.warning(f" RAG service returned error: {response['error']}")
 
-        if "error" in response:
+                    trace.finish(
+                        status="error",
+                        output=response.get("answer"),
+                        error=response["error"],
+                        metadata={
+                            "outcome": "service_error",
+                            "source_count": len(response.get("sources", []) or []),
+                        },
+                    )
 
-            logger.warning(f" RAG service returned error: {response['error']}")
+                    return RAGErrorResponse(
 
-            return RAGErrorResponse(
+                        error=response["error"],
 
-                error=response["error"],
+                        answer=response.get("answer"),
 
-                answer=response.get("answer"),
+                        sources=response.get("sources", []),
 
-                sources=response.get("sources", []),
+                        session_id=active_session_id,
 
-                session_id=active_session_id,
+                    )
 
+                # Success response
+
+                logger.info(
+
+                    f" RAG query complete: {len(response['sources'])} sources, "
+
+                    f"{response['stats']['total_tokens']} tokens"
+
+                )
+
+                stats_dict = response.get("stats") or {}
+                validated_resp = RAGQueryResponse(**{**response, "session_id": active_session_id})
+                trace.finish(
+                    status="success",
+                    output=response.get("answer"),
+                    metadata={
+                        "outcome": "success",
+                        "source_count": len(response.get("sources", []) or []),
+                        "confidence": response.get("confidence"),
+                        "search_strategy": stats_dict.get("search_strategy"),
+                        "llm_source": stats_dict.get("llm_source"),
+                    },
+                )
+
+                return validated_resp
+        except Exception as route_exc:
+            trace.finish(
+                status="error",
+                error=sanitize_error(route_exc),
+                metadata={"outcome": "exception", "exception_type": type(route_exc).__name__},
             )
-
-
-
-        # Success response
-
-        logger.info(
-
-            f" RAG query complete: {len(response['sources'])} sources, "
-
-            f"{response['stats']['total_tokens']} tokens"
-
-        )
-
-        return RAGQueryResponse(**{**response, "session_id": active_session_id})
+            raise
 
 
 

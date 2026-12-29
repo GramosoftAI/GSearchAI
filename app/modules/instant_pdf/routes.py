@@ -168,6 +168,7 @@ async def upload_instant_pdf(
             user_id=user_id,
             session_id=clean_session_id,
             agent_id=resolved_agent_id,
+            request_id=getattr(request.state, "request_id", None),
         )
     except InstantPDFError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

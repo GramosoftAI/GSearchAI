@@ -239,6 +239,10 @@ class ProviderResponseMetadata(BaseModel):
     finish_reason: Optional[str] = None
     latency_ms: float = Field(0.0, ge=0.0)
     fallback_used: bool = False
+    requested_model_id: Optional[str] = None
+    attempts: int = Field(1, ge=1)
+    retry_count: int = Field(0, ge=0)
+    fallback_chain: Tuple[str, ...] = ()
     completed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     @field_validator("provider_id")
@@ -250,6 +254,18 @@ class ProviderResponseMetadata(BaseModel):
     @classmethod
     def _check_model_id(cls, value: str) -> str:
         return validate_model_id(value)
+
+    @field_validator("requested_model_id")
+    @classmethod
+    def _check_requested_model_id(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        return validate_model_id(value)
+
+    @field_validator("fallback_chain")
+    @classmethod
+    def _check_fallback_chain(cls, values: Tuple[str, ...]) -> Tuple[str, ...]:
+        return tuple(validate_model_id(v) for v in values)
 
 
 class EgressSanitizationSummary(BaseModel):

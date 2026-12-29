@@ -4,6 +4,7 @@ import re
 from typing import Dict, List
 
 from .llm.deepinfra_llm import DeepInfraLLMClient
+from .observability import safe_span_update, stage_span
 
 logger = logging.getLogger(__name__)
 
@@ -60,39 +61,49 @@ class SchemaDetector:
         prompt = SCHEMA_DETECTION_PROMPT.format(text=sample_text)
         
         try:
-            response_text = await self.llm_client.generate(
-                prompt=prompt,
-                system_prompt="You are an ontology extraction engine. Return only valid JSON.",
-                temperature=0.1,
-                max_tokens=1024,
-                enable_thinking=False,
-            )
-            
-            json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
-            if not json_match:
-                logger.warning("No JSON found in schema detection response")
-                return {"classes": [], "relations": []}
+            with stage_span(
+                "schema_discovery",
+                input={"sample_chars": len(sample_text)},
+                omit_content=True,
+            ) as schema_sp:
+                response_text = await self.llm_client.generate(
+                    prompt=prompt,
+                    system_prompt="You are an ontology extraction engine. Return only valid JSON.",
+                    temperature=0.1,
+                    max_tokens=1024,
+                    enable_thinking=False,
+                )
                 
-            data = json.loads(json_match.group(0))
-            
-            classes = data.get("classes", [])
-            relations = data.get("relations", [])
-            
-            # Clean formatting
-            clean_classes = []
-            for c in classes:
-                name = c.get("name", "").upper().strip().replace(" ", "_")
-                if name:
-                    clean_classes.append({"name": name, "description": c.get("description", "")})
+                json_match = re.search(r'\{.*\}', response_text, re.DOTALL)
+                if not json_match:
+                    logger.warning("No JSON found in schema detection response")
+                    safe_span_update(schema_sp, output={"classes": 0, "relations": 0})
+                    return {"classes": [], "relations": []}
                     
-            clean_relations = []
-            for r in relations:
-                name = r.get("name", "").upper().strip().replace(" ", "_")
-                if name:
-                    clean_relations.append({"name": name, "description": r.get("description", "")})
+                data = json.loads(json_match.group(0))
                 
-            logger.info(f"Discovered {len(clean_classes)} classes and {len(clean_relations)} relations.")
-            return {"classes": clean_classes, "relations": clean_relations}
+                classes = data.get("classes", [])
+                relations = data.get("relations", [])
+                
+                # Clean formatting
+                clean_classes = []
+                for c in classes:
+                    name = c.get("name", "").upper().strip().replace(" ", "_")
+                    if name:
+                        clean_classes.append({"name": name, "description": c.get("description", "")})
+                        
+                clean_relations = []
+                for r in relations:
+                    name = r.get("name", "").upper().strip().replace(" ", "_")
+                    if name:
+                        clean_relations.append({"name": name, "description": r.get("description", "")})
+                    
+                safe_span_update(
+                    schema_sp,
+                    output={"classes": len(clean_classes), "relations": len(clean_relations)},
+                )
+                logger.info(f"Discovered {len(clean_classes)} classes and {len(clean_relations)} relations.")
+                return {"classes": clean_classes, "relations": clean_relations}
             
         except Exception as e:
             from app.core.llm.gateway.exceptions import AIGatewayError

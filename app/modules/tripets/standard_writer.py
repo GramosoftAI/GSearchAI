@@ -3,6 +3,7 @@ import logging
 from typing import List, Dict
 
 from app.core.embeddings import EmbeddingGenerator
+from app.core.observability import safe_span_update, stage_span
 from .entity_merger import EntityMerger
 
 logger = logging.getLogger(__name__)
@@ -88,9 +89,17 @@ class StandardTripletWriter:
         triplet_texts = [item["triplet"].text for item in all_triplets]
 
         try:
-            embeddings = await EmbeddingGenerator.generate_embeddings_batch(
-                triplet_texts
-            )
+            with stage_span(
+                "triplet_node_embeddings",
+                input={"triplet_count": len(triplet_texts)},
+                metadata={"triplet_count": len(triplet_texts)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as emb_sp:
+                embeddings = await EmbeddingGenerator.generate_embeddings_batch(
+                    triplet_texts
+                )
+                safe_span_update(emb_sp, output={"embedding_count": len(embeddings)})
         except Exception as e:
             from app.core.llm.gateway.exceptions import AIGatewayError
             if isinstance(e, AIGatewayError):

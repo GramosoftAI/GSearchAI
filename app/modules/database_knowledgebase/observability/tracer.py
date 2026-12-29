@@ -21,6 +21,11 @@ from .models import (
 )
 from .sanitizer import AuditSanitizer
 from .writer import AuditWriter
+from .langfuse_bridge import (
+    sanitize_db_error,
+    sanitize_db_query,
+    sanitize_db_sql_summary,
+)
 
 
 class PipelineTracer:
@@ -53,6 +58,37 @@ class PipelineTracer:
         self.schema_relevance: Optional[Dict[str, Any]] = None
         self.error: Optional[str] = None
         self.error_type: Optional[str] = None
+
+        self._owned_trace: Optional[Any] = None
+        self._owned_trace_token: Optional[Any] = None
+        self._owned_trace_finished: bool = False
+
+        try:
+            from app.core.observability import (
+                get_active_trace,
+                get_langfuse_config,
+                set_active_trace,
+                start_trace,
+            )
+
+            cfg = get_langfuse_config()
+            if cfg.enabled and get_active_trace() is None:
+                self._owned_trace = start_trace(
+                    name="database_kb_pipeline",
+                    module="database_knowledgebase",
+                    entry_point="pipeline_tracer",
+                    tenant_id=self.tenant_id,
+                    user_id=self.user_id or "system",
+                    agent_id=f"dbkb-{self.kb_id}",
+                    session_id=f"dbkb-{self.kb_id}",
+                    request_id=self.request_id or self.query_id,
+                    input={"query": sanitize_db_query(user_query, config=cfg)},
+                    metadata={"kb_id": str(self.kb_id), "query_id": self.query_id},
+                )
+                self._owned_trace_token = set_active_trace(self._owned_trace)
+        except Exception:
+            self._owned_trace = None
+            self._owned_trace_token = None
 
         # Stage 1: Emit QUERY_STARTED event with query metadata only (zero employee names/salaries)
         _, q_hash, q_len = AuditSanitizer.sanitize_user_query(user_query)
@@ -103,6 +139,18 @@ class PipelineTracer:
                 "selected_relationships_count": len(selected_relationships),
             },
         )
+        self._emit_langfuse_stage(
+            "schema_retrieval",
+            output={
+                "retrieved_tables_count": len(retrieved_tables),
+                "retrieved_tables": retrieved_tables[:15],
+                "selected_relationships_count": len(selected_relationships),
+            },
+            metadata={
+                "schema_version": self.schema_version,
+                "latency_ms": round(latency_ms, 2),
+            },
+        )
 
     def record_planning(
         self,
@@ -145,6 +193,17 @@ class PipelineTracer:
                 "limit": limit,
             },
         )
+        self._emit_langfuse_stage(
+            "query_planning",
+            output={
+                "intent": intent,
+                "tables": tables[:15],
+                "join_count": len(joins),
+                "filter_count": len(filters),
+                "limit": limit,
+            },
+            metadata={"latency_ms": round(latency_ms, 2)},
+        )
 
     def record_schema_relevance(
         self,
@@ -162,6 +221,14 @@ class PipelineTracer:
         }
         if not relevant:
             self.final_status = "NO_RELEVANT_DATA"
+        self._emit_langfuse_stage(
+            "schema_relevance_guard",
+            output={
+                "relevant": relevant,
+                "candidate_tables": candidate_tables[:10],
+            },
+            metadata={"schema_version": self.schema_version},
+        )
 
     def record_sql_generation(
         self,
@@ -235,6 +302,25 @@ class PipelineTracer:
                 latency_ms=validation_latency_ms,
                 data={"ast_valid": False, "errors": ast_errors},
             )
+        sql_summary = sanitize_db_sql_summary(candidate_sql, parameters=parameters)
+        sql_summary.update(
+            {
+                "ast_valid": ast_valid,
+                "repair_attempts": repair_attempts,
+                "sql_generation_mode": sql_generation_mode,
+                "deterministic_sql_compilation": deterministic_sql_compilation,
+                "sql_llm_bypassed": sql_llm_bypassed,
+            }
+        )
+        self._emit_langfuse_stage(
+            "sql_generation_and_validation",
+            output=sql_summary,
+            metadata={
+                "latency_ms": round(latency_ms, 2),
+                "validation_latency_ms": round(validation_latency_ms, 2),
+            },
+            error="; ".join(ast_errors) if (not ast_valid and ast_errors) else None,
+        )
 
     def record_execution_authorization(self, allowed: bool, reason: str = "Authorized") -> None:
         """Record execution policy authorization."""
@@ -305,6 +391,20 @@ class PipelineTracer:
                 "truncated": truncated,
             },
         )
+        self._emit_langfuse_stage(
+            "database_execution",
+            output={
+                "executed": executed,
+                "row_count": row_count,
+                "column_count": column_count,
+                "truncated": truncated,
+            },
+            metadata={
+                "execution_time_ms": round(execution_time_ms, 2),
+                "normalization_latency_ms": round(normalization_latency_ms, 2),
+            },
+            error=error,
+        )
 
     def record_synthesis(
         self,
@@ -373,6 +473,21 @@ class PipelineTracer:
                     "verification_status": verification_status,
                 },
             )
+        self._emit_langfuse_stage(
+            "answer_synthesis",
+            output={
+                "answer_type": answer_type,
+                "deterministic": deterministic,
+                "grounding_status": grounding_status,
+                "verification_status": verification_status,
+                "fallback_used": fallback_used,
+                "repair_attempts": repair_attempts,
+            },
+            metadata={
+                "latency_ms": round(latency_ms, 2),
+                "grounding_latency_ms": round(grounding_latency_ms, 2),
+            },
+        )
 
     def record_security_rejection(self, error_msg: str, ast_errors: Optional[List[str]] = None) -> None:
         """Record explicit security rejection and trigger failure logging."""
@@ -393,6 +508,11 @@ class PipelineTracer:
             data={"error": error_msg, "ast_errors": ast_errors or []},
         )
         self._dispatch_persistence_and_metrics()
+        self._finish_owned_trace(
+            status="error",
+            error=error_msg,
+            output={"final_status": self.final_status, "ast_errors_count": len(ast_errors or [])},
+        )
 
     def set_error(self, err_msg: str) -> None:
         """Backwards-compatible helper to record an error string."""
@@ -415,6 +535,58 @@ class PipelineTracer:
             data={"stage": stage, "error_type": error_type, "error": error_msg},
         )
         self._dispatch_persistence_and_metrics()
+        self._finish_owned_trace(
+            status="error",
+            error=error_msg,
+            output={"final_status": self.final_status, "stage": stage, "error_type": error_type},
+        )
+
+    def _emit_langfuse_stage(
+        self,
+        stage_name: str,
+        *,
+        output: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        error: Optional[str] = None,
+    ) -> None:
+        """Emit a fail-open child span ONLY when PipelineTracer owns a standalone trace."""
+        if self._owned_trace is None:
+            return
+        try:
+            with self._owned_trace.span(name=stage_name, output=output, metadata=metadata) as sp:
+                if error:
+                    sp.set_error(sanitize_db_error(error))
+        except Exception:
+            pass
+
+    def _finish_owned_trace(
+        self,
+        *,
+        status: str,
+        output: Optional[Dict[str, Any]] = None,
+        error: Optional[Any] = None,
+    ) -> None:
+        """Finalize and release an owned standalone TraceSession exactly once."""
+        if self._owned_trace is None or self._owned_trace_finished:
+            return
+        self._owned_trace_finished = True
+        try:
+            safe_err = sanitize_db_error(error) if error else None
+            self._owned_trace.finish(
+                status=status,
+                output=output,
+                metadata={"schema_version": self.schema_version, "kb_id": str(self.kb_id)},
+                error=safe_err,
+            )
+        except Exception:
+            pass
+        if self._owned_trace_token is not None:
+            try:
+                from app.core.observability import reset_active_trace
+                reset_active_trace(self._owned_trace_token)
+            except Exception:
+                pass
+            self._owned_trace_token = None
 
     def _dispatch_persistence_and_metrics(self) -> None:
         """Persist audit record asynchronously and update metrics registry."""
@@ -501,6 +673,19 @@ class PipelineTracer:
             )
 
         self._dispatch_persistence_and_metrics()
+        self._finish_owned_trace(
+            status="success" if success else "error",
+            error=self.error,
+            output={
+                "final_status": self.final_status,
+                "schema_version": self.schema_version,
+                "row_count": self.execution_trace.row_count,
+                "answer_type": self.synthesis_trace.answer_type,
+                "grounding_status": self.synthesis_trace.grounding_status,
+                "verification_status": self.synthesis_trace.verification_status,
+                "total_latency_ms": round(total_ms, 2),
+            },
+        )
 
         return PipelineTrace(
             query_id=self.query_id,

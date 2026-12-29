@@ -19,8 +19,10 @@ import hashlib
 import logging
 import re
 import time
-from typing import Any, AsyncIterator, Optional, Tuple
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional, Sequence, Tuple
 
+from app.modules.privacy_gateway.policy.schemas import PolicyRule
+from app.modules.privacy_gateway.schemas import PrivacyRequestContext
 from app.modules.privacy_gateway.service import PrivacyGateway
 
 from .context import validate_egress_context
@@ -56,6 +58,8 @@ from .provenance import (
 )
 from .registry import _GATEWAY_DISPATCH_CAPABILITY, ProviderRegistry
 from .telemetry import log_gateway_event
+from app.core.observability.gateway import start_gateway_observation
+from app.core.observability.sanitization import summarize_gateway_response
 
 _SAFE_FINISH_REASON_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -132,12 +136,14 @@ class UniversalAIGatewayClient:
         image_authorizer: Optional[ImageTransmissionAuthorizer] = None,
         image_auth_key: Optional[bytes] = None,
         attestation_ttl_seconds: int = 60,
+        policy_loader: Optional[Callable[[PrivacyRequestContext], Awaitable[Sequence[PolicyRule]]]] = None,
     ) -> None:
         self._egress = PrivacyGatewayEgressEnforcer(
             privacy_gateway,
             image_authorizer=image_authorizer,
             image_auth_key=image_auth_key,
             attestation_ttl_seconds=attestation_ttl_seconds,
+            policy_loader=policy_loader,
         )
         self._registry = registry
         self._registry._bind_to_gateway(
@@ -168,85 +174,111 @@ class UniversalAIGatewayClient:
             request_id=ctx.request_id,
         )
         sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db)
+        obs = start_gateway_observation(
+            operation=op.value,
+            context=ctx,
+            target=request.target,
+            request=request,
+            egress=sanitized.egress_summary,
+        )
 
         t0 = time.perf_counter()
         try:
-            with self._egress._authorize_dispatch(sanitized):
-                raw_result = await adapter.generate_text(sanitized)
-        except AIGatewayError:
-            raise
-        except (asyncio.CancelledError, TimeoutError):
-            log_gateway_event(
-                "provider_interrupted",
-                level=logging.WARNING,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                outcome="interrupted",
-            )
-            raise
-        except Exception as exc:
-            wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
-            log_gateway_event(
-                "provider_error",
-                level=logging.ERROR,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                error_code=wrapped.code,
-                error_type=wrapped.upstream_error_type,
-                status_code=wrapped.status_code,
-                retryable=wrapped.retryable,
-                outcome="error",
-            )
-            raise wrapped from None
+            try:
+                with self._egress._authorize_dispatch(sanitized):
+                    raw_result = await adapter.generate_text(sanitized)
+            except AIGatewayError as exc:
+                obs.record_error(exc)
+                raise
+            except (asyncio.CancelledError, TimeoutError) as exc:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+                log_gateway_event(
+                    "provider_interrupted",
+                    level=logging.WARNING,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    outcome="interrupted",
+                )
+                raise
+            except Exception as exc:
+                wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
+                obs.record_error(wrapped)
+                log_gateway_event(
+                    "provider_error",
+                    level=logging.ERROR,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    error_code=wrapped.code,
+                    error_type=wrapped.upstream_error_type,
+                    status_code=wrapped.status_code,
+                    retryable=wrapped.retryable,
+                    outcome="error",
+                )
+                raise wrapped from None
 
-        _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
-        latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
-        provenance = build_verified_adapter_provenance(
-            receipt=raw_result.receipt,
-            context=ctx,
-            expected_provider_id=request.target.provider_id,
-            expected_model_id=raw_result.metadata.model_id,
-            expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            expected_response_text=raw_result.content,
-            metadata=raw_result.metadata,
-            receipt_crypto=self._egress.receipt_crypto,
-            requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
-        )
-        log_gateway_event(
-            "provider_completed",
-            request_id=ctx.request_id,
-            tenant_id=ctx.tenant_id,
-            user_id=ctx.user_id,
-            session_id=ctx.session_id,
-            agent_id=ctx.agent_id,
-            provider_id=raw_result.metadata.provider_id,
-            model_id=raw_result.metadata.model_id,
-            source_module=ctx.source_module,
-            purpose=ctx.purpose,
-            operation=op.value,
-            latency_ms=latency_ms,
-            egress_latency_ms=sanitized.egress_summary.egress_latency_ms,
-            detection_count=sanitized.egress_summary.detection_count,
-            masked_count=sanitized.egress_summary.masked_count,
-            redacted_count=sanitized.egress_summary.redacted_count,
-            has_secrets=sanitized.egress_summary.has_secrets,
-            persistent_mapping_used=sanitized.egress_summary.persistent_mapping_used,
-            provenance_status=provenance.status.value,
-            production_ready=PROVENANCE_PRODUCTION_READY,
-            outcome="ok",
-        )
-        return TextGenerationResponse(
-            request_id=ctx.request_id,
-            content=raw_result.content,
-            metadata=raw_result.metadata,
-            usage=raw_result.usage,
-            egress=sanitized.egress_summary,
-            provenance=provenance,
-        )
+            _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
+            latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
+            provenance = build_verified_adapter_provenance(
+                receipt=raw_result.receipt,
+                context=ctx,
+                expected_provider_id=request.target.provider_id,
+                expected_model_id=raw_result.metadata.model_id,
+                expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
+                expected_response_text=raw_result.content,
+                metadata=raw_result.metadata,
+                receipt_crypto=self._egress.receipt_crypto,
+                requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
+            )
+            obs.record_success(
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                finish_reason=raw_result.metadata.finish_reason,
+                latency_ms=latency_ms,
+                output_summary=summarize_gateway_response(
+                    raw_result, obs.config, operation=op.value, omit_content=obs._omit_content
+                ),
+            )
+            log_gateway_event(
+                "provider_completed",
+                request_id=ctx.request_id,
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.user_id,
+                session_id=ctx.session_id,
+                agent_id=ctx.agent_id,
+                provider_id=raw_result.metadata.provider_id,
+                model_id=raw_result.metadata.model_id,
+                source_module=ctx.source_module,
+                purpose=ctx.purpose,
+                operation=op.value,
+                latency_ms=latency_ms,
+                egress_latency_ms=sanitized.egress_summary.egress_latency_ms,
+                detection_count=sanitized.egress_summary.detection_count,
+                masked_count=sanitized.egress_summary.masked_count,
+                redacted_count=sanitized.egress_summary.redacted_count,
+                has_secrets=sanitized.egress_summary.has_secrets,
+                persistent_mapping_used=sanitized.egress_summary.persistent_mapping_used,
+                provenance_status=provenance.status.value,
+                production_ready=PROVENANCE_PRODUCTION_READY,
+                outcome="ok",
+            )
+            return TextGenerationResponse(
+                request_id=ctx.request_id,
+                content=raw_result.content,
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                egress=sanitized.egress_summary,
+                provenance=provenance,
+            )
+        except Exception as exc:
+            if not obs._failed and not obs._cancelled:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+            raise
+        finally:
+            obs.close()
 
     async def generate_with_usage(
         self,
@@ -263,93 +295,119 @@ class UniversalAIGatewayClient:
             request_id=ctx.request_id,
         )
         sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db)
+        obs = start_gateway_observation(
+            operation=op.value,
+            context=ctx,
+            target=request.target,
+            request=request,
+            egress=sanitized.egress_summary,
+        )
 
         t0 = time.perf_counter()
         try:
-            with self._egress._authorize_dispatch(sanitized):
-                raw_result = await adapter.generate_with_usage(sanitized)
-        except AIGatewayError:
-            raise
-        except (asyncio.CancelledError, TimeoutError):
-            log_gateway_event(
-                "provider_interrupted",
-                level=logging.WARNING,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                outcome="interrupted",
-            )
-            raise
-        except Exception as exc:
-            wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
-            log_gateway_event(
-                "provider_error",
-                level=logging.ERROR,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                error_code=wrapped.code,
-                error_type=wrapped.upstream_error_type,
-                status_code=wrapped.status_code,
-                retryable=wrapped.retryable,
-                outcome="error",
-            )
-            raise wrapped from None
+            try:
+                with self._egress._authorize_dispatch(sanitized):
+                    raw_result = await adapter.generate_with_usage(sanitized)
+            except AIGatewayError as exc:
+                obs.record_error(exc)
+                raise
+            except (asyncio.CancelledError, TimeoutError) as exc:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+                log_gateway_event(
+                    "provider_interrupted",
+                    level=logging.WARNING,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    outcome="interrupted",
+                )
+                raise
+            except Exception as exc:
+                wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
+                obs.record_error(wrapped)
+                log_gateway_event(
+                    "provider_error",
+                    level=logging.ERROR,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    error_code=wrapped.code,
+                    error_type=wrapped.upstream_error_type,
+                    status_code=wrapped.status_code,
+                    retryable=wrapped.retryable,
+                    outcome="error",
+                )
+                raise wrapped from None
 
-        _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
-        if raw_result.usage is None:
-            raise ProviderExecutionError(
-                "Provider adapter did not supply required usage metadata.",
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
+            _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
+            if raw_result.usage is None:
+                raise ProviderExecutionError(
+                    "Provider adapter did not supply required usage metadata.",
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                )
+            latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
+            provenance = build_verified_adapter_provenance(
+                receipt=raw_result.receipt,
+                context=ctx,
+                expected_provider_id=request.target.provider_id,
+                expected_model_id=raw_result.metadata.model_id,
+                expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
+                expected_response_text=raw_result.content,
+                metadata=raw_result.metadata,
+                receipt_crypto=self._egress.receipt_crypto,
+                requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
             )
-        latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
-        provenance = build_verified_adapter_provenance(
-            receipt=raw_result.receipt,
-            context=ctx,
-            expected_provider_id=request.target.provider_id,
-            expected_model_id=raw_result.metadata.model_id,
-            expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            expected_response_text=raw_result.content,
-            metadata=raw_result.metadata,
-            receipt_crypto=self._egress.receipt_crypto,
-            requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
-        )
-        log_gateway_event(
-            "provider_completed",
-            request_id=ctx.request_id,
-            tenant_id=ctx.tenant_id,
-            user_id=ctx.user_id,
-            session_id=ctx.session_id,
-            agent_id=ctx.agent_id,
-            provider_id=raw_result.metadata.provider_id,
-            model_id=raw_result.metadata.model_id,
-            operation=op.value,
-            latency_ms=latency_ms,
-            egress_latency_ms=sanitized.egress_summary.egress_latency_ms,
-            prompt_tokens=raw_result.usage.prompt_tokens,
-            completion_tokens=raw_result.usage.completion_tokens,
-            total_tokens=raw_result.usage.total_tokens,
-            detection_count=sanitized.egress_summary.detection_count,
-            masked_count=sanitized.egress_summary.masked_count,
-            redacted_count=sanitized.egress_summary.redacted_count,
-            has_secrets=sanitized.egress_summary.has_secrets,
-            provenance_status=provenance.status.value,
-            production_ready=PROVENANCE_PRODUCTION_READY,
-            outcome="ok",
-        )
-        return GenerationWithUsageResponse(
-            request_id=ctx.request_id,
-            content=raw_result.content,
-            metadata=raw_result.metadata,
-            usage=raw_result.usage,
-            egress=sanitized.egress_summary,
-            provenance=provenance,
-        )
+            obs.record_success(
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                finish_reason=raw_result.metadata.finish_reason,
+                latency_ms=latency_ms,
+                output_summary=summarize_gateway_response(
+                    raw_result, obs.config, operation=op.value, omit_content=obs._omit_content
+                ),
+            )
+            log_gateway_event(
+                "provider_completed",
+                request_id=ctx.request_id,
+                tenant_id=ctx.tenant_id,
+                user_id=ctx.user_id,
+                session_id=ctx.session_id,
+                agent_id=ctx.agent_id,
+                provider_id=raw_result.metadata.provider_id,
+                model_id=raw_result.metadata.model_id,
+                operation=op.value,
+                latency_ms=latency_ms,
+                egress_latency_ms=sanitized.egress_summary.egress_latency_ms,
+                prompt_tokens=raw_result.usage.prompt_tokens,
+                completion_tokens=raw_result.usage.completion_tokens,
+                total_tokens=raw_result.usage.total_tokens,
+                detection_count=sanitized.egress_summary.detection_count,
+                masked_count=sanitized.egress_summary.masked_count,
+                redacted_count=sanitized.egress_summary.redacted_count,
+                has_secrets=sanitized.egress_summary.has_secrets,
+                provenance_status=provenance.status.value,
+                production_ready=PROVENANCE_PRODUCTION_READY,
+                outcome="ok",
+            )
+            return GenerationWithUsageResponse(
+                request_id=ctx.request_id,
+                content=raw_result.content,
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                egress=sanitized.egress_summary,
+                provenance=provenance,
+            )
+        except Exception as exc:
+            if not obs._failed and not obs._cancelled:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+            raise
+        finally:
+            obs.close()
 
     async def stream_text(
         self,
@@ -367,6 +425,13 @@ class UniversalAIGatewayClient:
             request_id=ctx.request_id,
         )
         sanitized = await self._egress.sanitize_stream_request(request, db=db)
+        obs = start_gateway_observation(
+            operation=op.value,
+            context=ctx,
+            target=request.target,
+            request=request,
+            egress=sanitized.egress_summary,
+        )
 
         stream_hasher = hashlib.sha256()
         stream_text_chunks: list[str] = []
@@ -433,6 +498,7 @@ class UniversalAIGatewayClient:
                                 operation=op.value,
                             )
                         if chunk.text_delta:
+                            obs.mark_first_token()
                             stream_hasher.update(chunk.text_delta.encode("utf-8"))
                             stream_text_chunks.append(chunk.text_delta)
                         yield StreamEvent(
@@ -519,6 +585,18 @@ class UniversalAIGatewayClient:
                             receipt_crypto=self._egress.receipt_crypto,
                             requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
                         )
+                        obs.record_success(
+                            metadata=chunk.metadata,
+                            usage=last_usage,
+                            finish_reason=final_finish_reason,
+                            latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            output_summary={
+                                "operation": op.value,
+                                "chunk_count": len(stream_text_chunks),
+                                "output_char_length": len(full_streamed_text),
+                            },
+                            stream_text_preview=full_streamed_text,
+                        )
                         yield StreamEvent(
                             request_id=ctx.request_id,
                             kind="complete",
@@ -550,15 +628,18 @@ class UniversalAIGatewayClient:
                         stream_completed=False,
                         outcome="error",
                     )
-                    raise ProviderExecutionError(
+                    err = ProviderExecutionError(
                         "Provider stream ended prematurely without a valid completion event.",
                         request_id=ctx.request_id,
                         provider_id=request.target.provider_id,
                         model_id=request.target.model_id,
                         operation=op.value,
                     )
-            except asyncio.CancelledError:
+                    obs.record_error(err)
+                    raise err
+            except asyncio.CancelledError as exc:
                 cancelled = True
+                obs.record_error(exc, cancelled=True)
                 log_gateway_event(
                     "stream_cancelled",
                     level=logging.INFO,
@@ -571,8 +652,9 @@ class UniversalAIGatewayClient:
                     outcome="cancelled",
                 )
                 raise
-            except TimeoutError:
+            except TimeoutError as exc:
                 failed = True
+                obs.record_error(exc)
                 log_gateway_event(
                     "stream_timeout",
                     level=logging.WARNING,
@@ -584,12 +666,14 @@ class UniversalAIGatewayClient:
                     outcome="timeout",
                 )
                 raise
-            except AIGatewayError:
+            except AIGatewayError as exc:
                 failed = True
+                obs.record_error(exc)
                 raise
             except Exception as exc:
                 failed = True
                 wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
+                obs.record_error(wrapped)
                 log_gateway_event(
                     "stream_error",
                     level=logging.ERROR,
@@ -613,6 +697,10 @@ class UniversalAIGatewayClient:
                             await aclose()
                         except Exception:
                             pass
+                if not completed and not failed and not cancelled:
+                    cancelled = True
+                    obs.record_error("StreamClosedEarly", cancelled=True)
+                obs.close()
                 if completed and not failed and not cancelled:
                     log_gateway_event(
                         "stream_completed",
@@ -649,78 +737,105 @@ class UniversalAIGatewayClient:
             request_id=ctx.request_id,
         )
         sanitized = await self._egress.sanitize_embedding_request(request, db=db)
-
-        try:
-            with self._egress._authorize_dispatch(sanitized):
-                raw_result = await adapter.generate_embeddings(sanitized)
-        except AIGatewayError:
-            raise
-        except (asyncio.CancelledError, TimeoutError):
-            raise
-        except Exception as exc:
-            wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
-            log_gateway_event(
-                "provider_error",
-                level=logging.ERROR,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                error_code=wrapped.code,
-                error_type=wrapped.upstream_error_type,
-                status_code=wrapped.status_code,
-                retryable=wrapped.retryable,
-                outcome="error",
-            )
-            raise wrapped from None
-
-        _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
-        if len(raw_result.vectors) != len(request.texts):
-            raise ProviderExecutionError(
-                "Embedding adapter returned mismatched vector count.",
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-            )
-        if request.expected_dimension is not None and raw_result.dimension != request.expected_dimension:
-            raise ProviderExecutionError(
-                "Embedding adapter returned unexpected vector dimension.",
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-            )
-        provenance = build_pre_adapter_provenance(
-            sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            response_content_sha256=None,
-            metadata=raw_result.metadata,
-        )
-        log_gateway_event(
-            "provider_completed",
-            request_id=ctx.request_id,
-            tenant_id=ctx.tenant_id,
-            provider_id=raw_result.metadata.provider_id,
-            model_id=raw_result.metadata.model_id,
+        obs = start_gateway_observation(
             operation=op.value,
-            vector_count=len(raw_result.vectors),
-            detection_count=sanitized.egress_summary.detection_count,
-            masked_count=sanitized.egress_summary.masked_count,
-            redacted_count=sanitized.egress_summary.redacted_count,
-            has_secrets=sanitized.egress_summary.has_secrets,
-            provenance_status=provenance.status.value,
-            production_ready=PROVENANCE_PRODUCTION_READY,
-            outcome="ok",
-        )
-        return EmbeddingResponse(
-            request_id=ctx.request_id,
-            vectors=raw_result.vectors,
-            dimension=raw_result.dimension,
-            metadata=raw_result.metadata,
-            usage=raw_result.usage,
+            context=ctx,
+            target=request.target,
+            request=request,
             egress=sanitized.egress_summary,
-            provenance=provenance,
         )
+
+        t0 = time.perf_counter()
+        try:
+            try:
+                with self._egress._authorize_dispatch(sanitized):
+                    raw_result = await adapter.generate_embeddings(sanitized)
+            except AIGatewayError as exc:
+                obs.record_error(exc)
+                raise
+            except (asyncio.CancelledError, TimeoutError) as exc:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+                raise
+            except Exception as exc:
+                wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
+                obs.record_error(wrapped)
+                log_gateway_event(
+                    "provider_error",
+                    level=logging.ERROR,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    error_code=wrapped.code,
+                    error_type=wrapped.upstream_error_type,
+                    status_code=wrapped.status_code,
+                    retryable=wrapped.retryable,
+                    outcome="error",
+                )
+                raise wrapped from None
+
+            _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
+            if len(raw_result.vectors) != len(request.texts):
+                raise ProviderExecutionError(
+                    "Embedding adapter returned mismatched vector count.",
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                )
+            if request.expected_dimension is not None and raw_result.dimension != request.expected_dimension:
+                raise ProviderExecutionError(
+                    "Embedding adapter returned unexpected vector dimension.",
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                )
+            latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
+            provenance = build_pre_adapter_provenance(
+                sanitized_request_sha256=sanitized.sanitized_request_sha256,
+                response_content_sha256=None,
+                metadata=raw_result.metadata,
+            )
+            obs.record_success(
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                latency_ms=latency_ms,
+                output_summary=summarize_gateway_response(
+                    raw_result, obs.config, operation=op.value, omit_content=obs._omit_content
+                ),
+            )
+            log_gateway_event(
+                "provider_completed",
+                request_id=ctx.request_id,
+                tenant_id=ctx.tenant_id,
+                provider_id=raw_result.metadata.provider_id,
+                model_id=raw_result.metadata.model_id,
+                operation=op.value,
+                vector_count=len(raw_result.vectors),
+                detection_count=sanitized.egress_summary.detection_count,
+                masked_count=sanitized.egress_summary.masked_count,
+                redacted_count=sanitized.egress_summary.redacted_count,
+                has_secrets=sanitized.egress_summary.has_secrets,
+                provenance_status=provenance.status.value,
+                production_ready=PROVENANCE_PRODUCTION_READY,
+                outcome="ok",
+            )
+            return EmbeddingResponse(
+                request_id=ctx.request_id,
+                vectors=raw_result.vectors,
+                dimension=raw_result.dimension,
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                egress=sanitized.egress_summary,
+                provenance=provenance,
+            )
+        except Exception as exc:
+            if not obs._failed and not obs._cancelled:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+            raise
+        finally:
+            obs.close()
 
     async def rerank_documents(
         self,
@@ -737,70 +852,97 @@ class UniversalAIGatewayClient:
             request_id=ctx.request_id,
         )
         sanitized = await self._egress.sanitize_rerank_request(request, db=db)
+        obs = start_gateway_observation(
+            operation=op.value,
+            context=ctx,
+            target=request.target,
+            request=request,
+            egress=sanitized.egress_summary,
+        )
 
+        t0 = time.perf_counter()
         try:
-            with self._egress._authorize_dispatch(sanitized):
-                raw_result = await adapter.rerank_documents(sanitized)
-        except AIGatewayError:
-            raise
-        except (asyncio.CancelledError, TimeoutError):
-            raise
-        except Exception as exc:
-            wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
-            log_gateway_event(
-                "provider_error",
-                level=logging.ERROR,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                error_code=wrapped.code,
-                error_type=wrapped.upstream_error_type,
-                status_code=wrapped.status_code,
-                retryable=wrapped.retryable,
-                outcome="error",
-            )
-            raise wrapped from None
-
-        _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
-        for item in raw_result.results:
-            if item.original_index >= len(request.documents):
-                raise ProviderExecutionError(
-                    "Reranker adapter returned out-of-bounds document index.",
+            try:
+                with self._egress._authorize_dispatch(sanitized):
+                    raw_result = await adapter.rerank_documents(sanitized)
+            except AIGatewayError as exc:
+                obs.record_error(exc)
+                raise
+            except (asyncio.CancelledError, TimeoutError) as exc:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+                raise
+            except Exception as exc:
+                wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
+                obs.record_error(wrapped)
+                log_gateway_event(
+                    "provider_error",
+                    level=logging.ERROR,
                     request_id=ctx.request_id,
                     provider_id=request.target.provider_id,
                     model_id=request.target.model_id,
                     operation=op.value,
+                    error_code=wrapped.code,
+                    error_type=wrapped.upstream_error_type,
+                    status_code=wrapped.status_code,
+                    retryable=wrapped.retryable,
+                    outcome="error",
                 )
-        provenance = build_pre_adapter_provenance(
-            sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            response_content_sha256=None,
-            metadata=raw_result.metadata,
-        )
-        log_gateway_event(
-            "provider_completed",
-            request_id=ctx.request_id,
-            tenant_id=ctx.tenant_id,
-            provider_id=raw_result.metadata.provider_id,
-            model_id=raw_result.metadata.model_id,
-            operation=op.value,
-            document_count=len(request.documents),
-            detection_count=sanitized.egress_summary.detection_count,
-            masked_count=sanitized.egress_summary.masked_count,
-            redacted_count=sanitized.egress_summary.redacted_count,
-            has_secrets=sanitized.egress_summary.has_secrets,
-            provenance_status=provenance.status.value,
-            production_ready=PROVENANCE_PRODUCTION_READY,
-            outcome="ok",
-        )
-        return RerankResponse(
-            request_id=ctx.request_id,
-            results=raw_result.results,
-            metadata=raw_result.metadata,
-            usage=raw_result.usage,
-            egress=sanitized.egress_summary,
-            provenance=provenance,
-        )
+                raise wrapped from None
+
+            _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
+            for item in raw_result.results:
+                if item.original_index >= len(request.documents):
+                    raise ProviderExecutionError(
+                        "Reranker adapter returned out-of-bounds document index.",
+                        request_id=ctx.request_id,
+                        provider_id=request.target.provider_id,
+                        model_id=request.target.model_id,
+                        operation=op.value,
+                    )
+            latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
+            provenance = build_pre_adapter_provenance(
+                sanitized_request_sha256=sanitized.sanitized_request_sha256,
+                response_content_sha256=None,
+                metadata=raw_result.metadata,
+            )
+            obs.record_success(
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                latency_ms=latency_ms,
+                output_summary=summarize_gateway_response(
+                    raw_result, obs.config, operation=op.value, omit_content=obs._omit_content
+                ),
+            )
+            log_gateway_event(
+                "provider_completed",
+                request_id=ctx.request_id,
+                tenant_id=ctx.tenant_id,
+                provider_id=raw_result.metadata.provider_id,
+                model_id=raw_result.metadata.model_id,
+                operation=op.value,
+                document_count=len(request.documents),
+                detection_count=sanitized.egress_summary.detection_count,
+                masked_count=sanitized.egress_summary.masked_count,
+                redacted_count=sanitized.egress_summary.redacted_count,
+                has_secrets=sanitized.egress_summary.has_secrets,
+                provenance_status=provenance.status.value,
+                production_ready=PROVENANCE_PRODUCTION_READY,
+                outcome="ok",
+            )
+            return RerankResponse(
+                request_id=ctx.request_id,
+                results=raw_result.results,
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                egress=sanitized.egress_summary,
+                provenance=provenance,
+            )
+        except Exception as exc:
+            if not obs._failed and not obs._cancelled:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+            raise
+        finally:
+            obs.close()
 
     async def extract_vision_ocr(
         self,
@@ -817,64 +959,92 @@ class UniversalAIGatewayClient:
             request_id=ctx.request_id,
         )
         sanitized = await self._egress.sanitize_vision_ocr_request(request, db=db)
-
-        try:
-            with self._egress._authorize_dispatch(sanitized):
-                raw_result = await adapter.extract_vision_ocr(sanitized)
-        except AIGatewayError:
-            raise
-        except (asyncio.CancelledError, TimeoutError):
-            raise
-        except Exception as exc:
-            wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
-            log_gateway_event(
-                "provider_error",
-                level=logging.ERROR,
-                request_id=ctx.request_id,
-                provider_id=request.target.provider_id,
-                model_id=request.target.model_id,
-                operation=op.value,
-                error_code=wrapped.code,
-                error_type=wrapped.upstream_error_type,
-                status_code=wrapped.status_code,
-                retryable=wrapped.retryable,
-                outcome="error",
-            )
-            raise wrapped from None
-
-        _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
-        provenance = build_verified_adapter_provenance(
-            receipt=raw_result.receipt,
-            context=ctx,
-            expected_provider_id=request.target.provider_id,
-            expected_model_id=raw_result.metadata.model_id,
-            expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
-            expected_response_text=raw_result.extracted_text,
-            metadata=raw_result.metadata,
-            receipt_crypto=self._egress.receipt_crypto,
-            requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
-        )
-        log_gateway_event(
-            "provider_completed",
-            request_id=ctx.request_id,
-            tenant_id=ctx.tenant_id,
-            provider_id=raw_result.metadata.provider_id,
-            model_id=raw_result.metadata.model_id,
+        obs = start_gateway_observation(
             operation=op.value,
-            image_size_bytes=len(request.image_bytes),
-            detection_count=sanitized.egress_summary.detection_count,
-            masked_count=sanitized.egress_summary.masked_count,
-            redacted_count=sanitized.egress_summary.redacted_count,
-            has_secrets=sanitized.egress_summary.has_secrets,
-            provenance_status=provenance.status.value,
-            production_ready=PROVENANCE_PRODUCTION_READY,
-            outcome="ok",
-        )
-        return VisionOCRResponse(
-            request_id=ctx.request_id,
-            extracted_text=raw_result.extracted_text,
-            metadata=raw_result.metadata,
-            usage=raw_result.usage,
+            context=ctx,
+            target=request.target,
+            request=request,
             egress=sanitized.egress_summary,
-            provenance=provenance,
         )
+
+        t0 = time.perf_counter()
+        try:
+            try:
+                with self._egress._authorize_dispatch(sanitized):
+                    raw_result = await adapter.extract_vision_ocr(sanitized)
+            except AIGatewayError as exc:
+                obs.record_error(exc)
+                raise
+            except (asyncio.CancelledError, TimeoutError) as exc:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+                raise
+            except Exception as exc:
+                wrapped = _wrap_provider_exception(exc, request_id=ctx.request_id, target=request.target, operation=op)
+                obs.record_error(wrapped)
+                log_gateway_event(
+                    "provider_error",
+                    level=logging.ERROR,
+                    request_id=ctx.request_id,
+                    provider_id=request.target.provider_id,
+                    model_id=request.target.model_id,
+                    operation=op.value,
+                    error_code=wrapped.code,
+                    error_type=wrapped.upstream_error_type,
+                    status_code=wrapped.status_code,
+                    retryable=wrapped.retryable,
+                    outcome="error",
+                )
+                raise wrapped from None
+
+            _verify_response_identity(raw_result.metadata, target=request.target, operation=op, request_id=ctx.request_id)
+            latency_ms = raw_result.metadata.latency_ms or (time.perf_counter() - t0) * 1000.0
+            provenance = build_verified_adapter_provenance(
+                receipt=raw_result.receipt,
+                context=ctx,
+                expected_provider_id=request.target.provider_id,
+                expected_model_id=raw_result.metadata.model_id,
+                expected_sanitized_request_sha256=sanitized.sanitized_request_sha256,
+                expected_response_text=raw_result.extracted_text,
+                metadata=raw_result.metadata,
+                receipt_crypto=self._egress.receipt_crypto,
+                requires_output_receipt=bool(getattr(adapter, "requires_output_receipt", False)),
+            )
+            obs.record_success(
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                finish_reason=raw_result.metadata.finish_reason,
+                latency_ms=latency_ms,
+                output_summary=summarize_gateway_response(
+                    raw_result, obs.config, operation=op.value, omit_content=obs._omit_content
+                ),
+            )
+            log_gateway_event(
+                "provider_completed",
+                request_id=ctx.request_id,
+                tenant_id=ctx.tenant_id,
+                provider_id=raw_result.metadata.provider_id,
+                model_id=raw_result.metadata.model_id,
+                operation=op.value,
+                image_size_bytes=len(request.image_bytes),
+                detection_count=sanitized.egress_summary.detection_count,
+                masked_count=sanitized.egress_summary.masked_count,
+                redacted_count=sanitized.egress_summary.redacted_count,
+                has_secrets=sanitized.egress_summary.has_secrets,
+                provenance_status=provenance.status.value,
+                production_ready=PROVENANCE_PRODUCTION_READY,
+                outcome="ok",
+            )
+            return VisionOCRResponse(
+                request_id=ctx.request_id,
+                extracted_text=raw_result.extracted_text,
+                metadata=raw_result.metadata,
+                usage=raw_result.usage,
+                egress=sanitized.egress_summary,
+                provenance=provenance,
+            )
+        except Exception as exc:
+            if not obs._failed and not obs._cancelled:
+                obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
+            raise
+        finally:
+            obs.close()

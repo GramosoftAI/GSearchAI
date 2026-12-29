@@ -19,6 +19,11 @@ from app.core.embeddings import EmbeddingGenerator
 from ..models.concept_glossary import ConceptGlossary
 from ..schemas.canonical import ColumnSchema, DatabaseSchema, TableSchema
 from .canonicality import is_canonical_table
+from ..observability.langfuse_bridge import (
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -256,6 +261,37 @@ class GlossaryEnrichmentService:
         t_id_str = str(tenant_id)
         fp_str = fingerprint or schema.fingerprint
 
+        with dbkb_workflow_trace(
+            name="semantic_glossary_enrichment",
+            module="database_knowledgebase",
+            entry_point="semantic_glossary",
+            tenant_id=t_id_str,
+            kb_id=kb_id,
+            metadata={"fingerprint": fp_str, "strict_review": strict_review},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            created = await self._enrich_schema_async_impl(
+                session=session,
+                t_id_str=t_id_str,
+                fp_str=fp_str,
+                schema=schema,
+                strict_review=strict_review,
+                canonical_overrides=canonical_overrides,
+            )
+            obs.set_output({"enriched_entries": len(created), "fingerprint": fp_str})
+            return created
+
+    async def _enrich_schema_async_impl(
+        self,
+        *,
+        session: AsyncSession,
+        t_id_str: str,
+        fp_str: str,
+        schema: DatabaseSchema,
+        strict_review: bool = True,
+        canonical_overrides: Optional[Dict[str, bool]] = None,
+    ) -> List[ConceptGlossary]:
+
         # Filter to canonical tables (or override-whitelisted tables)
         candidate_tables = [
             t for t in schema.all_tables
@@ -283,7 +319,8 @@ class GlossaryEnrichmentService:
             return []
 
         # Run all batches concurrently with bounded semaphore
-        batch_results = await asyncio.gather(*tasks, return_exceptions=True)
+        with dbkb_stage_span("glossary_llm_enrichment_batches", metadata={"batches_count": len(tasks)}):
+            batch_results = await asyncio.gather(*tasks, return_exceptions=True)
 
         created_glossary_entries: List[ConceptGlossary] = []
         texts_to_embed = []
@@ -323,12 +360,14 @@ class GlossaryEnrichmentService:
         # Batch compute embeddings for all glossary concepts
         if texts_to_embed:
             try:
-                embeddings = await asyncio.wait_for(
-                    EmbeddingGenerator.generate_embeddings_batch(texts_to_embed),
-                    timeout=30.0,
-                )
-                for entry, emb in zip(entries_to_persist, embeddings):
-                    entry.embedding = emb
+                with dbkb_stage_span("glossary_concept_embeddings", metadata={"concepts_count": len(texts_to_embed)}) as emb_sp:
+                    embeddings = await asyncio.wait_for(
+                        EmbeddingGenerator.generate_embeddings_batch(texts_to_embed),
+                        timeout=30.0,
+                    )
+                    for entry, emb in zip(entries_to_persist, embeddings):
+                        entry.embedding = emb
+                    safe_stage_update(emb_sp, output={"embedded_count": len(embeddings)})
             except Exception as e:
                 logger.warning(f"Could not generate embeddings for glossary entries: {e}")
 
@@ -365,6 +404,6 @@ class GlossaryEnrichmentService:
         await session.flush()
         logger.info(
             f"Successfully enriched {len(created_glossary_entries)} concept glossary items "
-            f"for tenant {tenant_id} (strict_review={strict_review}, idempotent=True)"
+            f"for tenant {t_id_str} (strict_review={strict_review}, idempotent=True)"
         )
         return created_glossary_entries

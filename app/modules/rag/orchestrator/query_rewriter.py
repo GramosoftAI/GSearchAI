@@ -2,10 +2,12 @@ import re
 import json
 import logging
 import asyncio
+from contextlib import nullcontext
 from typing import Optional, Dict
 
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient
 from app.core.llm.routing import LLMTask
+from app.core.observability import get_active_trace, sanitize_error
 
 logger = logging.getLogger(__name__)
 
@@ -54,33 +56,65 @@ RULES:
 6. If the current query is already fully specified or complex, return it unchanged.
 7. Output ONLY the rewritten query text. No preamble, no quotes, no explanations.
 """
-        try:
-            # We use the fast intent model for cheap/fast rewrites
-            response = await asyncio.wait_for(
-                self.llm_client.generate_cloud(
-                    prompt=prompt,
-                    system_prompt="You are a strict query rewriter. Return only the rewritten text.",
-                    temperature=0.0,
-                    max_tokens=50,
-                    model=self.llm_client.model_intent,
-                    timeout=3.0,
-                    task=LLMTask.INTENT_DETECTION, # Reusing this for fast routing
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    privacy_context=privacy_context,
-                ),
-                timeout=4.0
+        trace = get_active_trace()
+        span_cm = (
+            trace.span(
+                "query_rewrite",
+                input=current_query,
+                metadata={
+                    "has_history": bool(chat_history),
+                    "has_intent_context": bool(last_intent_context),
+                },
             )
-            rewritten = response.strip().strip('"\'')
-            if rewritten and rewritten.lower() != current_query.lower():
-                logger.info("[QueryRewriter] Query contextualized safely.")
-                return rewritten
-        except asyncio.TimeoutError:
-            logger.warning("[QueryRewriter] Timeout occurred. Falling back to raw query. [REASON: rewrite_timeout]")
-        except Exception as e:
-            from app.core.llm.gateway.exceptions import AIGatewayError
-            if isinstance(e, AIGatewayError):
-                raise
-            logger.warning(f"[QueryRewriter] Failed to rewrite query ({type(e).__name__}), falling back to original.")
+            if trace is not None
+            else nullcontext()
+        )
+        with span_cm as rw_span:
+            try:
+                # We use the fast intent model for cheap/fast rewrites
+                response = await asyncio.wait_for(
+                    self.llm_client.generate_cloud(
+                        prompt=prompt,
+                        system_prompt="You are a strict query rewriter. Return only the rewritten text.",
+                        temperature=0.0,
+                        max_tokens=50,
+                        model=self.llm_client.model_intent,
+                        timeout=3.0,
+                        task=LLMTask.INTENT_DETECTION, # Reusing this for fast routing
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        privacy_context=privacy_context,
+                    ),
+                    timeout=4.0
+                )
+                rewritten = response.strip().strip('"\'')
+                changed = bool(rewritten and rewritten.lower() != current_query.lower())
+                if rw_span is not None:
+                    rw_span.update(
+                        output=rewritten if changed else current_query.strip(),
+                        metadata={"rewritten_changed": changed},
+                    )
+                if changed:
+                    logger.info("[QueryRewriter] Query contextualized safely.")
+                    return rewritten
+            except asyncio.TimeoutError as te:
+                logger.warning("[QueryRewriter] Timeout occurred. Falling back to raw query. [REASON: rewrite_timeout]")
+                if rw_span is not None:
+                    rw_span.update(
+                        output=current_query.strip(),
+                        metadata={"fallback_used": True, "reason": "rewrite_timeout", "error": sanitize_error(te)},
+                    )
+            except Exception as e:
+                from app.core.llm.gateway.exceptions import AIGatewayError
+                if isinstance(e, AIGatewayError):
+                    if rw_span is not None:
+                        rw_span.set_error(e, metadata={"blocked_or_gateway_error": True})
+                    raise
+                logger.warning(f"[QueryRewriter] Failed to rewrite query ({type(e).__name__}), falling back to original.")
+                if rw_span is not None:
+                    rw_span.update(
+                        output=current_query.strip(),
+                        metadata={"fallback_used": True, "reason": type(e).__name__, "error": sanitize_error(e)},
+                    )
             
         return current_query.strip()

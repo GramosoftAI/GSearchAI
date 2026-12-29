@@ -22,11 +22,21 @@ async def get_redis_pool():
 
 async def startup(ctx):
     logger.info("Starting ARQ Worker...")
+    try:
+        from app.core.observability import validate_langfuse_startup
+        validate_langfuse_startup(service_name="gsearchai-arq-worker")
+    except Exception as obs_err:
+        logger.debug(f"Langfuse startup validation skipped in ARQ worker: {obs_err}")
     ctx['redis'] = await get_redis_pool()
 
 async def shutdown(ctx):
     global _redis_pool
     logger.info("Shutting down ARQ Worker...")
+    try:
+        from app.core.observability import shutdown_langfuse_observability
+        shutdown_langfuse_observability()
+    except Exception as obs_err:
+        logger.debug(f"Langfuse shutdown skipped in ARQ worker: {obs_err}")
     if _redis_pool is not None:
         try:
             await _redis_pool.close()

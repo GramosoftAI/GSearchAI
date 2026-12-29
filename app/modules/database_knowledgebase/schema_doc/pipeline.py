@@ -45,6 +45,12 @@ from .sensitivity import SensitivityGuard
 from .explainer import SchemaExplainer, TableExplanationOutput
 from .examples import ExampleGenerator, VerifiedExample
 from .embedder import SchemaDocEmbedder, DocEmbeddingItem
+from ..observability.langfuse_bridge import (
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+)
+from app.core.observability import get_current_trace_correlation
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -77,12 +83,25 @@ class SchemaDocPipeline:
         job_id: Optional[uuid.UUID] = None,
     ) -> None:
         """Entrypoint for background task execution with isolated session."""
-        try:
-            async with AsyncSessionLocal() as session:
-                pipeline = cls(session=session, tenant_id=tenant_id, kb_id=kb_id, schema=schema, config=config, job_id=job_id)
-                await pipeline.execute()
-        except Exception as e:
-            logger.error(f"Fatal error in SchemaDocPipeline for KB {kb_id}: {e}", exc_info=True)
+        corr = get_current_trace_correlation(source_module="database_knowledgebase")
+        with dbkb_workflow_trace(
+            name="schema_doc_background_pipeline",
+            module="database_knowledgebase",
+            entry_point="schema_doc_pipeline",
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            correlation=corr,
+            metadata={"schema_version": schema.fingerprint, "job_id": str(job_id) if job_id else None},
+            is_background_job=True,
+            flush_on_exit=True,
+            reuse_active_trace=False,
+        ):
+            try:
+                async with AsyncSessionLocal() as session:
+                    pipeline = cls(session=session, tenant_id=tenant_id, kb_id=kb_id, schema=schema, config=config, job_id=job_id)
+                    await pipeline.execute()
+            except Exception as e:
+                logger.error(f"Fatal error in SchemaDocPipeline for KB {kb_id}: {e}", exc_info=True)
 
     def __init__(
         self,
@@ -115,7 +134,9 @@ class SchemaDocPipeline:
         try:
             # Stage 1: RELATIONSHIPS FIRST
             await self._update_job_status("mapping", step="Analyzing relationships and topology", progress_current=0)
-            topology: SchemaTopology = RelationshipMapper.build_topology(self.schema)
+            with dbkb_stage_span("schema_doc_topology") as topo_sp:
+                topology: SchemaTopology = RelationshipMapper.build_topology(self.schema)
+                safe_stage_update(topo_sp, output={"tables_count": len(topology.tables)})
             logger.info(f"Topology built: {len(topology.tables)} tables, order: {topology.processing_order}")
 
             # Mark old schema_version records as stale
@@ -130,141 +151,152 @@ class SchemaDocPipeline:
             total_tables = len(tables_to_process)
             await self._update_job_status("explaining", total=total_tables, progress_current=0)
 
-            try:
-                for idx, t_name in enumerate(tables_to_process):
-                    table_schema = self.schema.get_table(t_name)
-                    if not table_schema:
-                        continue
+            with dbkb_stage_span("schema_doc_generation", metadata={"total_tables": total_tables}) as gen_sp:
+                try:
+                    for idx, t_name in enumerate(tables_to_process):
+                        table_schema = self.schema.get_table(t_name)
+                        if not table_schema:
+                            continue
 
-                    rel_map = topology.tables.get(t_name, TableRelationshipMap(table_name=t_name))
-                    current_hash = self.compute_table_hash(table_schema)
+                        rel_map = topology.tables.get(t_name, TableRelationshipMap(table_name=t_name))
+                        current_hash = self.compute_table_hash(table_schema)
 
-                    await self._update_job_status(
-                        "explaining",
-                        step=f"Processing table {idx+1}/{total_tables}: {t_name}",
-                        progress_current=idx,
-                    )
+                        await self._update_job_status(
+                            "explaining",
+                            step=f"Processing table {idx+1}/{total_tables}: {t_name}",
+                            progress_current=idx,
+                        )
 
-                    # Check if table already documented with identical hash in this version (idempotent / unchanged)
-                    existing_table = await self._get_existing_table_doc(t_name)
-                    if existing_table and existing_table.table_hash == current_hash and existing_table.status in ("approved", "draft"):
-                        logger.info(f"Table '{t_name}' unchanged (hash match {current_hash[:8]}). Skipping LLM regeneration.")
-                        continue
+                        # Check if table already documented with identical hash in this version (idempotent / unchanged)
+                        existing_table = await self._get_existing_table_doc(t_name)
+                        if existing_table and existing_table.table_hash == current_hash and existing_table.status in ("approved", "draft"):
+                            logger.info(f"Table '{t_name}' unchanged (hash match {current_hash[:8]}). Skipping LLM regeneration.")
+                            continue
 
-                    # a. Compute Facts & Masked Samples
-                    facts: TableFacts = await FactProfiler.profile_table(conn, table_schema)
+                        # a. Compute Facts & Masked Samples
+                        facts: TableFacts = await FactProfiler.profile_table(conn, table_schema)
 
-                    # b. LLM Explanation (exact names, batched if > 20 cols, validated with Pydantic)
-                    explanation: Optional[TableExplanationOutput] = await self.explainer.explain_table(
-                        tenant_id=str(self.tenant_id),
-                        facts=facts,
-                        relationship_map=rel_map,
-                        total_tokens_tracker=self.tokens_tracker,
-                    )
+                        # b. LLM Explanation (exact names, batched if > 20 cols, validated with Pydantic)
+                        explanation: Optional[TableExplanationOutput] = await self.explainer.explain_table(
+                            tenant_id=str(self.tenant_id),
+                            facts=facts,
+                            relationship_map=rel_map,
+                            total_tokens_tracker=self.tokens_tracker,
+                        )
 
-                    if not explanation:
-                        table_errors[t_name] = "LLM explanation failed or missed columns after retry"
-                        # Record failed table doc
-                        await self._save_table_doc(
+                        if not explanation:
+                            table_errors[t_name] = "LLM explanation failed or missed columns after retry"
+                            # Record failed table doc
+                            await self._save_table_doc(
+                                table=table_schema,
+                                table_hash=current_hash,
+                                status="failed",
+                                facts=facts,
+                                rel_map=rel_map,
+                                explanation=None,
+                            )
+                            continue
+
+                        # c. Example Questions & SQL Verification
+                        verified_examples: List[VerifiedExample] = await self.example_gen.generate_and_verify_examples(
+                            conn=conn,
+                            tenant_id=str(self.tenant_id),
+                            table=table_schema,
+                            schema=self.schema,
+                            relationship_map=rel_map,
+                            total_tokens_tracker=self.tokens_tracker,
+                        )
+
+                        # d. Store in DB
+                        table_doc = await self._save_table_doc(
                             table=table_schema,
                             table_hash=current_hash,
-                            status="failed",
+                            status="draft",
                             facts=facts,
                             rel_map=rel_map,
-                            explanation=None,
+                            explanation=explanation,
                         )
-                        continue
 
-                    # c. Example Questions & SQL Verification
-                    verified_examples: List[VerifiedExample] = await self.example_gen.generate_and_verify_examples(
-                        conn=conn,
-                        tenant_id=str(self.tenant_id),
-                        table=table_schema,
-                        schema=self.schema,
-                        relationship_map=rel_map,
-                        total_tokens_tracker=self.tokens_tracker,
-                    )
+                        # Save Columns docs
+                        await self._save_column_docs(table_doc=table_doc, facts=facts, explanation=explanation)
 
-                    # d. Store in DB
-                    table_doc = await self._save_table_doc(
-                        table=table_schema,
-                        table_hash=current_hash,
-                        status="draft",
-                        facts=facts,
-                        rel_map=rel_map,
-                        explanation=explanation,
-                    )
+                        # Save Examples
+                        await self._save_example_docs(table_doc=table_doc, examples=verified_examples)
 
-                    # Save Columns docs
-                    await self._save_column_docs(table_doc=table_doc, facts=facts, explanation=explanation)
-
-                    # Save Examples
-                    await self._save_example_docs(table_doc=table_doc, examples=verified_examples)
-
-                    # Prepare embedding items
-                    # 1) Table doc text
-                    table_embed_text = (
-                        f"Table {table_doc.table_name}: {table_doc.ai_purpose}. "
-                        f"Synonyms: {', '.join(table_doc.ai_synonyms or [])}. "
-                        f"Relationships: {rel_map.relationship_summary}."
-                    )
-                    all_embedding_items.append(
-                        DocEmbeddingItem(
-                            item_type="table_doc",
-                            item_key=f"{table_schema.schema_name}.{table_schema.table_name}",
-                            exact_identifier=f"{table_schema.schema_name}.{table_schema.table_name}",
-                            document_text=table_embed_text,
-                            metadata_json={"table_name": table_schema.table_name, "status": "draft"},
+                        # Prepare embedding items
+                        # 1) Table doc text
+                        table_embed_text = (
+                            f"Table {table_doc.table_name}: {table_doc.ai_purpose}. "
+                            f"Synonyms: {', '.join(table_doc.ai_synonyms or [])}. "
+                            f"Relationships: {rel_map.relationship_summary}."
                         )
-                    )
-
-                    # 2) Column doc texts
-                    for col_doc in explanation.columns:
-                        c_info = facts.columns.get(col_doc.column_id, {})
-                        is_sens = c_info.get("is_sensitive", False)
-                        col_text = f"Column {table_schema.table_name}.{col_doc.column_id} ({c_info.get('data_type')}): {col_doc.meaning}."
-                        if col_doc.synonyms:
-                            col_text += f" Synonyms: {', '.join(col_doc.synonyms)}."
-                        if not is_sens and c_info.get("distinct_values"):
-                            col_text += f" Distinct values: {c_info.get('distinct_values')}."
-
                         all_embedding_items.append(
                             DocEmbeddingItem(
-                                item_type="column_doc",
-                                item_key=f"{table_schema.schema_name}.{table_schema.table_name}.{col_doc.column_id}",
-                                exact_identifier=f"{table_schema.schema_name}.{table_schema.table_name}.{col_doc.column_id}",
-                                document_text=col_text,
-                                metadata_json={"table_name": table_schema.table_name, "column_name": col_doc.column_id, "is_sensitive": is_sens},
-                            )
-                        )
-
-                    # 3) Example questions
-                    for ex in verified_examples:
-                        ex_text = f"Question for {table_schema.table_name}: {ex.question}. SQL: {ex.sql_query}"
-                        all_embedding_items.append(
-                            DocEmbeddingItem(
-                                item_type="example_question",
-                                item_key=f"{table_schema.schema_name}.{table_schema.table_name}.ex_{uuid.uuid4().hex[:8]}",
+                                item_type="table_doc",
+                                item_key=f"{table_schema.schema_name}.{table_schema.table_name}",
                                 exact_identifier=f"{table_schema.schema_name}.{table_schema.table_name}",
-                                document_text=ex_text,
-                                metadata_json={"table_name": table_schema.table_name, "question": ex.question, "sql": ex.sql_query},
+                                document_text=table_embed_text,
+                                metadata_json={"table_name": table_schema.table_name, "status": "draft"},
                             )
                         )
 
-            finally:
-                if conn:
-                    await conn.close()
+                        # 2) Column doc texts
+                        for col_doc in explanation.columns:
+                            c_info = facts.columns.get(col_doc.column_id, {})
+                            is_sens = c_info.get("is_sensitive", False)
+                            col_text = f"Column {table_schema.table_name}.{col_doc.column_id} ({c_info.get('data_type')}): {col_doc.meaning}."
+                            if col_doc.synonyms:
+                                col_text += f" Synonyms: {', '.join(col_doc.synonyms)}."
+                            if not is_sens and c_info.get("distinct_values"):
+                                col_text += f" Distinct values: {c_info.get('distinct_values')}."
+
+                            all_embedding_items.append(
+                                DocEmbeddingItem(
+                                    item_type="column_doc",
+                                    item_key=f"{table_schema.schema_name}.{table_schema.table_name}.{col_doc.column_id}",
+                                    exact_identifier=f"{table_schema.schema_name}.{table_schema.table_name}.{col_doc.column_id}",
+                                    document_text=col_text,
+                                    metadata_json={"table_name": table_schema.table_name, "column_name": col_doc.column_id, "is_sensitive": is_sens},
+                                )
+                            )
+
+                        # 3) Example questions
+                        for ex in verified_examples:
+                            ex_text = f"Question for {table_schema.table_name}: {ex.question}. SQL: {ex.sql_query}"
+                            all_embedding_items.append(
+                                DocEmbeddingItem(
+                                    item_type="example_question",
+                                    item_key=f"{table_schema.schema_name}.{table_schema.table_name}.ex_{uuid.uuid4().hex[:8]}",
+                                    exact_identifier=f"{table_schema.schema_name}.{table_schema.table_name}",
+                                    document_text=ex_text,
+                                    metadata_json={"table_name": table_schema.table_name, "question": ex.question, "sql": ex.sql_query},
+                                )
+                            )
+
+                finally:
+                    if conn:
+                        await conn.close()
+                safe_stage_update(
+                    gen_sp,
+                    output={
+                        "total_tables": total_tables,
+                        "tables_failed_count": len(table_errors),
+                        "embedding_items_prepared": len(all_embedding_items),
+                    },
+                )
 
             # Stage 5: EMBEDDING
             if all_embedding_items:
                 await self._update_job_status("embedding", step=f"Embedding {len(all_embedding_items)} documentation entities")
-                await SchemaDocEmbedder.embed_and_store_items(
-                    session=self.session,
-                    tenant_id=self.tenant_id,
-                    kb_id=self.kb_id,
-                    schema_version=self.schema_version,
-                    items=all_embedding_items,
-                )
+                with dbkb_stage_span("schema_doc_embedding", metadata={"items_count": len(all_embedding_items)}) as emb_sp:
+                    await SchemaDocEmbedder.embed_and_store_items(
+                        session=self.session,
+                        tenant_id=self.tenant_id,
+                        kb_id=self.kb_id,
+                        schema_version=self.schema_version,
+                        items=all_embedding_items,
+                    )
+                    safe_stage_update(emb_sp, output={"embedded_items": len(all_embedding_items)})
 
             # Finalize Job
             final_status = "done" if not table_errors else ("failed" if len(table_errors) == total_tables else "done")

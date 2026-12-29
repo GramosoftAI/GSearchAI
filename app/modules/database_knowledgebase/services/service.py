@@ -53,7 +53,16 @@ from ..answering.models import (
     GroundingStatus,
     VerificationStatus,
 )
-from ..observability import PipelineTracer, DatabaseKnowledgebaseMetrics, AuditSanitizer
+from ..observability import (
+    AuditSanitizer,
+    DatabaseKnowledgebaseMetrics,
+    PipelineTracer,
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+    sanitize_db_result_summary,
+    sanitize_db_sql_summary,
+)
 from ..schemas.audit_api import AuditLogFilterParams, AuditLogListResponse, AuditLogEntryResponse
 from ..schemas.health import DatabaseKnowledgebaseHealth
 from ..exceptions.errors import (
@@ -265,6 +274,30 @@ class DatabaseKnowledgebaseService:
         """
         Run deterministic schema introspection, compute fingerprint, and save snapshot.
         """
+        with dbkb_workflow_trace(
+            name="database_kb_schema_sync",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            kb_id=kb_id,
+            metadata={"schemas_filter_count": len(schemas or [])},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            res = await self._introspect_and_snapshot_schema_impl(kb_id=kb_id, schemas=schemas)
+            obs.set_output(
+                {
+                    "success": res.success,
+                    "schema_version": res.schema_version,
+                    "semantic_profile_status": getattr(res, "semantic_profile_status", None),
+                }
+            )
+            return res
+
+    async def _introspect_and_snapshot_schema_impl(
+        self, kb_id: uuid.UUID, schemas: Optional[List[str]] = None
+    ) -> DatabaseSchemaResponse:
+        """Internal schema introspection, snapshotting, and indexing workflow."""
         entity = await self.repo.get_by_id(kb_id)
         if not entity:
             raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
@@ -278,7 +311,16 @@ class DatabaseKnowledgebaseService:
 
         try:
             # 1. Run deterministic introspection
-            canonical_schema = await DatabaseIntrospector.introspect(config=config, schemas=schemas)
+            with dbkb_stage_span("schema_introspection") as intr_sp:
+                canonical_schema = await DatabaseIntrospector.introspect(config=config, schemas=schemas)
+                safe_stage_update(
+                    intr_sp,
+                    output={
+                        "schema_version": canonical_schema.fingerprint,
+                        "table_count": canonical_schema.summary.get("table_count", len(canonical_schema.all_tables)),
+                        "column_count": canonical_schema.summary.get("column_count", 0),
+                    },
+                )
 
             # 1.1 Ingest user-defined ER mappings from k2b_user_mapping
             try:
@@ -326,56 +368,59 @@ class DatabaseKnowledgebaseService:
 
             # 3. Trigger Schema Indexing (Batch vector embeddings)
             try:
-                indexer = SchemaIndexer(session=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
-                await indexer.index_schema(
-                    kb_id=kb_id,
-                    schema=canonical_schema,
-                    database_description=entity.description or "",
-                )
+                with dbkb_stage_span("schema_vector_indexing") as idx_sp:
+                    indexer = SchemaIndexer(session=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
+                    indexed_cnt = await indexer.index_schema(
+                        kb_id=kb_id,
+                        schema=canonical_schema,
+                        database_description=entity.description or "",
+                    )
+                    safe_stage_update(idx_sp, output={"embeddings_indexed": indexed_cnt})
             except Exception as index_err:
                 logger.warning(f"Non-fatal warning: background schema indexing encountered error: {index_err}")
 
             # 3.1 Profile columns (null rate, distinct count, 5-10 samples) & seed approved joins + index column catalog
             try:
-                from ..resolution import TableColumnProfiler, ColumnCatalogIndexer
-                tables_payload = [
-                    {
-                        "schema_name": t.schema_name or "public",
-                        "table_name": t.table_name,
-                        "columns": [
-                            {
-                                "name": c.name,
-                                "data_type": c.raw_data_type or str(c.data_type.value if hasattr(c.data_type, "value") else c.data_type),
-                                "is_nullable": c.is_nullable,
-                                "is_primary_key": c.is_primary_key,
-                                "is_foreign_key": c.is_foreign_key,
-                                "description": c.comment,
-                                "sample_values": (c.extra_metadata or {}).get("sample_values", []),
-                            }
-                            for c in t.columns.values()
-                        ],
-                        "foreign_keys": [
-                            {
-                                "column_name": (fk.constrained_columns or [None])[0],
-                                "target_table": fk.referred_table,
-                                "target_column": (fk.referred_columns or [None])[0],
-                            }
-                            for fk in t.foreign_keys
-                        ],
-                    }
-                    for t in canonical_schema.all_tables
-                ]
-                await TableColumnProfiler.profile_kb(
-                    session=self.db,
-                    tenant_id=uuid.UUID(str(self.tenant_id)),
-                    kb_id=kb_id,
-                    tables_info=tables_payload,
-                    conn_config=config,
-                )
-                await ColumnCatalogIndexer.index_columns(
-                    session=self.db,
-                    kb_id=kb_id,
-                )
+                with dbkb_stage_span("column_profiling_and_catalog"):
+                    from ..resolution import TableColumnProfiler, ColumnCatalogIndexer
+                    tables_payload = [
+                        {
+                            "schema_name": t.schema_name or "public",
+                            "table_name": t.table_name,
+                            "columns": [
+                                {
+                                    "name": c.name,
+                                    "data_type": c.raw_data_type or str(c.data_type.value if hasattr(c.data_type, "value") else c.data_type),
+                                    "is_nullable": c.is_nullable,
+                                    "is_primary_key": c.is_primary_key,
+                                    "is_foreign_key": c.is_foreign_key,
+                                    "description": c.comment,
+                                    "sample_values": (c.extra_metadata or {}).get("sample_values", []),
+                                }
+                                for c in t.columns.values()
+                            ],
+                            "foreign_keys": [
+                                {
+                                    "column_name": (fk.constrained_columns or [None])[0],
+                                    "target_table": fk.referred_table,
+                                    "target_column": (fk.referred_columns or [None])[0],
+                                }
+                                for fk in t.foreign_keys
+                            ],
+                        }
+                        for t in canonical_schema.all_tables
+                    ]
+                    await TableColumnProfiler.profile_kb(
+                        session=self.db,
+                        tenant_id=uuid.UUID(str(self.tenant_id)),
+                        kb_id=kb_id,
+                        tables_info=tables_payload,
+                        conn_config=config,
+                    )
+                    await ColumnCatalogIndexer.index_columns(
+                        session=self.db,
+                        kb_id=kb_id,
+                    )
             except Exception as prof_err:
                 logger.warning(f"Non-fatal warning: column profiling/indexing encountered error: {prof_err}")
 
@@ -507,8 +552,49 @@ class DatabaseKnowledgebaseService:
                             enrichment_service=enrichment_service,
                         )
                     else:
-                        asyncio.create_task(
-                            enrichment_service.enrich_schema_async(
+                        from app.core.observability import get_current_trace_correlation
+                        _bg_corr = get_current_trace_correlation(source_module="database_knowledgebase")
+                        async def _detached_glossary_enrich():
+                            with dbkb_workflow_trace(
+                                name="semantic_glossary_enrichment",
+                                module="database_knowledgebase",
+                                entry_point="database_kb_background",
+                                tenant_id=tenant_uuid,
+                                kb_id=kb_id,
+                                correlation=_bg_corr,
+                                metadata={"fingerprint": canonical_schema.fingerprint},
+                                is_background_job=True,
+                                flush_on_exit=True,
+                                reuse_active_trace=False,
+                            ):
+                                await enrichment_service.enrich_schema_async(
+                                    session=self.db,
+                                    tenant_id=tenant_uuid,
+                                    kb_id=kb_id,
+                                    schema=canonical_schema,
+                                    fingerprint=canonical_schema.fingerprint,
+                                    strict_review=True,
+                                    canonical_overrides=canonical_overrides,
+                                )
+                        asyncio.create_task(_detached_glossary_enrich())
+                else:
+                    logger.info(f"Initial onboarding completed for KB {kb_id}. Enqueued semantic glossary enrichment.")
+                    from app.core.observability import get_current_trace_correlation
+                    _bg_corr_init = get_current_trace_correlation(source_module="database_knowledgebase")
+                    async def _detached_glossary_enrich_init():
+                        with dbkb_workflow_trace(
+                            name="semantic_glossary_enrichment",
+                            module="database_knowledgebase",
+                            entry_point="database_kb_background",
+                            tenant_id=tenant_uuid,
+                            kb_id=kb_id,
+                            correlation=_bg_corr_init,
+                            metadata={"fingerprint": canonical_schema.fingerprint},
+                            is_background_job=True,
+                            flush_on_exit=True,
+                            reuse_active_trace=False,
+                        ):
+                            await enrichment_service.enrich_schema_async(
                                 session=self.db,
                                 tenant_id=tenant_uuid,
                                 kb_id=kb_id,
@@ -517,20 +603,7 @@ class DatabaseKnowledgebaseService:
                                 strict_review=True,
                                 canonical_overrides=canonical_overrides,
                             )
-                        )
-                else:
-                    logger.info(f"Initial onboarding completed for KB {kb_id}. Enqueued semantic glossary enrichment.")
-                    asyncio.create_task(
-                        enrichment_service.enrich_schema_async(
-                            session=self.db,
-                            tenant_id=tenant_uuid,
-                            kb_id=kb_id,
-                            schema=canonical_schema,
-                            fingerprint=canonical_schema.fingerprint,
-                            strict_review=True,
-                            canonical_overrides=canonical_overrides,
-                        )
-                    )
+                    asyncio.create_task(_detached_glossary_enrich_init())
             except Exception as enrich_err:
                 logger.warning(f"Failed to process semantic glossary drift / enrichment: {enrich_err}")
 
@@ -641,24 +714,35 @@ class DatabaseKnowledgebaseService:
 
     async def index_schema(self, kb_id: uuid.UUID) -> int:
         """Manually trigger or refresh vector embedding indexing for canonical schema."""
-        entity = await self.repo.get_by_id(kb_id)
-        if not entity:
-            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
-
-        snapshot = await self.repo.get_latest_schema_snapshot(kb_id)
-        if not snapshot:
-            raise SchemaIntrospectionError(
-                detail="No schema snapshot found. Please run introspection first.",
-                error_code="SCHEMA_SNAPSHOT_NOT_FOUND",
-            )
-
-        canonical_schema = DatabaseSchema(**snapshot.schema_data)
-        indexer = SchemaIndexer(session=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
-        return await indexer.index_schema(
+        with dbkb_workflow_trace(
+            name="database_kb_schema_index",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
             kb_id=kb_id,
-            schema=canonical_schema,
-            database_description=entity.description or "",
-        )
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            entity = await self.repo.get_by_id(kb_id)
+            if not entity:
+                raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+            snapshot = await self.repo.get_latest_schema_snapshot(kb_id)
+            if not snapshot:
+                raise SchemaIntrospectionError(
+                    detail="No schema snapshot found. Please run introspection first.",
+                    error_code="SCHEMA_SNAPSHOT_NOT_FOUND",
+                )
+
+            canonical_schema = DatabaseSchema(**snapshot.schema_data)
+            indexer = SchemaIndexer(session=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
+            indexed = await indexer.index_schema(
+                kb_id=kb_id,
+                schema=canonical_schema,
+                database_description=entity.description or "",
+            )
+            obs.set_output({"embeddings_indexed": indexed, "schema_version": canonical_schema.fingerprint})
+            return indexed
 
     async def retrieve_schema_phase3(
         self,
@@ -926,27 +1010,46 @@ class DatabaseKnowledgebaseService:
         use_phase3: bool = True,
     ) -> SchemaRetrievalResult:
         """Execute schema retrieval scoped by tenant_id and kb_id. Defaults to Phase 3 ContextPack."""
-        if use_phase3:
-            return await self.retrieve_schema_phase3(
-                kb_id=kb_id,
-                user_query=user_query,
-                conversation_context=conversation_context,
-                top_k_tables=top_k_tables,
-                top_k_columns_per_table=top_k_columns_per_table,
-                include_relationships=include_relationships,
-                canonical_schema=canonical_schema,
+        with dbkb_workflow_trace(
+            name="database_kb_schema_retrieval",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            kb_id=kb_id,
+            query=user_query,
+            metadata={"top_k_tables": top_k_tables, "use_phase3": use_phase3},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            if use_phase3:
+                res = await self.retrieve_schema_phase3(
+                    kb_id=kb_id,
+                    user_query=user_query,
+                    conversation_context=conversation_context,
+                    top_k_tables=top_k_tables,
+                    top_k_columns_per_table=top_k_columns_per_table,
+                    include_relationships=include_relationships,
+                    canonical_schema=canonical_schema,
+                )
+            else:
+                retriever = SchemaRetriever(session=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
+                request = SchemaRetrievalRequest(
+                    tenant_id=uuid.UUID(str(self.tenant_id)),
+                    database_knowledgebase_id=kb_id,
+                    user_query=user_query,
+                    conversation_context=conversation_context,
+                    top_k_tables=top_k_tables,
+                    top_k_columns_per_table=top_k_columns_per_table,
+                    include_relationships=include_relationships,
+                )
+                res = await retriever.retrieve(request, canonical_schema=canonical_schema)
+            obs.set_output(
+                {
+                    "retrieved_tables": [t.table_name for t in getattr(res, "retrieved_tables", [])][:15],
+                    "schema_version": getattr(res, "schema_version", None),
+                }
             )
-        retriever = SchemaRetriever(session=self.db, tenant_id=uuid.UUID(str(self.tenant_id)))
-        request = SchemaRetrievalRequest(
-            tenant_id=uuid.UUID(str(self.tenant_id)),
-            database_knowledgebase_id=kb_id,
-            user_query=user_query,
-            conversation_context=conversation_context,
-            top_k_tables=top_k_tables,
-            top_k_columns_per_table=top_k_columns_per_table,
-            include_relationships=include_relationships,
-        )
-        return await retriever.retrieve(request, canonical_schema=canonical_schema)
+            return res
 
     # ============= QUERY PLANNING & CANDIDATE SQL GENERATION =============
 
@@ -958,39 +1061,56 @@ class DatabaseKnowledgebaseService:
         top_k_columns_per_table: int = 25,
     ) -> QueryPlanIR:
         """Construct machine-validated QueryPlanIR from user query and retrieved sub-schema."""
-        entity = await self.repo.get_by_id(kb_id)
-        if not entity:
-            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
-
-        snapshot = await self.repo.get_latest_schema_snapshot(kb_id)
-        if not snapshot:
-            raise SchemaIntrospectionError(
-                detail="No schema snapshot found. Please run introspection first.",
-                error_code="SCHEMA_SNAPSHOT_NOT_FOUND",
-            )
-
-        canonical_schema = DatabaseSchema(**snapshot.schema_data)
-        retrieval_res = await self.retrieve_schema(
+        with dbkb_workflow_trace(
+            name="database_kb_plan_query",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
             kb_id=kb_id,
-            user_query=user_query,
-            top_k_tables=top_k_tables,
-            top_k_columns_per_table=top_k_columns_per_table,
-            include_relationships=True,
-        )
-        tenant_uuid = uuid.UUID(self.tenant_id) if isinstance(self.tenant_id, str) else self.tenant_id
-        semantic_res = self.semantic_resolver.resolve(
             query=user_query,
-            tenant_id=tenant_uuid,
-            knowledgebase_id=kb_id,
-            schema_version=canonical_schema.fingerprint if canonical_schema else "unknown",
-        )
-        return QueryPlanner.plan(
-            user_query=user_query,
-            database_knowledgebase_id=kb_id,
-            canonical_schema=canonical_schema,
-            retrieval_result=retrieval_res,
-            semantic_context=semantic_res,
-        )
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            entity = await self.repo.get_by_id(kb_id)
+            if not entity:
+                raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+            snapshot = await self.repo.get_latest_schema_snapshot(kb_id)
+            if not snapshot:
+                raise SchemaIntrospectionError(
+                    detail="No schema snapshot found. Please run introspection first.",
+                    error_code="SCHEMA_SNAPSHOT_NOT_FOUND",
+                )
+
+            canonical_schema = DatabaseSchema(**snapshot.schema_data)
+            retrieval_res = await self.retrieve_schema(
+                kb_id=kb_id,
+                user_query=user_query,
+                top_k_tables=top_k_tables,
+                top_k_columns_per_table=top_k_columns_per_table,
+                include_relationships=True,
+            )
+            tenant_uuid = uuid.UUID(self.tenant_id) if isinstance(self.tenant_id, str) else self.tenant_id
+            semantic_res = self.semantic_resolver.resolve(
+                query=user_query,
+                tenant_id=tenant_uuid,
+                knowledgebase_id=kb_id,
+                schema_version=canonical_schema.fingerprint if canonical_schema else "unknown",
+            )
+            plan = QueryPlanner.plan(
+                user_query=user_query,
+                database_knowledgebase_id=kb_id,
+                canonical_schema=canonical_schema,
+                retrieval_result=retrieval_res,
+                semantic_context=semantic_res,
+            )
+            obs.set_output(
+                {
+                    "intent": plan.intent.value if hasattr(plan.intent, "value") else str(plan.intent),
+                    "tables": [t.table_name for t in plan.tables],
+                }
+            )
+            return plan
 
     async def generate_candidate_sql(
         self,
@@ -1001,46 +1121,70 @@ class DatabaseKnowledgebaseService:
         use_llm: bool = True,
     ) -> ValidatedCandidateSQL:
         """Generate, validate, and repair candidate SQL returning ValidatedCandidateSQL."""
-        entity = await self.repo.get_by_id(kb_id)
-        if not entity:
-            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
-
-        snapshot = await self.repo.get_latest_schema_snapshot(kb_id)
-        if not snapshot:
-            raise SchemaIntrospectionError(
-                detail="No schema snapshot found. Please run introspection first.",
-                error_code="SCHEMA_SNAPSHOT_NOT_FOUND",
-            )
-
-        canonical_schema = DatabaseSchema(**snapshot.schema_data)
-        retrieval_res = await self.retrieve_schema(
+        with dbkb_workflow_trace(
+            name="database_kb_generate_sql",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
             kb_id=kb_id,
-            user_query=user_query,
-            top_k_tables=top_k_tables,
-            top_k_columns_per_table=top_k_columns_per_table,
-            include_relationships=True,
-        )
-        tenant_uuid = uuid.UUID(self.tenant_id) if isinstance(self.tenant_id, str) else self.tenant_id
-        semantic_res = self.semantic_resolver.resolve(
             query=user_query,
-            tenant_id=tenant_uuid,
-            knowledgebase_id=kb_id,
-            schema_version=canonical_schema.fingerprint if canonical_schema else "unknown",
-        )
-        plan = QueryPlanner.plan(
-            user_query=user_query,
-            database_knowledgebase_id=kb_id,
-            canonical_schema=canonical_schema,
-            retrieval_result=retrieval_res,
-            semantic_context=semantic_res,
-        )
-        return await SQLRepairEngine.generate_and_validate(
-            user_query=user_query,
-            plan=plan,
-            canonical_schema=canonical_schema,
-            retrieval_result=retrieval_res,
-            use_llm=use_llm,
-        )
+            metadata={"use_llm": use_llm},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            entity = await self.repo.get_by_id(kb_id)
+            if not entity:
+                raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+            snapshot = await self.repo.get_latest_schema_snapshot(kb_id)
+            if not snapshot:
+                raise SchemaIntrospectionError(
+                    detail="No schema snapshot found. Please run introspection first.",
+                    error_code="SCHEMA_SNAPSHOT_NOT_FOUND",
+                )
+
+            canonical_schema = DatabaseSchema(**snapshot.schema_data)
+            retrieval_res = await self.retrieve_schema(
+                kb_id=kb_id,
+                user_query=user_query,
+                top_k_tables=top_k_tables,
+                top_k_columns_per_table=top_k_columns_per_table,
+                include_relationships=True,
+            )
+            tenant_uuid = uuid.UUID(self.tenant_id) if isinstance(self.tenant_id, str) else self.tenant_id
+            semantic_res = self.semantic_resolver.resolve(
+                query=user_query,
+                tenant_id=tenant_uuid,
+                knowledgebase_id=kb_id,
+                schema_version=canonical_schema.fingerprint if canonical_schema else "unknown",
+            )
+            plan = QueryPlanner.plan(
+                user_query=user_query,
+                database_knowledgebase_id=kb_id,
+                canonical_schema=canonical_schema,
+                retrieval_result=retrieval_res,
+                semantic_context=semantic_res,
+            )
+            cand = await SQLRepairEngine.generate_and_validate(
+                user_query=user_query,
+                plan=plan,
+                canonical_schema=canonical_schema,
+                retrieval_result=retrieval_res,
+                use_llm=use_llm,
+            )
+            sql_sum = sanitize_db_sql_summary(
+                cand.sanitized_sql,
+                parameters=getattr(getattr(cand, "parameterized", None), "parameters", None),
+            )
+            sql_sum.update(
+                {
+                    "ast_valid": cand.validation_report.is_valid,
+                    "repair_attempts": cand.repair_attempts,
+                    "sql_generation_mode": cand.sql_generation_mode,
+                }
+            )
+            obs.set_output(sql_sum)
+            return cand
 
     # ============= PHASE 2C SAFE READ-ONLY EXECUTION =============
 
@@ -1055,30 +1199,48 @@ class DatabaseKnowledgebaseService:
         Strictly enforces tenant isolation, schema version matching, read-only
         transaction safety, and result resource bounds.
         """
-        entity = await self.repo.get_by_id(kb_id)
-        if not entity:
-            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+        with dbkb_workflow_trace(
+            name="database_kb_execute_sql",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            kb_id=kb_id,
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            entity = await self.repo.get_by_id(kb_id)
+            if not entity:
+                raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
 
-        # 1. Authorize execution via ExecutionPolicyEngine (Defense-in-depth gate)
-        active_version = entity.schema_version or ""
-        authorization = ExecutionPolicyEngine.authorize_execution(
-            candidate_sql=candidate_sql,
-            request_tenant_id=str(self.tenant_id),
-            knowledgebase_tenant_id=str(entity.tenant_id),
-            active_schema_version=active_version,
-            knowledgebase_id=kb_id,
-        )
+            # 1. Authorize execution via ExecutionPolicyEngine (Defense-in-depth gate)
+            active_version = entity.schema_version or ""
+            authorization = ExecutionPolicyEngine.authorize_execution(
+                candidate_sql=candidate_sql,
+                request_tenant_id=str(self.tenant_id),
+                knowledgebase_tenant_id=str(entity.tenant_id),
+                active_schema_version=active_version,
+                knowledgebase_id=kb_id,
+            )
 
-        # 2. Decrypt stored connection credentials
-        config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
+            # 2. Decrypt stored connection credentials
+            config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
 
-        # 3. Execute via ReadOnlyDatabaseExecutor
-        executor = ReadOnlyDatabaseExecutor(execution_config=execution_config)
-        return await executor.execute(
-            candidate_sql=candidate_sql,
-            authorization=authorization,
-            db_config=config,
-        )
+            # 3. Execute via ReadOnlyDatabaseExecutor
+            executor = ReadOnlyDatabaseExecutor(execution_config=execution_config)
+            res = await executor.execute(
+                candidate_sql=candidate_sql,
+                authorization=authorization,
+                db_config=config,
+            )
+            obs.set_output(
+                sanitize_db_result_summary(
+                    row_count=res.row_count,
+                    columns=res.columns,
+                    truncated=res.truncated,
+                    execution_time_ms=res.execution_time_ms,
+                )
+            )
+            return res
 
     async def synthesize_database_answer(
         self,
@@ -1090,14 +1252,93 @@ class DatabaseKnowledgebaseService:
         """
         Phase 2D: Synthesize verified natural-language answer from CanonicalQueryResult.
         """
-        answering_service = DatabaseAnswerSynthesisService(max_fast_path_rows=500)
-        return await answering_service.synthesize_answer(
-            result=result,
-            user_query=user_query,
-            use_llm=use_llm,
-        )
+        with dbkb_workflow_trace(
+            name="database_kb_synthesize_answer",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            kb_id=kb_id,
+            query=user_query,
+            metadata={"use_llm": use_llm, "row_count": result.row_count},
+            avoid_duplicate_wrapper=True,
+            omit_content=True,
+        ) as obs:
+            answering_service = DatabaseAnswerSynthesisService(max_fast_path_rows=500)
+            ans = await answering_service.synthesize_answer(
+                result=result,
+                user_query=user_query,
+                use_llm=use_llm,
+            )
+            obs.set_output(
+                {
+                    "answer_type": ans.answer_type.value if hasattr(ans.answer_type, "value") else str(ans.answer_type),
+                    "grounding_status": ans.grounding_status.value if hasattr(ans.grounding_status, "value") else str(ans.grounding_status),
+                    "verification_status": ans.verification_status.value if hasattr(ans.verification_status, "value") else str(ans.verification_status),
+                }
+            )
+            return ans
 
     async def _query_database_grounded_docs(
+        self,
+        kb_id: uuid.UUID,
+        entity: DatabaseKnowledgebase,
+        user_query: str,
+        top_k_tables: int = 8,
+        top_k_columns_per_table: int = 25,
+        use_llm: bool = True,
+        execution_config: Optional[ExecutionConfig] = None,
+        request_id: Optional[str] = None,
+        user_id: Optional[Any] = None,
+        event_sink: Optional[DatabasePipelineEventSink] = None,
+        resolved_entities: Optional[list] = None,
+        selected_tables: Optional[list] = None,
+        execution_strategy: Optional[str] = None,
+    ) -> GroundedDatabaseAnswer:
+        with dbkb_workflow_trace(
+            name="database_kb_query",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=user_id or self.user_id,
+            kb_id=kb_id,
+            request_id=request_id,
+            query=user_query,
+            metadata={
+                "pipeline_mode": "grounded_docs",
+                "top_k_tables": top_k_tables,
+                "use_llm": use_llm,
+                "execution_strategy": execution_strategy,
+                "streaming": event_sink is not None,
+            },
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            ans = await self._query_database_grounded_docs_impl(
+                kb_id=kb_id,
+                entity=entity,
+                user_query=user_query,
+                top_k_tables=top_k_tables,
+                top_k_columns_per_table=top_k_columns_per_table,
+                use_llm=use_llm,
+                execution_config=execution_config,
+                request_id=request_id,
+                user_id=user_id,
+                event_sink=event_sink,
+                resolved_entities=resolved_entities,
+                selected_tables=selected_tables,
+                execution_strategy=execution_strategy,
+            )
+            obs.set_output(
+                sanitize_db_result_summary(
+                    row_count=ans.row_count,
+                    columns=ans.columns,
+                    truncated=ans.truncated,
+                    answer_preview=ans.answer_text,
+                )
+            )
+            return ans
+
+    async def _query_database_grounded_docs_impl(
         self,
         kb_id: uuid.UUID,
         entity: DatabaseKnowledgebase,
@@ -1180,22 +1421,26 @@ class DatabaseKnowledgebaseService:
 
                 async def _run_single_sub(idx: int, single_table: str):
                     try:
-                        sub_ans = await self._query_database_grounded_docs(
-                            kb_id=kb_id,
-                            entity=entity,
-                            user_query=user_query,
-                            top_k_tables=top_k_tables,
-                            top_k_columns_per_table=top_k_columns_per_table,
-                            use_llm=use_llm,
-                            execution_config=execution_config,
-                            request_id=f"{request_id or query_id}_sub_{idx}",
-                            user_id=user_id,
-                            event_sink=None,
-                            resolved_entities=resolved_entities,
-                            selected_tables=[single_table],
-                            execution_strategy=None,
-                        )
-                        return single_table, sub_ans
+                        with dbkb_stage_span(
+                            "multi_table_subquery",
+                            metadata={"table": single_table, "subquery_index": idx},
+                        ):
+                            sub_ans = await self._query_database_grounded_docs_impl(
+                                kb_id=kb_id,
+                                entity=entity,
+                                user_query=user_query,
+                                top_k_tables=top_k_tables,
+                                top_k_columns_per_table=top_k_columns_per_table,
+                                use_llm=use_llm,
+                                execution_config=execution_config,
+                                request_id=f"{request_id or query_id}_sub_{idx}",
+                                user_id=user_id,
+                                event_sink=None,
+                                resolved_entities=resolved_entities,
+                                selected_tables=[single_table],
+                                execution_strategy=None,
+                            )
+                            return single_table, sub_ans
                     except Exception as sub_exc:
                         logger.warning(f"[SEPARATE_EXECUTION] Sub-query for '{single_table}' failed: {sub_exc}")
                         return single_table, None
@@ -1478,14 +1723,25 @@ class DatabaseKnowledgebaseService:
             tenant_uuid = uuid.UUID(str(self.tenant_id)) if isinstance(self.tenant_id, (str, uuid.UUID)) else self.tenant_id
             
             # Fetch all schema docs or retrieve matching docs
-            schema_docs = await SchemaDocRetriever.retrieve_schema_docs(
-                session=self.db,
-                tenant_id=tenant_uuid,
-                kb_id=kb_id,
-                user_query=user_query,
-                top_k=top_k_tables,
-                canonical_schema=canonical_schema,
-            )
+            with dbkb_stage_span(
+                "schema_doc_retrieval",
+                metadata={"top_k_tables": top_k_tables},
+            ) as ret_sp:
+                schema_docs = await SchemaDocRetriever.retrieve_schema_docs(
+                    session=self.db,
+                    tenant_id=tenant_uuid,
+                    kb_id=kb_id,
+                    user_query=user_query,
+                    top_k=top_k_tables,
+                    canonical_schema=canonical_schema,
+                )
+                safe_stage_update(
+                    ret_sp,
+                    output={
+                        "docs_count": len(schema_docs),
+                        "tables": [d.get("table_name") for d in schema_docs if d.get("table_name")][:15],
+                    },
+                )
             t_ret_ms = (time.perf_counter() - t_ret_start) * 1000.0
 
             # Track resolved column and table alias mappings
@@ -2049,14 +2305,23 @@ class DatabaseKnowledgebaseService:
             t_plan_start = time.perf_counter()
             from ..planning.intent_analyzer import QueryIntentAnalyzer
             from ..planning.schema_aware_rephraser import SchemaAwareQueryRephraser
-            intent_analysis = QueryIntentAnalyzer.analyze(user_query)
-            schema_interpretation = SchemaAwareQueryRephraser.rephrase(
-                user_query=user_query,
-                retrieved_docs=schema_docs,
-                canonical_schema=canonical_schema,
-                resolved_entities=resolved_dimension_entities,
-                intent_analysis=intent_analysis,
-            )
+            with dbkb_stage_span("query_planning") as plan_sp:
+                intent_analysis = QueryIntentAnalyzer.analyze(user_query)
+                schema_interpretation = SchemaAwareQueryRephraser.rephrase(
+                    user_query=user_query,
+                    retrieved_docs=schema_docs,
+                    canonical_schema=canonical_schema,
+                    resolved_entities=resolved_dimension_entities,
+                    intent_analysis=intent_analysis,
+                )
+                safe_stage_update(
+                    plan_sp,
+                    output={
+                        "intent": intent_analysis.intent.value,
+                        "tables_count": len(table_names),
+                        "joins_count": len(schema_interpretation.relationships_required),
+                    },
+                )
             t_plan_ms = (time.perf_counter() - t_plan_start) * 1000.0
 
             # Record planning into tracer so Phase 2B shows clean, accurate intent and latency
@@ -2466,35 +2731,37 @@ class DatabaseKnowledgebaseService:
 
             # Dynamic Schema-Aware Query Enrichment (Rewrites ambiguous/informal questions using actual schema)
             from ..sql_generator.query_enricher import DynamicQueryEnricher
-            enriched_user_query = await DynamicQueryEnricher.enrich_query(
-                user_query=user_query,
-                schema_docs=docs_for_sql,
-                selected_tables=effective_selected_tables,
-                resolved_entities=resolved_dimension_entities,
-                table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
-                column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
-            )
+            with dbkb_stage_span("sql_generation", metadata={"dialect": effective_dialect}) as sql_sp:
+                enriched_user_query = await DynamicQueryEnricher.enrich_query(
+                    user_query=user_query,
+                    schema_docs=docs_for_sql,
+                    selected_tables=effective_selected_tables,
+                    resolved_entities=resolved_dimension_entities,
+                    table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                    column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                )
 
-            candidate_sql_raw = await GroundedSQLGenerator.generate_sql(
-                question=enriched_user_query,
-                original_question=user_query,
-                retrieved_docs=docs_for_sql,
-                resolved_entities=resolved_dimension_entities,
-                intent_analysis=intent_analysis,
-                schema_interpretation=schema_interpretation,
-                column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
-                table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
-                execution_strategy=execution_strategy,
-                selected_tables=effective_selected_tables,
-                dialect=effective_dialect,
-                available_columns=target_column_names if target_column_names else None,
-                shortlist_columns=shortlist_columns_dicts,
-                matching_metrics=matching_metrics_dicts,
-                approved_joins=approved_joins_list,
-                resolved_value_filters=resolved_value_filters,
-                resolved_date_ranges=resolved_date_ranges,
-                resolved_numbers=resolved_numbers,
-            )
+                candidate_sql_raw = await GroundedSQLGenerator.generate_sql(
+                    question=enriched_user_query,
+                    original_question=user_query,
+                    retrieved_docs=docs_for_sql,
+                    resolved_entities=resolved_dimension_entities,
+                    intent_analysis=intent_analysis,
+                    schema_interpretation=schema_interpretation,
+                    column_alias_mappings=resolved_column_alias_mappings if resolved_column_alias_mappings else None,
+                    table_alias_mappings=resolved_table_alias_mappings if resolved_table_alias_mappings else None,
+                    execution_strategy=execution_strategy,
+                    selected_tables=effective_selected_tables,
+                    dialect=effective_dialect,
+                    available_columns=target_column_names if target_column_names else None,
+                    shortlist_columns=shortlist_columns_dicts,
+                    matching_metrics=matching_metrics_dicts,
+                    approved_joins=approved_joins_list,
+                    resolved_value_filters=resolved_value_filters,
+                    resolved_date_ranges=resolved_date_ranges,
+                    resolved_numbers=resolved_numbers,
+                )
+                safe_stage_update(sql_sp, output=sanitize_db_sql_summary(candidate_sql_raw))
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
 
             # Quote unquoted table names that contain spaces (e.g., `tabDynamic Link`) before sqlglot parsing
@@ -3051,17 +3318,31 @@ class DatabaseKnowledgebaseService:
             t_syn_start = time.perf_counter()
             from ..answering.grounded_synthesizer import GroundedAnswerSynthesizer
 
-            answer_text = await GroundedAnswerSynthesizer.synthesize_answer(
-                question=user_query,
-                sql=cand_sql.sanitized_sql,
-                result={
-                    "columns": canonical_result.columns,
-                    "rows": canonical_result.rows,
-                    "row_count": canonical_result.row_count,
-                    "truncated": canonical_result.truncated,
-                },
-                schema_interpretation=schema_interpretation,
-            )
+            with dbkb_stage_span(
+                "answer_synthesis",
+                metadata={"row_count": canonical_result.row_count},
+                omit_content=True,
+            ) as syn_sp:
+                answer_text = await GroundedAnswerSynthesizer.synthesize_answer(
+                    question=user_query,
+                    sql=cand_sql.sanitized_sql,
+                    result={
+                        "columns": canonical_result.columns,
+                        "rows": canonical_result.rows,
+                        "row_count": canonical_result.row_count,
+                        "truncated": canonical_result.truncated,
+                    },
+                    schema_interpretation=schema_interpretation,
+                )
+                safe_stage_update(
+                    syn_sp,
+                    output=sanitize_db_result_summary(
+                        row_count=canonical_result.row_count,
+                        columns=canonical_result.columns,
+                        truncated=canonical_result.truncated,
+                        answer_preview=answer_text,
+                    ),
+                )
             t_syn_ms = (time.perf_counter() - t_syn_start) * 1000.0
 
             tracer.record_synthesis(
@@ -3317,6 +3598,66 @@ class DatabaseKnowledgebaseService:
                 selected_tables=selected_tables,
                 execution_strategy=execution_strategy,
             )
+
+        with dbkb_workflow_trace(
+            name="database_kb_query",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=user_id or self.user_id,
+            kb_id=kb_id,
+            request_id=request_id,
+            query=user_query,
+            metadata={
+                "pipeline_mode": str(pipeline_mode),
+                "top_k_tables": top_k_tables,
+                "use_llm": use_llm,
+                "streaming": event_sink is not None,
+            },
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            ans = await self._query_database_legacy_impl(
+                kb_id=kb_id,
+                entity=entity,
+                user_query=user_query,
+                top_k_tables=top_k_tables,
+                top_k_columns_per_table=top_k_columns_per_table,
+                use_llm=use_llm,
+                execution_config=execution_config,
+                request_id=request_id,
+                user_id=user_id,
+                event_sink=event_sink,
+                resolved_entities=resolved_entities,
+                selected_tables=selected_tables,
+                execution_strategy=execution_strategy,
+            )
+            obs.set_output(
+                sanitize_db_result_summary(
+                    row_count=ans.row_count,
+                    columns=ans.columns,
+                    truncated=ans.truncated,
+                    answer_preview=ans.answer_text,
+                )
+            )
+            return ans
+
+    async def _query_database_legacy_impl(
+        self,
+        *,
+        kb_id: uuid.UUID,
+        entity: DatabaseKnowledgebase,
+        user_query: str,
+        top_k_tables: int = 8,
+        top_k_columns_per_table: int = 25,
+        use_llm: bool = True,
+        execution_config: Optional[ExecutionConfig] = None,
+        request_id: Optional[str] = None,
+        user_id: Optional[Any] = None,
+        event_sink: Optional[DatabasePipelineEventSink] = None,
+        resolved_entities: Optional[list] = None,
+        selected_tables: Optional[list] = None,
+        execution_strategy: Optional[str] = None,
+    ) -> GroundedDatabaseAnswer:
 
 
         query_id = str(uuid.uuid4())
@@ -3891,15 +4232,23 @@ class DatabaseKnowledgebaseService:
                 )
 
             t_sql_start = time.perf_counter()
-            candidate_sql = await SQLRepairEngine.generate_and_validate(
-                user_query=query_with_rules,
-                plan=plan,
-                canonical_schema=canonical_schema,
-                retrieval_result=retrieval_res,
-                use_llm=use_llm,
-                security_overrides=security_overrides,
-                audit_context=audit_ctx,
-            )
+            with dbkb_stage_span("sql_generation", metadata={"use_llm": use_llm}) as sql_sp:
+                candidate_sql = await SQLRepairEngine.generate_and_validate(
+                    user_query=query_with_rules,
+                    plan=plan,
+                    canonical_schema=canonical_schema,
+                    retrieval_result=retrieval_res,
+                    use_llm=use_llm,
+                    security_overrides=security_overrides,
+                    audit_context=audit_ctx,
+                )
+                sql_sum = sanitize_db_sql_summary(
+                    getattr(getattr(candidate_sql, "parameterized", None), "parameterized_sql", None),
+                    parameters=getattr(getattr(candidate_sql, "parameterized", None), "parameters", None),
+                )
+                sql_sum["repair_attempts"] = getattr(candidate_sql, "repair_attempts", 0)
+                sql_sum["sql_generation_mode"] = getattr(candidate_sql, "sql_generation_mode", "llm")
+                safe_stage_update(sql_sp, output=sql_sum)
             t_sql_ms = (time.perf_counter() - t_sql_start) * 1000.0
 
             # Quote unquoted table names that contain spaces (e.g., `tabDynamic Link`) before sqlglot parsing
@@ -4969,6 +5318,33 @@ class DatabaseKnowledgebaseService:
         """
         Generates 3 schema-grounded rephrasing options for user query.
         """
+        with dbkb_workflow_trace(
+            name="database_kb_suggest_rephrasings",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            kb_id=kb_id,
+            query=user_query,
+            metadata={"selected_tables": selected_tables or []},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            opts = await self._suggest_query_rephrasings_impl(
+                kb_id=kb_id,
+                user_query=user_query,
+                selected_tables=selected_tables,
+                resolved_entities=resolved_entities,
+            )
+            obs.set_output({"options_count": len(opts)})
+            return opts
+
+    async def _suggest_query_rephrasings_impl(
+        self,
+        kb_id: uuid.UUID,
+        user_query: str,
+        selected_tables: Optional[List[str]] = None,
+        resolved_entities: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
         entity = await self.repo.get_by_id(kb_id)
         if not entity:
             raise DatabaseKnowledgebaseNotFoundError(f"Knowledgebase {kb_id} not found")
@@ -5217,6 +5593,30 @@ class DatabaseKnowledgebaseService:
         overwrite_verified: bool = False,
     ) -> Dict[str, Any]:
         """Setup Steps 2 & 3: Draft business names, descriptions, and synonyms with LLM."""
+        with dbkb_workflow_trace(
+            name="database_kb_draft_column_mappings",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            kb_id=kb_id,
+            metadata={"table_name": table_name, "overwrite_verified": overwrite_verified},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            res = await self._draft_column_mappings_impl(
+                kb_id=kb_id,
+                table_name=table_name,
+                overwrite_verified=overwrite_verified,
+            )
+            obs.set_output({"drafted_count": res.get("drafted_count", 0)})
+            return res
+
+    async def _draft_column_mappings_impl(
+        self,
+        kb_id: uuid.UUID,
+        table_name: Optional[str] = None,
+        overwrite_verified: bool = False,
+    ) -> Dict[str, Any]:
         entity = await self.repo.get_by_id(kb_id)
         if not entity:
             raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
@@ -5530,20 +5930,32 @@ class DatabaseKnowledgebaseService:
         return {"success": True, "metrics": await self.list_semantic_metrics(kb_id)}
 
     async def suggest_semantic_metrics(self, kb_id: uuid.UUID, table_name: Optional[str] = None) -> Dict[str, Any]:
-        entity = await self.repo.get_by_id(kb_id)
-        if not entity:
-            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
-        from ..resolution import ColumnDescriptionDrafter
-        mappings = await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
-        tables_payload = [
-            {"table_name": t_n, "columns": cols}
-            for t_n, cols in (mappings.get("tables") or {}).items()
-        ]
-        suggestions = await ColumnDescriptionDrafter.suggest_metrics(tables_payload)
-        for s in suggestions:
-            s["status"] = "ai_draft"
-            await self.save_semantic_metric(kb_id=kb_id, data=s)
-        return {"success": True, "suggested_count": len(suggestions), "metrics": await self.list_semantic_metrics(kb_id)}
+        with dbkb_workflow_trace(
+            name="database_kb_suggest_semantic_metrics",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
+            kb_id=kb_id,
+            metadata={"table_name": table_name},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            entity = await self.repo.get_by_id(kb_id)
+            if not entity:
+                raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+            from ..resolution import ColumnDescriptionDrafter
+            mappings = await self.get_column_mappings(kb_id=kb_id, table_name=table_name)
+            tables_payload = [
+                {"table_name": t_n, "columns": cols}
+                for t_n, cols in (mappings.get("tables") or {}).items()
+            ]
+            suggestions = await ColumnDescriptionDrafter.suggest_metrics(tables_payload)
+            for s in suggestions:
+                s["status"] = "ai_draft"
+                await self.save_semantic_metric(kb_id=kb_id, data=s)
+            res = {"success": True, "suggested_count": len(suggestions), "metrics": await self.list_semantic_metrics(kb_id)}
+            obs.set_output({"suggested_count": len(suggestions)})
+            return res
 
     async def delete_semantic_metric(self, kb_id: uuid.UUID, metric_id: uuid.UUID) -> Dict[str, Any]:
         entity = await self.repo.get_by_id(kb_id)
@@ -5800,37 +6212,59 @@ class DatabaseKnowledgebaseService:
     async def sync_value_index(
         self, kb_id: uuid.UUID, table_name: Optional[str] = None, column_name: Optional[str] = None
     ) -> Dict[str, Any]:
-        entity = await self.repo.get_by_id(kb_id)
-        if not entity:
-            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
-        config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
-        from ..resolution import ValueIndexBuilder
-        stats = await ValueIndexBuilder.sync_value_index(
-            session=self.db,
-            tenant_id=uuid.UUID(str(self.tenant_id)),
+        with dbkb_workflow_trace(
+            name="database_kb_sync_value_index",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
             kb_id=kb_id,
-            conn_config=config,
-            target_table=table_name,
-            target_column=column_name,
-        )
-        return {"success": True, **stats}
+            metadata={"table_name": table_name, "column_name": column_name},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            entity = await self.repo.get_by_id(kb_id)
+            if not entity:
+                raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+            config = self.secrets.decrypt_credentials(entity.encrypted_credentials)
+            from ..resolution import ValueIndexBuilder
+            stats = await ValueIndexBuilder.sync_value_index(
+                session=self.db,
+                tenant_id=uuid.UUID(str(self.tenant_id)),
+                kb_id=kb_id,
+                conn_config=config,
+                target_table=table_name,
+                target_column=column_name,
+            )
+            obs.set_output({"success": True, "stats": stats})
+            return {"success": True, **stats}
 
     async def draft_value_meanings(
         self, kb_id: uuid.UUID, table_name: str, column_name: str
     ) -> Dict[str, Any]:
-        entity = await self.repo.get_by_id(kb_id)
-        if not entity:
-            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
-        from ..resolution import ValueIndexBuilder
-        drafted = await ValueIndexBuilder.draft_code_meanings(
-            session=self.db,
+        with dbkb_workflow_trace(
+            name="database_kb_draft_value_meanings",
+            module="database_knowledgebase",
+            entry_point="database_kb_service",
+            tenant_id=self.tenant_id,
+            user_id=self.user_id,
             kb_id=kb_id,
-            table_name=table_name,
-            column_name=column_name,
-        )
-        res = await self.get_value_mappings(kb_id=kb_id, table_name=table_name, column_name=column_name)
-        res["drafted_count"] = len(drafted)
-        return res
+            metadata={"table_name": table_name, "column_name": column_name},
+            avoid_duplicate_wrapper=True,
+        ) as obs:
+            entity = await self.repo.get_by_id(kb_id)
+            if not entity:
+                raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+            from ..resolution import ValueIndexBuilder
+            drafted = await ValueIndexBuilder.draft_code_meanings(
+                session=self.db,
+                kb_id=kb_id,
+                table_name=table_name,
+                column_name=column_name,
+            )
+            res = await self.get_value_mappings(kb_id=kb_id, table_name=table_name, column_name=column_name)
+            res["drafted_count"] = len(drafted)
+            obs.set_output({"drafted_count": len(drafted)})
+            return res
 
     async def save_value_mappings(
         self, kb_id: uuid.UUID, data: Dict[str, Any]

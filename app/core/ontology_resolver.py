@@ -7,6 +7,7 @@ import logging
 from typing import List, Dict
 from .neo4j_repository import Neo4jRepository
 from .embeddings import EmbeddingGenerator
+from .observability import safe_span_update, stage_span
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,15 @@ class OntologyResolver:
         # 1. Generate embeddings for the incoming entities
         texts_to_embed = [e["text"] for e in unique_entities]
         try:
-            embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts_to_embed)
+            with stage_span(
+                "ontology_entity_embeddings",
+                input={"entity_count": len(texts_to_embed)},
+                metadata={"entity_count": len(texts_to_embed)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as ont_sp:
+                embeddings = await EmbeddingGenerator.generate_embeddings_batch(texts_to_embed)
+                safe_span_update(ont_sp, output={"embedding_count": len(embeddings)})
         except Exception as e:
             from app.core.llm.gateway.exceptions import AIGatewayError
             if isinstance(e, AIGatewayError):

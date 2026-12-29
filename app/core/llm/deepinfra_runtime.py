@@ -30,7 +30,7 @@ from app.core.llm.gateway import (
 )
 from app.core.llm.gateway.image_auth import sign_image_transmission_authorization
 from app.modules.privacy_gateway import PrivacyGateway, PrivacyGatewayConfig
-from app.modules.privacy_gateway.policy import PolicyAction
+from app.modules.privacy_gateway.policy import PolicyAction, load_tenant_policies_for_context
 from app.modules.privacy_gateway.schemas import PrivacyRequestContext
 
 from .deepinfra_adapter import DeepInfraProviderAdapter
@@ -233,6 +233,7 @@ def build_deepinfra_gateway_client(
         registry=registry,
         image_authorizer=image_authorizer,
         image_auth_key=image_auth_key,
+        policy_loader=load_tenant_policies_for_context,
     )
 
 

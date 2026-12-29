@@ -39,6 +39,13 @@ import os
 from typing import Optional
 
 from .config import get_settings
+from .observability import (
+    safe_span_update,
+    sanitize_source_label,
+    should_trace_ingestion_chunks,
+    stage_span,
+    workflow_trace,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -339,112 +346,170 @@ class PDFExtractor:
             ValueError: If no text could be extracted from the PDF
         """
         logger.info(f" PDF Extraction starting: {filename} ({len(pdf_bytes)} bytes)")
+        safe_filename = sanitize_source_label(filename) or "document.pdf"
 
-        gdocz_error = None
-        fallback_error = None
+        async with workflow_trace(
+            name="pdf_extraction",
+            module="pdf_extractor",
+            entry_point="pdf_extractor",
+            tenant_id=tenant_id or "unknown_tenant",
+            agent_id=agent_id or "default",
+            input={"filename": safe_filename, "byte_count": len(pdf_bytes)},
+            metadata={"filename": safe_filename, "byte_count": len(pdf_bytes)},
+            omit_content=True,
+        ) as wf_obs:
+            gdocz_error = None
+            fallback_error = None
 
-        # ============= PRIMARY (OCR): GDOCZ SDK =============
-        if settings.gdocz_api_key:
-            try:
-                from app.core.llm.gateway import DocumentEgressGate
-
-                DocumentEgressGate.assert_external_ocr_allowed(
-                    tenant_id=tenant_id,
-                    agent_id=agent_id,
-                    filename=filename,
-                    byte_count=len(pdf_bytes),
-                )
-                raw_markdown = await PDFExtractor._extract_gdocz(
-                    pdf_bytes, filename
-                )
-                meaningful_gdocz = re.sub(
-                    r"(?:<----\s*Page\s+\d+\s*---->|^\s*Page\s+\d+\s*$|\[OCR extraction failed for this page\])",
-                    "",
-                    raw_markdown or "",
-                    flags=re.IGNORECASE | re.MULTILINE,
-                ).strip()
-                if raw_markdown and meaningful_gdocz:
-                    if "[OCR extraction failed for this page]" in raw_markdown:
-                        logger.warning(f"Gdocz returned partial OCR failures for {filename}; continuing with extracted pages.")
-                    logger.info(
-                        f" Gdocz extraction success: {filename} "
-                        f"({len(raw_markdown)} chars raw markdown)"
-                    )
-                    # Clean page markers if present
-                    raw_markdown_clean = re.sub(r"<---- Page \d+ ---->\r?\n?", "", raw_markdown)
-                    
-                    # LLM-based Markdown repair (skip if too large to save time/tokens)
-                    if len(raw_markdown_clean) > 50000:
-                        logger.info(f"Skipping LLM Markdown repair: Content too large ({len(raw_markdown_clean)} chars > 50,000 threshold)")
-                    else:
-                        try:
-                            raw_markdown_clean = await PDFExtractor._repair_markdown_with_llm(raw_markdown_clean)
-                        except Exception as llm_err:
-                            logger.warning(f"LLM Markdown repair failed, using raw Markdown: {llm_err}")
-                    
-                    # Clean markdown for RAG
-                    cleaned = PDFExtractor._clean_markdown_for_rag(raw_markdown_clean)
-                    logger.info(
-                        f" Cleaned for RAG: {len(cleaned)} chars "
-                        f"(from {len(raw_markdown_clean)} raw)"
-                    )
-                    return ExtractedText(cleaned, raw_markdown_clean, is_markdown=True, extraction_method="gdocz")
-                else:
-                    gdocz_error = (
-                        "Gdocz returned only [OCR extraction failed for this page] placeholders."
-                        if raw_markdown and "[OCR extraction failed for this page]" in raw_markdown
-                        else "Gdocz returned empty result."
-                    )
-                    logger.warning(
-                        f" Gdocz produced unusable content for {filename} ({gdocz_error}). "
-                        f"Falling back to local/Vision OCR extraction."
-                    )
-            except Exception as e:
-                gdocz_error = str(e)
-                logger.warning(
-                    f" Gdocz extraction failed for {filename}: {e}. "
-                    f"Falling back to pdfplumber."
-                )
-        else:
-            gdocz_error = "GDOCZ_API_KEY not configured"
-            logger.info(" GDOCZ_API_KEY not configured. Using pdfplumber directly.")
-
-        # ============= FALLBACK: PDFPLUMBER + AI-OCR =============
-        if settings.enable_pdf_fallback and gdocz_error:
-            try:
-                extracted_text = await PDFExtractor._extract_pdfplumber(
-                    pdf_bytes, filename, tenant_id, agent_id
-                )
-                if extracted_text and extracted_text.strip():
-                    logger.info(
-                        f" pdfplumber extraction success: {filename} "
-                        f"({len(extracted_text)} chars)"
-                    )
-                    # LLM-based reconstruction of raw text to clean semantic Markdown
+            # ============= PRIMARY (OCR): GDOCZ SDK =============
+            if settings.gdocz_api_key:
+                with stage_span(
+                    "pdf_gdocz_ocr",
+                    input={"filename": safe_filename, "byte_count": len(pdf_bytes)},
+                    metadata={"method": "gdocz"},
+                    omit_content=True,
+                ) as gdocz_sp:
                     try:
-                        reconstructed_markdown = await PDFExtractor._reconstruct_text_to_markdown_with_llm(extracted_text)
-                        cleaned = PDFExtractor._clean_markdown_for_rag(reconstructed_markdown)
-                        logger.info("Successfully reconstructed pdfplumber plain text to Markdown via LLM")
-                        return ExtractedText(cleaned, reconstructed_markdown, is_markdown=True, extraction_method="pdfplumber")
-                    except Exception as llm_err:
-                        logger.warning(f"LLM text reconstruction to Markdown failed: {llm_err}. Returning raw plain text.")
-                    
-                    return ExtractedText(extracted_text, extracted_text, is_markdown=False, extraction_method="pdfplumber")
-                else:
-                    fallback_error = "PDF contains no extractable text (likely a scanned image). OCR is required but Gdocz failed."
-                    logger.warning(f" pdfplumber extracted empty text for {filename}.")
-            except Exception as e:
-                fallback_error = f"pdfplumber exception: {str(e)}"
-                logger.error(f" pdfplumber also failed for {filename}: {e}")
-        elif not settings.enable_pdf_fallback:
-            fallback_error = "PDF fallback is disabled by configuration settings."
-            logger.info(fallback_error)
+                        from app.core.llm.gateway import DocumentEgressGate
 
-        # ============= BOTH FAILED =============
-        raise ValueError(
-            f"Could not extract text from PDF: {filename}. "
-            f"Gdocz SDK error: {gdocz_error}. Fallback error: {fallback_error}"
-        )
+                        DocumentEgressGate.assert_external_ocr_allowed(
+                            tenant_id=tenant_id,
+                            agent_id=agent_id,
+                            filename=filename,
+                            byte_count=len(pdf_bytes),
+                        )
+                        raw_markdown = await PDFExtractor._extract_gdocz(
+                            pdf_bytes, filename
+                        )
+                        meaningful_gdocz = re.sub(
+                            r"(?:<----\s*Page\s+\d+\s*---->|^\s*Page\s+\d+\s*$|\[OCR extraction failed for this page\])",
+                            "",
+                            raw_markdown or "",
+                            flags=re.IGNORECASE | re.MULTILINE,
+                        ).strip()
+                        if raw_markdown and meaningful_gdocz:
+                            partial_failures = "[OCR extraction failed for this page]" in raw_markdown
+                            if partial_failures:
+                                logger.warning(f"Gdocz returned partial OCR failures for {filename}; continuing with extracted pages.")
+                            logger.info(
+                                f" Gdocz extraction success: {filename} "
+                                f"({len(raw_markdown)} chars raw markdown)"
+                            )
+                            safe_span_update(
+                                gdocz_sp,
+                                output={"success": True, "raw_chars": len(raw_markdown)},
+                                metadata={"partial_ocr_failures": partial_failures},
+                            )
+                            # Clean page markers if present
+                            raw_markdown_clean = re.sub(r"<---- Page \d+ ---->\r?\n?", "", raw_markdown)
+                            
+                            # LLM-based Markdown repair (skip if too large to save time/tokens)
+                            if len(raw_markdown_clean) > 50000:
+                                logger.info(f"Skipping LLM Markdown repair: Content too large ({len(raw_markdown_clean)} chars > 50,000 threshold)")
+                            else:
+                                try:
+                                    raw_markdown_clean = await PDFExtractor._repair_markdown_with_llm(raw_markdown_clean)
+                                except Exception as llm_err:
+                                    logger.warning(f"LLM Markdown repair failed, using raw Markdown: {llm_err}")
+                            
+                            # Clean markdown for RAG
+                            cleaned = PDFExtractor._clean_markdown_for_rag(raw_markdown_clean)
+                            logger.info(
+                                f" Cleaned for RAG: {len(cleaned)} chars "
+                                f"(from {len(raw_markdown_clean)} raw)"
+                            )
+                            wf_obs.set_output(
+                                output={"extraction_method": "gdocz", "char_count": len(cleaned), "partial_ocr_failures": partial_failures},
+                                metadata={"extraction_method": "gdocz"},
+                            )
+                            return ExtractedText(cleaned, raw_markdown_clean, is_markdown=True, extraction_method="gdocz")
+                        else:
+                            gdocz_error = (
+                                "Gdocz returned only [OCR extraction failed for this page] placeholders."
+                                if raw_markdown and "[OCR extraction failed for this page]" in raw_markdown
+                                else "Gdocz returned empty result."
+                            )
+                            safe_span_update(
+                                gdocz_sp,
+                                output={"success": False},
+                                metadata={"fallback_triggered": True, "reason": gdocz_error},
+                            )
+                            logger.warning(
+                                f" Gdocz produced unusable content for {filename} ({gdocz_error}). "
+                                f"Falling back to local/Vision OCR extraction."
+                            )
+                    except Exception as e:
+                        gdocz_error = str(e)
+                        if gdocz_sp is not None:
+                            gdocz_sp.set_error(e, metadata={"fallback_triggered": True})
+                        logger.warning(
+                            f" Gdocz extraction failed for {filename}: {e}. "
+                            f"Falling back to pdfplumber."
+                        )
+            else:
+                gdocz_error = "GDOCZ_API_KEY not configured"
+                logger.info(" GDOCZ_API_KEY not configured. Using pdfplumber directly.")
+
+            # ============= FALLBACK: PDFPLUMBER + AI-OCR =============
+            if settings.enable_pdf_fallback and gdocz_error:
+                with stage_span(
+                    "pdf_pdfplumber_fallback",
+                    input={"filename": safe_filename, "byte_count": len(pdf_bytes)},
+                    metadata={"gdocz_fallback": True},
+                    omit_content=True,
+                ) as fb_sp:
+                    try:
+                        extracted_text = await PDFExtractor._extract_pdfplumber(
+                            pdf_bytes, filename, tenant_id, agent_id
+                        )
+                        if extracted_text and extracted_text.strip():
+                            logger.info(
+                                f" pdfplumber extraction success: {filename} "
+                                f"({len(extracted_text)} chars)"
+                            )
+                            incomplete = bool(getattr(extracted_text, "extraction_incomplete", False))
+                            failed_pg = list(getattr(extracted_text, "failed_pages", []) or [])
+                            safe_span_update(
+                                fb_sp,
+                                output={"success": True, "char_count": len(extracted_text)},
+                                metadata={"extraction_incomplete": incomplete, "failed_pages_count": len(failed_pg)},
+                            )
+                            # LLM-based reconstruction of raw text to clean semantic Markdown
+                            try:
+                                reconstructed_markdown = await PDFExtractor._reconstruct_text_to_markdown_with_llm(extracted_text)
+                                cleaned = PDFExtractor._clean_markdown_for_rag(reconstructed_markdown)
+                                logger.info("Successfully reconstructed pdfplumber plain text to Markdown via LLM")
+                                wf_obs.set_output(
+                                    output={"extraction_method": "pdfplumber", "char_count": len(cleaned), "is_markdown": True, "extraction_incomplete": incomplete},
+                                    metadata={"extraction_method": "pdfplumber"},
+                                )
+                                return ExtractedText(cleaned, reconstructed_markdown, is_markdown=True, extraction_method="pdfplumber")
+                            except Exception as llm_err:
+                                logger.warning(f"LLM text reconstruction to Markdown failed: {llm_err}. Returning raw plain text.")
+                            
+                            wf_obs.set_output(
+                                output={"extraction_method": "pdfplumber", "char_count": len(extracted_text), "is_markdown": False, "extraction_incomplete": incomplete},
+                                metadata={"extraction_method": "pdfplumber"},
+                            )
+                            return ExtractedText(extracted_text, extracted_text, is_markdown=False, extraction_method="pdfplumber")
+                        else:
+                            fallback_error = "PDF contains no extractable text (likely a scanned image). OCR is required but Gdocz failed."
+                            safe_span_update(fb_sp, output={"success": False, "reason": fallback_error})
+                            logger.warning(f" pdfplumber extracted empty text for {filename}.")
+                    except Exception as e:
+                        fallback_error = f"pdfplumber exception: {str(e)}"
+                        if fb_sp is not None:
+                            fb_sp.set_error(e)
+                        logger.error(f" pdfplumber also failed for {filename}: {e}")
+            elif not settings.enable_pdf_fallback:
+                fallback_error = "PDF fallback is disabled by configuration settings."
+                logger.info(fallback_error)
+
+            # ============= BOTH FAILED =============
+            raise ValueError(
+                f"Could not extract text from PDF: {filename}. "
+                f"Gdocz SDK error: {gdocz_error}. Fallback error: {fallback_error}"
+            )
 
     # ========================================================================
     # UPFRONT CHECK: TEXT LAYER & FRAGMENTATION
@@ -850,22 +915,46 @@ class PDFExtractor:
                         remaining_failed.append(p_idx)
                         return
                     async with sem:
-                        try:
-                            ocr_txt = await llm_client.vision_ocr(
-                                img_bytes,
-                                tenant_id=tenant_id,
-                                agent_id=agent_id,
-                            )
-                            if ocr_txt and ocr_txt.strip():
-                                page_contents[p_idx] = ocr_txt.strip() + "\n\n"
-                                logger.info(f"Vision OCR extracted {len(ocr_txt)} chars for page {p_idx+1} of {filename}")
-                            else:
+                        with stage_span(
+                            "pdf_vision_ocr_page",
+                            enabled=should_trace_ingestion_chunks(),
+                            metadata={"page_index": p_idx + 1, "image_bytes": len(img_bytes)},
+                            omit_content=True,
+                        ) as page_sp:
+                            try:
+                                ocr_txt = await llm_client.vision_ocr(
+                                    img_bytes,
+                                    tenant_id=tenant_id,
+                                    agent_id=agent_id,
+                                )
+                                if ocr_txt and ocr_txt.strip():
+                                    page_contents[p_idx] = ocr_txt.strip() + "\n\n"
+                                    safe_span_update(page_sp, output={"extracted_chars": len(ocr_txt)})
+                                    logger.info(f"Vision OCR extracted {len(ocr_txt)} chars for page {p_idx+1} of {filename}")
+                                else:
+                                    remaining_failed.append(p_idx)
+                            except Exception as vis_err:
+                                if page_sp is not None:
+                                    page_sp.set_error(vis_err)
+                                logger.warning(f"Vision OCR failed for page {p_idx+1} of {filename}: {vis_err}")
                                 remaining_failed.append(p_idx)
-                        except Exception as vis_err:
-                            logger.warning(f"Vision OCR failed for page {p_idx+1} of {filename}: {vis_err}")
-                            remaining_failed.append(p_idx)
 
-                await asyncio.gather(*(_ocr_one(p) for p in failed_pages))
+                with stage_span(
+                    "pdf_vision_ocr_batch",
+                    input={"page_count": len(failed_pages), "total_pages": total_pages},
+                    metadata={"page_count": len(failed_pages)},
+                    omit_content=True,
+                    aggregate_gateway=True,
+                ) as vis_sp:
+                    await asyncio.gather(*(_ocr_one(p) for p in failed_pages))
+                    safe_span_update(
+                        vis_sp,
+                        output={
+                            "pages_attempted": len(failed_pages),
+                            "pages_succeeded": len(failed_pages) - len(remaining_failed),
+                            "pages_failed": len(remaining_failed),
+                        },
+                    )
             except Exception as ocr_setup_err:
                 logger.warning(f"Vision OCR fallback unavailable for {filename}: {ocr_setup_err}")
                 remaining_failed = list(failed_pages)
@@ -1077,48 +1166,59 @@ class PDFExtractor:
             </untrusted_document_text>
             """
             
-            response = await client.generate(
-                prompt=prompt,
-                system_prompt="You are an extraction system.",
-                temperature=0.0,
-                max_tokens=1000
-            )
-            json_match = re.search(r'\{.*\}', response, re.DOTALL)
-            if not json_match:
-                return {"identifiers": [], "sections": []}
+            with stage_span(
+                "pdf_structured_entity_extraction",
+                input={"char_count": len(text or "")},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as st_sp:
+                response = await client.generate(
+                    prompt=prompt,
+                    system_prompt="You are an extraction system.",
+                    temperature=0.0,
+                    max_tokens=1000
+                )
+                json_match = re.search(r'\{.*\}', response, re.DOTALL)
+                if not json_match:
+                    safe_span_update(st_sp, output={"identifiers": 0, "sections": 0})
+                    return {"identifiers": [], "sections": []}
+                    
+                data = json.loads(json_match.group(0))
                 
-            data = json.loads(json_match.group(0))
-            
-            results = {"identifiers": [], "sections": []}
-            
-            # System extracts exact spans for identifiers to avoid hallucination
-            for ident in data.get("identifiers", []):
-                cand = str(ident.get("candidate_value", ""))
-                raw_type = ident.get("type", "")
-                if cand and raw_type:
-                    # Dynamically accept any entity type returned by the LLM
-                    # Normalize to uppercase with underscores
-                    canonical_type = str(raw_type).strip().upper().replace(' ', '_')
-                    # Find exact span in original text
-                    idx = text.find(cand)
-                    if idx != -1:
-                        results["identifiers"].append({
-                            "type": canonical_type,
-                            "value": text[idx:idx+len(cand)],
-                            "start_offset": idx,
-                            "end_offset": idx+len(cand),
-                            "source_text": text[max(0, idx-20):min(len(text), idx+len(cand)+20)],
-                            "confidence": float(ident.get("confidence", 1.0))
+                results = {"identifiers": [], "sections": []}
+                
+                # System extracts exact spans for identifiers to avoid hallucination
+                for ident in data.get("identifiers", []):
+                    cand = str(ident.get("candidate_value", ""))
+                    raw_type = ident.get("type", "")
+                    if cand and raw_type:
+                        # Dynamically accept any entity type returned by the LLM
+                        # Normalize to uppercase with underscores
+                        canonical_type = str(raw_type).strip().upper().replace(' ', '_')
+                        # Find exact span in original text
+                        idx = text.find(cand)
+                        if idx != -1:
+                            results["identifiers"].append({
+                                "type": canonical_type,
+                                "value": text[idx:idx+len(cand)],
+                                "start_offset": idx,
+                                "end_offset": idx+len(cand),
+                                "source_text": text[max(0, idx-20):min(len(text), idx+len(cand)+20)],
+                                "confidence": float(ident.get("confidence", 1.0))
+                            })
+                
+                for sec in data.get("sections", []):
+                    if isinstance(sec.get("content"), dict):
+                        results["sections"].append({
+                            "name": sec.get("name", ""),
+                            "content": sec.get("content", {})
                         })
-            
-            for sec in data.get("sections", []):
-                if isinstance(sec.get("content"), dict):
-                    results["sections"].append({
-                        "name": sec.get("name", ""),
-                        "content": sec.get("content", {})
-                    })
                 
-            return results
+                safe_span_update(
+                    st_sp,
+                    output={"identifiers": len(results["identifiers"]), "sections": len(results["sections"])},
+                )
+                return results
         except Exception as e:
             logger.error(f"Structured extraction failed: {type(e).__name__}")
             return {"identifiers": [], "sections": []}
@@ -1153,12 +1253,18 @@ class PDFExtractor:
         )
         try:
             max_tokens = PDFExtractor._get_adaptive_max_tokens(segment, 3, 1000, 4096)
-            res = await llm_client.generate(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                temperature=0.0,
-                max_tokens=max_tokens
-            )
+            with stage_span(
+                "pdf_markdown_repair_segment",
+                enabled=should_trace_ingestion_chunks(),
+                metadata={"segment_index": idx + 1, "segment_total": total, "char_count": len(segment)},
+                omit_content=True,
+            ):
+                res = await llm_client.generate(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    temperature=0.0,
+                    max_tokens=max_tokens
+                )
             res = res.strip()
             if res.startswith("```"):
                 res = re.sub(r"^```(?:markdown)?\r?\n", "", res)
@@ -1184,12 +1290,18 @@ class PDFExtractor:
         )
         try:
             max_tokens = PDFExtractor._get_adaptive_max_tokens(segment, 4, 1000, 4096)
-            res = await llm_client.generate(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                temperature=0.0,
-                max_tokens=max_tokens
-            )
+            with stage_span(
+                "pdf_markdown_reconstruct_segment",
+                enabled=should_trace_ingestion_chunks(),
+                metadata={"segment_index": idx + 1, "segment_total": total, "char_count": len(segment)},
+                omit_content=True,
+            ):
+                res = await llm_client.generate(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    temperature=0.0,
+                    max_tokens=max_tokens
+                )
             res = res.strip()
             if res.startswith("```"):
                 res = re.sub(r"^```(?:markdown)?\r?\n", "", res)
@@ -1248,19 +1360,30 @@ class PDFExtractor:
             segments = PDFExtractor._split_into_segments(placeholder_md, max_segment_chars=6000)
             logger.info(f"Split Markdown into {len(segments)} segments.")
             
-            repaired_segments = []
-            batch_size = 5
-            for i in range(0, len(segments), batch_size):
-                batch_segs = segments[i:i+batch_size]
-                batch_tasks = [
-                    PDFExtractor._repair_segment(batch_segs[j], i+j, len(segments), system_prompt)
-                    for j in range(len(batch_segs))
-                ]
-                batch_res = await asyncio.gather(*batch_tasks)
-                repaired_segments.extend(batch_res)
-                
-            repaired_md = "\n\n".join(repaired_segments)
-            repaired_md = repaired_md.strip()
+            with stage_span(
+                "pdf_markdown_repair",
+                input={"segment_count": len(segments), "char_count": len(placeholder_md)},
+                metadata={"segment_count": len(segments)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as repair_sp:
+                repaired_segments = []
+                batch_size = 5
+                for i in range(0, len(segments), batch_size):
+                    batch_segs = segments[i:i+batch_size]
+                    batch_tasks = [
+                        PDFExtractor._repair_segment(batch_segs[j], i+j, len(segments), system_prompt)
+                        for j in range(len(batch_segs))
+                    ]
+                    batch_res = await asyncio.gather(*batch_tasks)
+                    repaired_segments.extend(batch_res)
+                    
+                repaired_md = "\n\n".join(repaired_segments)
+                repaired_md = repaired_md.strip()
+                safe_span_update(
+                    repair_sp,
+                    output={"segment_count": len(segments), "repaired_chars": len(repaired_md)},
+                )
 
             if repaired_md:
                 logger.info(f"LLM Markdown repair success: original length {len(markdown_content)} -> repaired length {len(repaired_md)}")
@@ -1302,19 +1425,30 @@ class PDFExtractor:
             segments = PDFExtractor._split_into_segments(raw_text, max_segment_chars=6000)
             logger.info(f"Split text into {len(segments)} segments.")
             
-            reconstructed_segments = []
-            batch_size = 5
-            for i in range(0, len(segments), batch_size):
-                batch_segs = segments[i:i+batch_size]
-                batch_tasks = [
-                    PDFExtractor._reconstruct_segment(batch_segs[j], i+j, len(segments), system_prompt)
-                    for j in range(len(batch_segs))
-                ]
-                batch_res = await asyncio.gather(*batch_tasks)
-                reconstructed_segments.extend(batch_res)
-                
-            reconstructed_md = "\n\n".join(reconstructed_segments)
-            reconstructed_md = reconstructed_md.strip()
+            with stage_span(
+                "pdf_markdown_reconstruction",
+                input={"segment_count": len(segments), "char_count": len(raw_text)},
+                metadata={"segment_count": len(segments)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as rec_sp:
+                reconstructed_segments = []
+                batch_size = 5
+                for i in range(0, len(segments), batch_size):
+                    batch_segs = segments[i:i+batch_size]
+                    batch_tasks = [
+                        PDFExtractor._reconstruct_segment(batch_segs[j], i+j, len(segments), system_prompt)
+                        for j in range(len(batch_segs))
+                    ]
+                    batch_res = await asyncio.gather(*batch_tasks)
+                    reconstructed_segments.extend(batch_res)
+                    
+                reconstructed_md = "\n\n".join(reconstructed_segments)
+                reconstructed_md = reconstructed_md.strip()
+                safe_span_update(
+                    rec_sp,
+                    output={"segment_count": len(segments), "reconstructed_chars": len(reconstructed_md)},
+                )
 
             if reconstructed_md:
                 logger.info(f"LLM text reconstruction success: original length {len(raw_text)} -> markdown length {len(reconstructed_md)}")
@@ -1376,12 +1510,18 @@ class PDFExtractor:
             llm_client = DeepInfraLLMClient()
             # Set a high token limit since the HTML can be large
             max_tokens = PDFExtractor._get_adaptive_max_tokens(placeholder_html, 3, 2000, 16384)
-            repaired_html = await llm_client.generate(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                temperature=0.0,
-                max_tokens=max_tokens
-            )
+            with stage_span(
+                "pdf_html_repair",
+                input={"char_count": len(placeholder_html)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ):
+                repaired_html = await llm_client.generate(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    temperature=0.0,
+                    max_tokens=max_tokens
+                )
             repaired_html = repaired_html.strip()
             
             # Remove markdown fences if the LLM outputted them despite instructions
@@ -1443,12 +1583,18 @@ class PDFExtractor:
             logger.info("Starting LLM-based text to HTML reconstruction...")
             llm_client = DeepInfraLLMClient()
             max_tokens = PDFExtractor._get_adaptive_max_tokens(raw_text, 4, 2000, 16384)
-            reconstructed_html = await llm_client.generate(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                temperature=0.0,
-                max_tokens=max_tokens
-            )
+            with stage_span(
+                "pdf_html_reconstruction",
+                input={"char_count": len(raw_text)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ):
+                reconstructed_html = await llm_client.generate(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    temperature=0.0,
+                    max_tokens=max_tokens
+                )
             reconstructed_html = reconstructed_html.strip()
             
             # Remove markdown code fences if outputted

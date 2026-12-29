@@ -8,6 +8,7 @@ from .entity_extraction import Entity, EntityExtractor
 from .triplet_extractor import ExtractedTriplet, ExtractedEvent, ExtractedParticipant, ExtractedAttribute, TripletExtractor
 from .pdf_extractor import PDFExtractor
 from .llm.deepinfra_llm import DeepInfraLLMClient
+from .observability import safe_span_update, should_trace_ingestion_chunks, stage_span
 from json_repair import repair_json
 from app.rdf.owl_layer import DEFAULT_SCHEMA_MATRIX as ALLOWED_SCHEMA_MATRIX
 
@@ -201,199 +202,226 @@ class UnifiedExtractor:
         # Calculate adaptive max_tokens for generation
         max_tokens = self._estimate_extraction_max_tokens(chunk_text)
         
-        for attempt in range(2):
-            try:
-                llm_start_time = time.time()
-                response_dict = await self.llm_client.generate_with_usage(
-                    prompt=prompt,
-                    system_prompt=system_prompt,
-                    temperature=0.0,
-                    max_tokens=max_tokens
-                )
-                response = response_dict["content"]
-                prompt_tokens = response_dict["prompt_tokens"]
-                completion_tokens = response_dict["completion_tokens"]
-                
-                json_match = re.search(r'\{.*\}', response, re.DOTALL)
-                if not json_match:
-                    logger.error("No JSON block found in unified extraction response (len=%d)", len(response or ""))
-                    raise ValueError("No JSON block found in response")
-                    
-                raw_json = json_match.group(0)
-                
+        with stage_span(
+            "chunk_unified_extraction",
+            enabled=should_trace_ingestion_chunks(),
+            metadata={"chunk_id": chunk_id, "char_count": len(chunk_text or "")},
+            omit_content=True,
+        ) as chunk_sp:
+            for attempt in range(2):
                 try:
-                    data = json.loads(raw_json)
-                except json.JSONDecodeError:
-                    # Tier 2: Automatic JSON Repair
-                    repair_used = True
-                    repaired_json = fix_busted_json(raw_json)
-                    data = json.loads(repaired_json)
-                
-                # Schema Version Guardrail
-                schema_version = data.get("schema_version")
-                if schema_version != "1.0":
-                    raise ValueError(f"Invalid schema version detected: {schema_version}. Expected 1.0")
-                
-                processing_time_ms = int((time.time() - start_time) * 1000)
-                
-                # Parse Entities
-                for ent in data.get("entities", []):
-                    if ent.get("text") and ent.get("type"):
-                        # Traceability validation: ensure start/end are ints
-                        sc = ent.get("start_char")
-                        ec = ent.get("end_char")
-                        if not isinstance(sc, int): sc = None
-                        if not isinstance(ec, int): ec = None
-                        
-                        result["entities"].append(Entity(
-                            text=str(ent["text"]).strip().lower(),
-                            entity_type=str(ent["type"]).strip().upper(),
-                            confidence=float(ent.get("confidence", 1.0)),
-                            start_char=sc,
-                            end_char=ec
-                        ))
-                        
-                # Parse Triplets
-                def normalize_text(t: str) -> str:
-                    return re.sub(r'\s+', '', t.lower()) if t else ""
+                    llm_start_time = time.time()
+                    response_dict = await self.llm_client.generate_with_usage(
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        temperature=0.0,
+                        max_tokens=max_tokens
+                    )
+                    response = response_dict["content"]
+                    prompt_tokens = response_dict["prompt_tokens"]
+                    completion_tokens = response_dict["completion_tokens"]
                     
-                for tri in data.get("triplets", []):
-                    if tri.get("subject") and tri.get("predicate") and tri.get("object"):
-                        subject_type = str(tri.get("subject_type", "CONCEPT")).strip().upper()
-                        predicate = str(tri["predicate"]).strip().upper().replace(" ", "_")
-                        object_type = str(tri.get("object_type", "CONCEPT")).strip().upper()
+                    json_match = re.search(r'\{.*\}', response, re.DOTALL)
+                    if not json_match:
+                        logger.error("No JSON block found in unified extraction response (len=%d)", len(response or ""))
+                        raise ValueError("No JSON block found in response")
                         
-                        # Schema verification (Gap 2)
-                        if (subject_type, predicate, object_type) not in ALLOWED_SCHEMA_MATRIX:
-                            logger.warning(f"Hallucination caught: Schema violation {(subject_type, predicate, object_type)}")
-                            continue
+                    raw_json = json_match.group(0)
+                    
+                    try:
+                        data = json.loads(raw_json)
+                    except json.JSONDecodeError:
+                        # Tier 2: Automatic JSON Repair
+                        repair_used = True
+                        repaired_json = fix_busted_json(raw_json)
+                        data = json.loads(repaired_json)
+                    
+                    # Schema Version Guardrail
+                    schema_version = data.get("schema_version")
+                    if schema_version != "1.0":
+                        raise ValueError(f"Invalid schema version detected: {schema_version}. Expected 1.0")
+                    
+                    processing_time_ms = int((time.time() - start_time) * 1000)
+                    
+                    # Parse Entities
+                    for ent in data.get("entities", []):
+                        if ent.get("text") and ent.get("type"):
+                            # Traceability validation: ensure start/end are ints
+                            sc = ent.get("start_char")
+                            ec = ent.get("end_char")
+                            if not isinstance(sc, int): sc = None
+                            if not isinstance(ec, int): ec = None
                             
-                        t = ExtractedTriplet(
-                            subject=str(tri["subject"]).strip().lower(),
-                            predicate=predicate,
-                            object=str(tri["object"]).strip().lower(),
-                            subject_type=subject_type,
-                            object_type=object_type,
-                            confidence=float(tri.get("confidence", 1.0)),
-                            evidence=tri.get("evidence")
-                        )
-                        
-                        # Evidence verification (Gap 1)
-                        evidence = tri.get("evidence", "").strip()
-                        if evidence and normalize_text(evidence) in normalize_text(chunk_text):
-                            result["triplets"].append(t)
-                        else:
-                            logger.warning(f"Hallucination caught: Triplet evidence not in source. Triplet: {t}")
-                            
-                # Parse Events
-                for ev in data.get("events", []):
-                    if ev.get("name"):
-                        event_name = str(ev["name"]).strip()
-                        
-                        participants = []
-                        for p in ev.get("participants", []):
-                            participants.append(ExtractedParticipant(
-                                entity=str(p.get("entity", "")).strip().lower(),
-                                role=str(p.get("role", "")).strip().upper(),
-                                entity_type=str(p.get("entity_type", "CONCEPT")).strip().upper()
+                            result["entities"].append(Entity(
+                                text=str(ent["text"]).strip().lower(),
+                                entity_type=str(ent["type"]).strip().upper(),
+                                confidence=float(ent.get("confidence", 1.0)),
+                                start_char=sc,
+                                end_char=ec
                             ))
                             
-                        attributes = []
-                        for a in ev.get("attributes", []):
-                            attributes.append(ExtractedAttribute(
-                                attribute=str(a.get("attribute", "")).strip().upper(),
-                                value=str(a.get("value", "")).strip().lower(),
-                                entity_type=str(a.get("entity_type", "CONCEPT")).strip().upper()
-                            ))
-                            
-                        e = ExtractedEvent(
-                            name=event_name,
-                            event_type=str(ev.get("event_type", "EVENT")).strip().upper(),
-                            participants=participants,
-                            attributes=attributes
-                        )
-                        result["events"].append(e)
+                    # Parse Triplets
+                    def normalize_text(t: str) -> str:
+                        return re.sub(r'\s+', '', t.lower()) if t else ""
                         
-                # Parse Structured Identifiers (Deterministic Validation)
-                for ident in data.get("identifiers", []):
-                    cand = str(ident.get("candidate_value", ""))
-                    raw_type = ident.get("type", "")
-                    source_span = str(ident.get("source_span", cand))
-                    
-                    # Deterministic validator: Reject hallucinated IDs
-                    if cand and raw_type and source_span in chunk_text:
-                        pattern = r"(?<![A-Za-z0-9])" + re.escape(cand) + r"(?![A-Za-z0-9])"
-                        if re.search(pattern, source_span):
-                            canonical_type = str(raw_type).strip().upper().replace(' ', '_')
-                            idx = chunk_text.find(cand)
-                            result["structured"]["identifiers"].append({
-                                "type": canonical_type,
-                                "value": chunk_text[idx:idx+len(cand)],
-                                "start_offset": idx,
-                                "end_offset": idx+len(cand),
-                                "source_text": source_span,
-                                "confidence": float(ident.get("confidence", 1.0))
+                    for tri in data.get("triplets", []):
+                        if tri.get("subject") and tri.get("predicate") and tri.get("object"):
+                            subject_type = str(tri.get("subject_type", "CONCEPT")).strip().upper()
+                            predicate = str(tri["predicate"]).strip().upper().replace(" ", "_")
+                            object_type = str(tri.get("object_type", "CONCEPT")).strip().upper()
+                            
+                            # Schema verification (Gap 2)
+                            if (subject_type, predicate, object_type) not in ALLOWED_SCHEMA_MATRIX:
+                                logger.warning(f"Hallucination caught: Schema violation {(subject_type, predicate, object_type)}")
+                                continue
+                                
+                            t = ExtractedTriplet(
+                                subject=str(tri["subject"]).strip().lower(),
+                                predicate=predicate,
+                                object=str(tri["object"]).strip().lower(),
+                                subject_type=subject_type,
+                                object_type=object_type,
+                                confidence=float(tri.get("confidence", 1.0)),
+                                evidence=tri.get("evidence")
+                            )
+                            
+                            # Evidence verification (Gap 1)
+                            evidence = tri.get("evidence", "").strip()
+                            if evidence and normalize_text(evidence) in normalize_text(chunk_text):
+                                result["triplets"].append(t)
+                            else:
+                                logger.warning(f"Hallucination caught: Triplet evidence not in source. Triplet: {t}")
+                                
+                    # Parse Events
+                    for ev in data.get("events", []):
+                        if ev.get("name"):
+                            event_name = str(ev["name"]).strip()
+                            
+                            participants = []
+                            for p in ev.get("participants", []):
+                                participants.append(ExtractedParticipant(
+                                    entity=str(p.get("entity", "")).strip().lower(),
+                                    role=str(p.get("role", "")).strip().upper(),
+                                    entity_type=str(p.get("entity_type", "CONCEPT")).strip().upper()
+                                ))
+                                
+                            attributes = []
+                            for a in ev.get("attributes", []):
+                                attributes.append(ExtractedAttribute(
+                                    attribute=str(a.get("attribute", "")).strip().upper(),
+                                    value=str(a.get("value", "")).strip().lower(),
+                                    entity_type=str(a.get("entity_type", "CONCEPT")).strip().upper()
+                                ))
+                                
+                            e = ExtractedEvent(
+                                name=event_name,
+                                event_type=str(ev.get("event_type", "EVENT")).strip().upper(),
+                                participants=participants,
+                                attributes=attributes
+                            )
+                            result["events"].append(e)
+                            
+                    # Parse Structured Identifiers (Deterministic Validation)
+                    for ident in data.get("identifiers", []):
+                        cand = str(ident.get("candidate_value", ""))
+                        raw_type = ident.get("type", "")
+                        source_span = str(ident.get("source_span", cand))
+                        
+                        # Deterministic validator: Reject hallucinated IDs
+                        if cand and raw_type and source_span in chunk_text:
+                            pattern = r"(?<![A-Za-z0-9])" + re.escape(cand) + r"(?![A-Za-z0-9])"
+                            if re.search(pattern, source_span):
+                                canonical_type = str(raw_type).strip().upper().replace(' ', '_')
+                                idx = chunk_text.find(cand)
+                                result["structured"]["identifiers"].append({
+                                    "type": canonical_type,
+                                    "value": chunk_text[idx:idx+len(cand)],
+                                    "start_offset": idx,
+                                    "end_offset": idx+len(cand),
+                                    "source_text": source_span,
+                                    "confidence": float(ident.get("confidence", 1.0))
+                                })
+                            else:
+                                logger.warning(f"Hallucination caught: Identifier boundary match failed for {cand}")
+                                
+                    # Parse Structured Sections
+                    for sec in data.get("sections", []):
+                        if isinstance(sec.get("content"), dict):
+                            result["structured"]["sections"].append({
+                                "name": sec.get("name", ""),
+                                "content": sec.get("content", {})
                             })
-                        else:
-                            logger.warning(f"Hallucination caught: Identifier boundary match failed for {cand}")
                             
-                # Parse Structured Sections
-                for sec in data.get("sections", []):
-                    if isinstance(sec.get("content"), dict):
-                        result["structured"]["sections"].append({
-                            "name": sec.get("name", ""),
-                            "content": sec.get("content", {})
-                        })
-                        
-                # Observability Logging
-                logger.info(
-                    f"Unified extraction success: chunk={chunk_id} time={processing_time_ms}ms "
-                    f"entities={len(result['entities'])} triplets={len(result['triplets'])} "
-                    f"identifiers={len(result['structured']['identifiers'])} "
-                    f"repair={str(repair_used).lower()} retry={str(retry_used).lower()} fallback=false"
-                )
-                
-                # Operational Metrics for Monitoring (Datadog/CloudWatch)
-                metrics = {
-                    "event": "ingestion_metrics",
-                    "chunk_id": chunk_id,
-                    "fallback_rate": 0,
-                    "repair_rate": 1 if repair_used else 0,
-                    "retry_rate": 1 if retry_used else 0,
-                    "entity_count_per_chunk": len(result["entities"]),
-                    "triplet_count_per_chunk": len(result["triplets"])
-                }
-                logger.info(f"OPERATIONAL_METRICS: {json.dumps(metrics)}")
-                
-                extraction_duration_ms = int((time.time() - start_time) * 1000)
-                
-                result["_metadata"] = {
-                    "repair_used": repair_used,
-                    "retry_used": retry_used,
-                    "fallback_used": False,
-                    "model_name": data.get("metadata", {}).get("model", "deepseek-v3"),
-                    "schema_version": schema_version,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "extraction_duration_ms": extraction_duration_ms
-                }
-                
-                return result
-                
-            except Exception as e:
-                from app.core.llm.gateway.exceptions import AIGatewayError
-                if isinstance(e, AIGatewayError):
-                    raise
-                logger.warning("Unified extraction failed on attempt %d for chunk %s (%s)", attempt + 1, chunk_id, type(e).__name__)
-                if attempt == 0:
-                    # Tier 3: Retry once
-                    retry_used = True
-                    logger.warning(f"Unified extraction triggering retry for chunk {chunk_id}")
-                    system_prompt += "\nReturn ONLY valid JSON. Previous response was malformed."
-                else:
-                    # Tier 4: Legacy Fallback
-                    logger.warning(f"Unified extraction fallback triggered for chunk {chunk_id}. Rate tracking should monitor this.")
-                    return await self._legacy_fallback(chunk_id, chunk_text, start_time)
+                    # Observability Logging
+                    logger.info(
+                        f"Unified extraction success: chunk={chunk_id} time={processing_time_ms}ms "
+                        f"entities={len(result['entities'])} triplets={len(result['triplets'])} "
+                        f"identifiers={len(result['structured']['identifiers'])} "
+                        f"repair={str(repair_used).lower()} retry={str(retry_used).lower()} fallback=false"
+                    )
+                    
+                    # Operational Metrics for Monitoring (Datadog/CloudWatch)
+                    metrics = {
+                        "event": "ingestion_metrics",
+                        "chunk_id": chunk_id,
+                        "fallback_rate": 0,
+                        "repair_rate": 1 if repair_used else 0,
+                        "retry_rate": 1 if retry_used else 0,
+                        "entity_count_per_chunk": len(result["entities"]),
+                        "triplet_count_per_chunk": len(result["triplets"])
+                    }
+                    logger.info(f"OPERATIONAL_METRICS: {json.dumps(metrics)}")
+                    
+                    extraction_duration_ms = int((time.time() - start_time) * 1000)
+                    
+                    result["_metadata"] = {
+                        "repair_used": repair_used,
+                        "retry_used": retry_used,
+                        "fallback_used": False,
+                        "model_name": data.get("metadata", {}).get("model", "deepseek-v3"),
+                        "schema_version": schema_version,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "extraction_duration_ms": extraction_duration_ms
+                    }
+                    safe_span_update(
+                        chunk_sp,
+                        output={
+                            "entities": len(result["entities"]),
+                            "triplets": len(result["triplets"]),
+                            "identifiers": len(result["structured"]["identifiers"]),
+                        },
+                        metadata={
+                            "repair_used": repair_used,
+                            "retry_used": retry_used,
+                            "fallback_used": False,
+                        },
+                    )
+                    return result
+                    
+                except Exception as e:
+                    from app.core.llm.gateway.exceptions import AIGatewayError
+                    if isinstance(e, AIGatewayError):
+                        raise
+                    logger.warning("Unified extraction failed on attempt %d for chunk %s (%s)", attempt + 1, chunk_id, type(e).__name__)
+                    if attempt == 0:
+                        # Tier 3: Retry once
+                        retry_used = True
+                        logger.warning(f"Unified extraction triggering retry for chunk {chunk_id}")
+                        system_prompt += "\nReturn ONLY valid JSON. Previous response was malformed."
+                    else:
+                        # Tier 4: Legacy Fallback
+                        logger.warning(f"Unified extraction fallback triggered for chunk {chunk_id}. Rate tracking should monitor this.")
+                        fb_res = await self._legacy_fallback(chunk_id, chunk_text, start_time)
+                        safe_span_update(
+                            chunk_sp,
+                            output={
+                                "entities": len(fb_res.get("entities", [])),
+                                "triplets": len(fb_res.get("triplets", [])),
+                            },
+                            metadata={"fallback_used": True, "retry_used": retry_used},
+                        )
+                        return fb_res
                     
     async def _legacy_fallback(self, chunk_id: str, chunk_text: str, start_time: float = None) -> Dict[str, Any]:
         if start_time is None:

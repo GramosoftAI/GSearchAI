@@ -32,6 +32,8 @@ from sqlalchemy import select, update, delete, func, desc, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.observability import extract_traceparent
+from ...observability.langfuse_bridge import dbkb_workflow_trace
 from ..models.knowledge_items import (
     KB2KnowledgeItem,
     KB2EntityValue,
@@ -631,12 +633,23 @@ async def retrieve_knowledge_context(
             pass
 
     builder = ContextPackBuilder(db=db, tenant_id=tenant_id)
-    pack = await builder.build(
-        db_knowledgebase_id=kb_id,
-        question=body.question,
-        reference_date=ref_d,
-        clarification_answers=body.clarification_answers,
-    )
+    with dbkb_workflow_trace(
+        name="database_kb_admin_retrieve",
+        module="database_knowledgebase",
+        entry_point="database_kb_admin_http",
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        request_id=getattr(getattr(request, "state", None), "request_id", None),
+        query=body.question,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"debug": body.debug},
+    ):
+        pack = await builder.build(
+            db_knowledgebase_id=kb_id,
+            question=body.question,
+            reference_date=ref_d,
+            clarification_answers=body.clarification_answers,
+        )
 
     resp = pack.model_dump()
     if not body.debug:
@@ -668,23 +681,36 @@ async def run_pipeline_manual_endpoint(
 
     from ..jobs.pipeline import run_pipeline_for_kb_local
 
-    if run_inline:
-        run_record = await run_pipeline_for_kb_local(
-            kb_id=kb_id,
-            tenant_id=tenant_id,
-            force_recompute=force_recompute,
-        )
-        return run_record.model_dump(mode="json")
-    else:
-        import asyncio
-        asyncio.create_task(
-            run_pipeline_for_kb_local(
+    with dbkb_workflow_trace(
+        name="database_kb_pipeline_trigger",
+        module="database_knowledgebase",
+        entry_point="database_kb_admin_http",
+        tenant_id=tenant_id,
+        user_id=actor,
+        kb_id=kb_id,
+        request_id=getattr(getattr(request, "state", None), "request_id", None),
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={"force_recompute": force_recompute, "run_inline": run_inline},
+    ) as obs:
+        if run_inline:
+            run_record = await run_pipeline_for_kb_local(
                 kb_id=kb_id,
                 tenant_id=tenant_id,
                 force_recompute=force_recompute,
             )
-        )
-        return {"status": "enqueued_locally", "kb_id": str(kb_id), "force_recompute": force_recompute}
+            obs.set_output({"status": str(run_record.status.value), "stages_count": len(run_record.stages)})
+            return run_record.model_dump(mode="json")
+        else:
+            import asyncio
+            asyncio.create_task(
+                run_pipeline_for_kb_local(
+                    kb_id=kb_id,
+                    tenant_id=tenant_id,
+                    force_recompute=force_recompute,
+                )
+            )
+            obs.set_output({"status": "enqueued_locally"})
+            return {"status": "enqueued_locally", "kb_id": str(kb_id), "force_recompute": force_recompute}
 
 
 async def compute_pipeline_status(

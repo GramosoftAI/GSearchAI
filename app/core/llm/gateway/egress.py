@@ -30,7 +30,7 @@ import hmac
 import secrets
 import threading
 import time
-from typing import Any, FrozenSet, Iterator, List, Optional, Tuple, Type
+from typing import Any, Awaitable, Callable, FrozenSet, Iterator, List, Optional, Sequence, Tuple, Type
 import uuid
 
 from pydantic import SecretStr
@@ -47,6 +47,7 @@ from app.modules.privacy_gateway.provenance import (
     _INTERNAL_PROVIDER_ADAPTER_CAPABILITY,
     _InternalProviderOutputReceiptIssuer,
 )
+from app.modules.privacy_gateway.policy.schemas import PolicyRule
 from app.modules.privacy_gateway.schemas import PrivacyRequestContext, SanitizationResult, TrustedOutputReceipt
 from app.modules.privacy_gateway.service import PrivacyGateway
 
@@ -254,6 +255,7 @@ class PrivacyGatewayEgressEnforcer:
         image_authorizer: Optional[ImageTransmissionAuthorizer] = None,
         image_auth_key: Optional[bytes] = None,
         attestation_ttl_seconds: int = 60,
+        policy_loader: Optional[Callable[[PrivacyRequestContext], Awaitable[Sequence[PolicyRule]]]] = None,
     ) -> None:
         if privacy_gateway is None or not isinstance(privacy_gateway, PrivacyGateway):
             raise EgressEnforcementError(
@@ -272,6 +274,7 @@ class PrivacyGatewayEgressEnforcer:
                     privacy_code="external_image_policy_key_missing",
                 )
         self._gateway = privacy_gateway
+        self._policy_loader = policy_loader
         self._image_authorizer = image_authorizer
         self._image_auth_key: Optional[bytes] = bytes(image_auth_key) if image_auth_key is not None else None
         self._attestation_ttl_seconds = attestation_ttl_seconds
@@ -661,6 +664,17 @@ class PrivacyGatewayEgressEnforcer:
                 operation=operation.value,
             )
 
+    async def _resolve_policy_rules(
+        self,
+        ctx: PrivacyRequestContext,
+        db: Optional[Any],
+    ) -> Optional[Sequence[PolicyRule]]:
+        """Load tenant/agent policy rules via `policy_loader` when no DB session was supplied."""
+        if db is not None or self._policy_loader is None:
+            return None
+        loaded = await self._policy_loader(ctx)
+        return tuple(loaded) if loaded is not None else ()
+
     async def _sanitize_single_text(
         self,
         raw_text: str,
@@ -669,6 +683,7 @@ class PrivacyGatewayEgressEnforcer:
         scope: Any,
         db: Optional[Any],
         counters: _SanitizationCounters,
+        policy_rules: Optional[Sequence[PolicyRule]] = None,
     ) -> Tuple[str, Any]:
         if raw_text == "":
             return "", scope
@@ -677,6 +692,7 @@ class PrivacyGatewayEgressEnforcer:
             db=db,
             context=ctx,
             scope=scope,
+            policy_rules=policy_rules,
             allow_ephemeral_only=False,
         )
         counters.add(res)
@@ -693,6 +709,7 @@ class PrivacyGatewayEgressEnforcer:
         scope: Any,
         db: Optional[Any],
         counters: _SanitizationCounters,
+        policy_rules: Optional[Sequence[PolicyRule]] = None,
     ) -> Tuple[Any, Any]:
         if value is None or isinstance(value, (bool, int, float)):
             return value, scope
@@ -704,7 +721,7 @@ class PrivacyGatewayEgressEnforcer:
             if parent_key == "format" and value in _ALLOWED_JSON_SCHEMA_FORMATS:
                 return value, scope
             return await self._sanitize_single_text(
-                value, ctx=ctx, scope=scope, db=db, counters=counters
+                value, ctx=ctx, scope=scope, db=db, counters=counters, policy_rules=policy_rules
             )
         if isinstance(value, Mapping):
             sanitized_map: dict[str, Any] = {}
@@ -722,7 +739,7 @@ class PrivacyGatewayEgressEnforcer:
                     clean_k = raw_k
                 else:
                     clean_k, scope = await self._sanitize_single_text(
-                        raw_k, ctx=ctx, scope=scope, db=db, counters=counters
+                        raw_k, ctx=ctx, scope=scope, db=db, counters=counters, policy_rules=policy_rules
                     )
                 if clean_k in sanitized_map:
                     raise EgressEnforcementError(
@@ -742,6 +759,7 @@ class PrivacyGatewayEgressEnforcer:
                     scope=scope,
                     db=db,
                     counters=counters,
+                    policy_rules=policy_rules,
                 )
                 sanitized_map[clean_k] = clean_v
             return sanitized_map, scope
@@ -757,6 +775,7 @@ class PrivacyGatewayEgressEnforcer:
                     scope=scope,
                     db=db,
                     counters=counters,
+                    policy_rules=policy_rules,
                 )
                 items.append(clean_item)
             return items, scope
@@ -778,6 +797,7 @@ class PrivacyGatewayEgressEnforcer:
         scope: Any,
         db: Optional[Any],
         counters: _SanitizationCounters,
+        policy_rules: Optional[Sequence[PolicyRule]] = None,
     ) -> Tuple[ProviderTargetConfig, Any]:
         opts = target.options
         if opts.task_label is not None and opts.task_label not in ALLOWED_TASK_LABELS:
@@ -795,7 +815,7 @@ class PrivacyGatewayEgressEnforcer:
             sanitized_stop: List[str] = []
             for seq in opts.stop:
                 clean_seq, scope = await self._sanitize_single_text(
-                    seq, ctx=ctx, scope=scope, db=db, counters=counters
+                    seq, ctx=ctx, scope=scope, db=db, counters=counters, policy_rules=policy_rules
                 )
                 sanitized_stop.append(clean_seq)
             clean_stop = tuple(sanitized_stop)
@@ -811,6 +831,7 @@ class PrivacyGatewayEgressEnforcer:
                 scope=scope,
                 db=db,
                 counters=counters,
+                policy_rules=policy_rules,
             )
             clean_schema = freeze_json_value(raw_clean_schema)
 
@@ -989,22 +1010,44 @@ class PrivacyGatewayEgressEnforcer:
         counters = _SanitizationCounters()
         sanitized_messages: List[ChatMessage] = []
         try:
+            policy_rules = await self._resolve_policy_rules(ctx, db)
             sanitized_target, scope = await self._sanitize_target_options(
-                target, ctx=ctx, operation=operation, scope=scope, db=db, counters=counters
+                target,
+                ctx=ctx,
+                operation=operation,
+                scope=scope,
+                db=db,
+                counters=counters,
+                policy_rules=policy_rules,
             )
             for orig in messages:
                 clean_content, scope = await self._sanitize_single_text(
-                    orig.content, ctx=ctx, scope=scope, db=db, counters=counters
+                    orig.content,
+                    ctx=ctx,
+                    scope=scope,
+                    db=db,
+                    counters=counters,
+                    policy_rules=policy_rules,
                 )
                 clean_name: Optional[str] = None
                 if orig.name is not None:
                     clean_name, scope = await self._sanitize_single_text(
-                        orig.name, ctx=ctx, scope=scope, db=db, counters=counters
+                        orig.name,
+                        ctx=ctx,
+                        scope=scope,
+                        db=db,
+                        counters=counters,
+                        policy_rules=policy_rules,
                     )
                 clean_tool_call_id: Optional[str] = None
                 if orig.tool_call_id is not None:
                     clean_tool_call_id, scope = await self._sanitize_single_text(
-                        orig.tool_call_id, ctx=ctx, scope=scope, db=db, counters=counters
+                        orig.tool_call_id,
+                        ctx=ctx,
+                        scope=scope,
+                        db=db,
+                        counters=counters,
+                        policy_rules=policy_rules,
                     )
                 sanitized_messages.append(
                     ChatMessage(
@@ -1210,12 +1253,24 @@ class PrivacyGatewayEgressEnforcer:
         counters = _SanitizationCounters()
         sanitized_texts: List[str] = []
         try:
+            policy_rules = await self._resolve_policy_rules(ctx, db)
             sanitized_target, scope = await self._sanitize_target_options(
-                request.target, ctx=ctx, operation=op, scope=scope, db=db, counters=counters
+                request.target,
+                ctx=ctx,
+                operation=op,
+                scope=scope,
+                db=db,
+                counters=counters,
+                policy_rules=policy_rules,
             )
             for item in request.texts:
                 clean_item, scope = await self._sanitize_single_text(
-                    item, ctx=ctx, scope=scope, db=db, counters=counters
+                    item,
+                    ctx=ctx,
+                    scope=scope,
+                    db=db,
+                    counters=counters,
+                    policy_rules=policy_rules,
                 )
                 sanitized_texts.append(clean_item)
         except Exception as exc:
@@ -1286,15 +1341,32 @@ class PrivacyGatewayEgressEnforcer:
         counters = _SanitizationCounters()
         sanitized_docs: List[str] = []
         try:
+            policy_rules = await self._resolve_policy_rules(ctx, db)
             sanitized_target, scope = await self._sanitize_target_options(
-                request.target, ctx=ctx, operation=op, scope=scope, db=db, counters=counters
+                request.target,
+                ctx=ctx,
+                operation=op,
+                scope=scope,
+                db=db,
+                counters=counters,
+                policy_rules=policy_rules,
             )
             sanitized_query, scope = await self._sanitize_single_text(
-                request.query, ctx=ctx, scope=scope, db=db, counters=counters
+                request.query,
+                ctx=ctx,
+                scope=scope,
+                db=db,
+                counters=counters,
+                policy_rules=policy_rules,
             )
             for doc in request.documents:
                 clean_doc, scope = await self._sanitize_single_text(
-                    doc, ctx=ctx, scope=scope, db=db, counters=counters
+                    doc,
+                    ctx=ctx,
+                    scope=scope,
+                    db=db,
+                    counters=counters,
+                    policy_rules=policy_rules,
                 )
                 sanitized_docs.append(clean_doc)
         except Exception as exc:
@@ -1440,11 +1512,23 @@ class PrivacyGatewayEgressEnforcer:
         scope = self._gateway.new_scope(ctx)
         counters = _SanitizationCounters()
         try:
+            policy_rules = await self._resolve_policy_rules(ctx, db)
             sanitized_target, scope = await self._sanitize_target_options(
-                request.target, ctx=ctx, operation=op, scope=scope, db=db, counters=counters
+                request.target,
+                ctx=ctx,
+                operation=op,
+                scope=scope,
+                db=db,
+                counters=counters,
+                policy_rules=policy_rules,
             )
             sanitized_instruction, scope = await self._sanitize_single_text(
-                request.instruction, ctx=ctx, scope=scope, db=db, counters=counters
+                request.instruction,
+                ctx=ctx,
+                scope=scope,
+                db=db,
+                counters=counters,
+                policy_rules=policy_rules,
             )
         except Exception as exc:
             self._handle_egress_exception(exc, ctx=ctx, target=request.target, operation=op)

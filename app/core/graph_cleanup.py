@@ -19,6 +19,7 @@ from app.core.neo4j import get_neo4j_driver
 from app.core.embeddings import EmbeddingGenerator
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient
 from app.core.neo4j_repository import Neo4jRepository
+from app.core.observability import safe_span_update, should_trace_ingestion_chunks, stage_span, workflow_trace
 
 logger = logging.getLogger(__name__)
 
@@ -1020,6 +1021,20 @@ Return ONLY a pure JSON response in the following format (do not include any com
         """
         Main entry point for deduplicating the graph.
         """
+        async with workflow_trace(
+            name="graph_cleanup",
+            module="graph_cleanup",
+            entry_point="graph_cleanup",
+            tenant_id=self.tenant_id,
+            metadata={"kb_id": str(self.kb_id) if self.kb_id else None},
+            omit_content=True,
+        ) as cleanup_obs:
+            stats = await self._cleanup_graph_impl()
+            cleanup_obs.set_output(output=stats)
+            return stats
+
+    async def _cleanup_graph_impl(self) -> Dict[str, Any]:
+        """Execute graph deduplication steps within an observability workflow trace."""
         logger.info(f"Starting graph cleanup pipeline for tenant {self.tenant_id}...")
 
         # 1. Normalize all entity names
@@ -1061,11 +1076,33 @@ Return ONLY a pure JSON response in the following format (do not include any com
         
         async def sem_verify(node1, node2, conf):
             async with sem:
-                verified, canonical_name = await self.verify_with_llm(node1, node2, conf)
-                return node1, node2, conf, verified, canonical_name
+                with stage_span(
+                    "graph_cleanup_verify_pair",
+                    enabled=should_trace_ingestion_chunks(),
+                    metadata={"confidence": round(float(conf), 2)},
+                    omit_content=True,
+                ):
+                    verified, canonical_name = await self.verify_with_llm(node1, node2, conf)
+                    return node1, node2, conf, verified, canonical_name
 
-        tasks = [sem_verify(n1, n2, score) for n1, n2, score in llm_verifications_to_run]
-        llm_results = await asyncio.gather(*tasks) if tasks else []
+        llm_results = []
+        if llm_verifications_to_run:
+            with stage_span(
+                "graph_cleanup_llm_verification",
+                input={"candidate_pairs": len(llm_verifications_to_run)},
+                metadata={"candidate_pairs": len(llm_verifications_to_run)},
+                omit_content=True,
+                aggregate_gateway=True,
+            ) as ver_sp:
+                tasks = [sem_verify(n1, n2, score) for n1, n2, score in llm_verifications_to_run]
+                llm_results = await asyncio.gather(*tasks)
+                safe_span_update(
+                    ver_sp,
+                    output={
+                        "candidate_pairs": len(llm_verifications_to_run),
+                        "verified_matches": sum(1 for item in llm_results if item[3]),
+                    },
+                )
         
         # Consolidate merges to apply
         merges_to_apply = []

@@ -24,6 +24,13 @@ from typing import List, Dict, Optional, Any
 from datetime import datetime
 
 from app.core.config import get_settings
+from app.core.observability import (
+    TraceCorrelationContext,
+    get_langfuse_config,
+    sanitize_error,
+    start_trace,
+    trace_scope,
+)
 from app.core.triplet_extractor import ExtractedTriplet, TripletGraphWriter, TripletExtractionResult
 
 logger = logging.getLogger(__name__)
@@ -90,7 +97,13 @@ class MemoryConsolidator:
         self, 
         user_message: str, 
         assistant_message: str,
-        session_id: str
+        session_id: str,
+        *,
+        agent_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        parent_correlation: Optional[TraceCorrelationContext] = None,
+        trace_enabled: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Analyze an interaction, extract facts, and save them to the graph.
@@ -104,6 +117,22 @@ class MemoryConsolidator:
             Summary of consolidation: {facts_extracted: int, success: bool}
         """
         logger.info(f" Memory Consolidation: Analyzing interaction for session {session_id[:8]}")
+        cfg = get_langfuse_config()
+        bg_enabled = False if trace_enabled is False else bool(cfg.is_active and cfg.trace_background_jobs)
+        bg_trace = start_trace(
+            name="memory_consolidation_background",
+            module="memory",
+            tenant_id=str(self.tenant_id or "default"),
+            user_id=str(user_id or "system"),
+            agent_id=str(agent_id or "default"),
+            session_id=str(session_id or "default"),
+            request_id=request_id,
+            entry_point="memory.consolidator",
+            tags=["memory", "background", "consolidation"],
+            correlation=parent_correlation,
+            link_as_child=False,
+            enabled_override=bg_enabled,
+        )
         
         # Non-blocking debounce to prevent background tasks competing with immediate user queries
         import asyncio
@@ -113,9 +142,11 @@ class MemoryConsolidator:
         msg_clean = user_message.strip().lower()
         if len(user_message.split()) < 4 or msg_clean in ["hello", "hi", "hey", "thanks", "thank you", "ok", "okay", "bye"]:
             logger.debug(" Consolidation skipped for small talk/greeting.")
+            bg_trace.finish(status="success", metadata={"skipped_small_talk": True, "facts_extracted": 0})
             return {"facts_extracted": 0, "success": True}
         
-        try:
+        with trace_scope(bg_trace):
+          try:
             # 1. Extract facts via fast cloud LLM (8B)
             prompt = MEMORY_CONSOLIDATION_PROMPT.format(
                 user_message=user_message[:1000],
@@ -135,6 +166,7 @@ class MemoryConsolidator:
             
             if not extracted_facts:
                 logger.debug(f" Consolidation: No persistent facts found in interaction.")
+                bg_trace.finish(status="success", metadata={"facts_extracted": 0})
                 return {"facts_extracted": 0, "success": True}
             
             # 2. Convert to TripletExtractionResult (reusing existing schema)
@@ -146,16 +178,19 @@ class MemoryConsolidator:
             
             # 3. Persist to Neo4j
             logger.info(f" Consolidation: Persisting {len(extracted_facts)} facts to Neo4j for tenant {self.tenant_id}")
-            stats = await self.graph_writer.persist_triplets([extraction_result])
+            with bg_trace.span("consolidation_graph_persist", metadata={"facts_count": len(extracted_facts)}):
+                stats = await self.graph_writer.persist_triplets([extraction_result])
             
+            bg_trace.finish(status="success", metadata={"facts_extracted": len(extracted_facts)})
             return {
                 "facts_extracted": len(extracted_facts),
                 "graph_stats": stats,
                 "success": True
             }
             
-        except Exception as e:
+          except Exception as e:
             from app.core.llm.gateway.exceptions import AIGatewayError
+            bg_trace.finish(status="error", error=sanitize_error(e))
             if isinstance(e, AIGatewayError):
                 raise
             logger.error("Memory consolidation failed for session %s (%s)", session_id[:8], type(e).__name__)

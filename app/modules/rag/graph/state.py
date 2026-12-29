@@ -70,6 +70,7 @@ class GraphState(TypedDict):
     source_origin: Optional[str]
     attached_filenames: Optional[List[str]]
     ephemeral_trace: Optional[Any]
+    trace_session: Optional[Any]
     ephemeral_max_page: Optional[int]
 
     # ==========================================

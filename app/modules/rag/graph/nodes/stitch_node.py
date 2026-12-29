@@ -1,5 +1,6 @@
 import logging
 from sqlalchemy.future import select
+from app.modules.rag.graph.nodes._obs import langgraph_node_span
 from app.modules.rag.graph.state import GraphState
 from app.core.config import get_settings
 from app.core.database import get_db_with_tenant
@@ -8,6 +9,20 @@ from app.modules.knowledge_bases.models import DocumentChunk
 logger = logging.getLogger(__name__)
 
 async def stitch_node(state: GraphState) -> GraphState:
+    reranked_chunks = state.get("reranked_chunks", [])
+    with langgraph_node_span(
+        "stitch_node",
+        state,
+        metadata={"input_chunks": len(reranked_chunks)},
+    ) as span:
+        result = await _stitch_node_impl(state)
+        if span is not None and isinstance(result, dict):
+            new_len = len(result.get("reranked_chunks") or [])
+            span.update(metadata={"neighbors_added": max(0, new_len - len(reranked_chunks))})
+        return result
+
+
+async def _stitch_node_impl(state: GraphState) -> GraphState:
     """
     For the highest-confidence reranked chunks, pull in adjacent
     chunk_index neighbors from the same kb_id so a key-value pair 

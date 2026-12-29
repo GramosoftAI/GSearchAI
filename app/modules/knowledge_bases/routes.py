@@ -25,6 +25,14 @@ from . import schemas
 
 from ...core.config import get_settings
 from ...core.database import AsyncSessionLocal
+from ...core.observability import (
+    capture_trace_correlation,
+    extract_traceparent,
+    safe_span_update,
+    sanitize_source_label,
+    stage_span,
+    workflow_trace,
+)
 
 from ...utils.formatters import format_error, format_success
 from app.modules.connectors.google.auth import GMAIL_OAUTH_SCOPES, DRIVE_OAUTH_SCOPES
@@ -615,7 +623,7 @@ async def ingest_document(
 
     try:
 
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
 
 
 
@@ -630,28 +638,38 @@ async def ingest_document(
             raise HTTPException(status_code=400, detail="document_text is required")
 
 
+        corr = extract_traceparent(dict(request.headers))
+        async with workflow_trace(
+            name="kb_ingest_document",
+            module="knowledge_bases",
+            entry_point="http_kb_ingest",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"ingestion-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={"kb_id": kb_id, "source": sanitize_source_label(source), "char_count": len(document_text)},
+            metadata={"kb_id": kb_id},
+            omit_content=True,
+        ) as obs:
+            async with AsyncSessionLocal() as db:
+
+                service = KnowledgeBaseService(db, tenant_id)
+
+                result = await service.ingest_document(kb_id, document_text, source=source)
 
 
 
-        async with AsyncSessionLocal() as db:
+                if not result.get("success"):
 
-            service = KnowledgeBaseService(db, tenant_id)
+                    error_msg = result.get("error", "Unknown error")
 
-            result = await service.ingest_document(kb_id, document_text, source=source)
+                    status_code = result.get("status_code", 400)
 
+                    raise HTTPException(status_code=status_code, detail=error_msg)
 
-
-            if not result.get("success"):
-
-                error_msg = result.get("error", "Unknown error")
-
-                status_code = result.get("status_code", 400)
-
-                raise HTTPException(status_code=status_code, detail=error_msg)
-
-
-
-            return result
+                obs.set_output({"success": True, "chunks_created": (result.get("data") or {}).get("chunks_created", 0)})
+                return result
 
 
 
@@ -703,12 +721,54 @@ async def ingest_file(
 
     try:
 
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
 
         filename = file.filename.lower()
 
         # Read file content
         content = await file.read()
+        corr = extract_traceparent(dict(request.headers))
+        async with workflow_trace(
+            name="kb_ingest_file",
+            module="knowledge_bases",
+            entry_point="http_kb_upload",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"ingestion-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={"kb_id": kb_id, "filename": sanitize_source_label(file.filename), "byte_count": len(content)},
+            metadata={"kb_id": kb_id},
+            omit_content=True,
+        ) as obs:
+            res = await _ingest_file_impl(kb_id, tenant_id, file, filename, content)
+            res_data = res.get("data") if isinstance(res, dict) else {}
+            obs.set_output(
+                {
+                    "success": bool(res.get("success")) if isinstance(res, dict) else True,
+                    "chunks_created": (res_data or {}).get("chunks_created", 0) if isinstance(res_data, dict) else 0,
+                }
+            )
+            return res
+
+    except HTTPException:
+
+        raise
+
+    except Exception as e:
+
+        logger.error(f"Ingest file endpoint error: {e}")
+
+        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+
+
+async def _ingest_file_impl(
+    kb_id: str,
+    tenant_id: str,
+    file: UploadFile,
+    filename: str,
+    content: bytes,
+) -> dict:
         
         # Calculate file hash
         import hashlib
@@ -906,18 +966,6 @@ async def ingest_file(
 
 
 
-    except HTTPException:
-
-        raise
-
-    except Exception as e:
-
-        logger.error(f"Ingest file endpoint error: {e}")
-
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
-
-
-
 
 
 @router.post(
@@ -994,107 +1042,121 @@ async def ingest_url(
 
     try:
 
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
+        corr = extract_traceparent(dict(request.headers))
+        async with workflow_trace(
+            name="kb_ingest_url",
+            module="knowledge_bases",
+            entry_point="http_kb_url",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"ingestion-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={
+                "kb_id": kb_id,
+                "url": sanitize_source_label(ingest_request.url),
+                "crawl_type": ingest_request.crawl_type,
+            },
+            metadata={"kb_id": kb_id, "crawl_type": ingest_request.crawl_type},
+            omit_content=True,
+        ) as obs:
 
+            from .services.scraper_service import ScraperService
 
+            # 1. Scrape content
 
-        from .services.scraper_service import ScraperService
+            documents = await ScraperService.extract_website_content(
 
+                url=ingest_request.url,
 
+                crawl_type=ingest_request.crawl_type,
 
-        # 1. Scrape content
-
-        documents = await ScraperService.extract_website_content(
-
-            url=ingest_request.url,
-
-            crawl_type=ingest_request.crawl_type,
-
-            proxy_mode=ingest_request.proxy_mode
-
-        )
-
-
-
-        if not documents:
-
-            raise HTTPException(
-
-                status_code=400,
-
-                detail="Could not extract any content from the provided URL"
-
-            )
-
-
-
-        async with AsyncSessionLocal() as db:
-
-            service = KnowledgeBaseService(db, tenant_id)
-
-
-
-            total_chunks = 0
-
-            results = []
-
-
-
-            # 2. Ingest each document
-
-            for doc in documents:
-
-                # Prepare document text with source header
-
-                content = doc["content"]
-
-                if len(documents) > 1:
-
-                    content = f"# SOURCE: {doc['source']}\n\n{content}"
-
-
-
-                ingest_result = await service.ingest_document(kb_id, content, source=doc["source"])
-
-
-
-                if ingest_result.get("success"):
-
-                    total_chunks += ingest_result["data"]["chunks_created"]
-
-                    results.append({
-
-                        "source": doc["source"],
-
-                        "chunks": ingest_result["data"]["chunks_created"]
-
-                    })
-
-
-
-            if not results:
-
-                raise HTTPException(status_code=500, detail="Failed to ingest any content")
-
-
-
-            return format_success(
-
-                {
-
-                    "kb_id": kb_id,
-
-                    "total_pages": len(results),
-
-                    "total_chunks_created": total_chunks,
-
-                    "details": results
-
-                },
-
-                meta={"message": f"Successfully ingested {len(results)} pages from {ingest_request.url}"}
+                proxy_mode=ingest_request.proxy_mode
 
             )
+
+
+
+            if not documents:
+
+                raise HTTPException(
+
+                    status_code=400,
+
+                    detail="Could not extract any content from the provided URL"
+
+                )
+
+
+
+            async with AsyncSessionLocal() as db:
+
+                service = KnowledgeBaseService(db, tenant_id)
+
+
+
+                total_chunks = 0
+
+                results = []
+
+
+
+                # 2. Ingest each document
+
+                for doc in documents:
+
+                    # Prepare document text with source header
+
+                    content = doc["content"]
+
+                    if len(documents) > 1:
+
+                        content = f"# SOURCE: {doc['source']}\n\n{content}"
+
+
+
+                    ingest_result = await service.ingest_document(kb_id, content, source=doc["source"])
+
+
+
+                    if ingest_result.get("success"):
+
+                        total_chunks += ingest_result["data"]["chunks_created"]
+
+                        results.append({
+
+                            "source": doc["source"],
+
+                            "chunks": ingest_result["data"]["chunks_created"]
+
+                        })
+
+
+
+                if not results:
+
+                    raise HTTPException(status_code=500, detail="Failed to ingest any content")
+
+                obs.set_output({"total_pages": len(results), "total_chunks_created": total_chunks})
+
+                return format_success(
+
+                    {
+
+                        "kb_id": kb_id,
+
+                        "total_pages": len(results),
+
+                        "total_chunks_created": total_chunks,
+
+                        "details": results
+
+                    },
+
+                    meta={"message": f"Successfully ingested {len(results)} pages from {ingest_request.url}"}
+
+                )
 
 
 
@@ -1608,98 +1670,129 @@ async def sync_google_drive_to_graph(request: Request, kb_id: str, sync_req: Opt
 
     try:
 
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
+        corr = extract_traceparent(dict(request.headers))
+        req_file_ids = sync_req.file_ids if sync_req else None
+        req_folder_ids = sync_req.folder_ids if sync_req else None
 
+        async with workflow_trace(
+            name="kb_sync_google_drive",
+            module="google_drive_connector",
+            entry_point="http_kb_sync_google_drive",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"kb-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={
+                "kb_id": kb_id,
+                "file_count": len(req_file_ids or []),
+                "folder_count": len(req_folder_ids or []),
+            },
+            metadata={"kb_id": kb_id, "connector": "google_drive"},
+            omit_content=True,
+            tags=["connector", "google_drive", "http"],
+        ) as obs:
+            async with AsyncSessionLocal() as db:
 
+                from sqlalchemy import select
 
-        async with AsyncSessionLocal() as db:
+                from .models import DatabaseConnection
 
-            from sqlalchemy import select
+                from datetime import datetime
 
-            from .models import DatabaseConnection
+                import uuid
 
-            from datetime import datetime
+                
 
-            import uuid
+                query = select(DatabaseConnection).where(
 
-            
+                    DatabaseConnection.kb_id == uuid.UUID(kb_id),
 
-            query = select(DatabaseConnection).where(
+                    DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
 
-                DatabaseConnection.kb_id == uuid.UUID(kb_id),
+                    DatabaseConnection.db_type == "google_drive"
 
-                DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
-
-                DatabaseConnection.db_type == "google_drive"
-
-            )
-
-            res = await db.execute(query)
-
-            db_conn = res.scalar_one_or_none()
-
-            if not db_conn:
-
-                raise HTTPException(status_code=404, detail="No registered Google Drive connection found for this KB")
-
-
-
-            connection_params = db_conn.connection_params or {}
-
-            credentials = connection_params.get("credentials") or connection_params
-
-            folder_urls = connection_params.get("folder_urls", [])
-
-
-
-            service = KnowledgeBaseService(db, tenant_id)
-
-            file_ids = sync_req.file_ids if sync_req else None
-            folder_ids = sync_req.folder_ids if sync_req else None
-            user_email = (sync_req.user_email or sync_req.email) if sync_req else (credentials.get("primary_admin_email") or connection_params.get("primary_admin_email"))
-
-            try:
-                from app.worker.queue import get_redis_pool
-                redis_pool = await get_redis_pool()
-                job = await redis_pool.enqueue_job(
-                    "google_drive_sync_job",
-                    kb_id=kb_id,
-                    tenant_id=tenant_id,
-                    credentials=credentials,
-                    folder_urls=folder_urls,
-                    file_ids=file_ids,
-                    folder_ids=folder_ids,
-                    user_email=user_email
-                )
-                db_conn.last_synced_at = datetime.now()
-                await db.commit()
-                return format_success(
-                    {
-                        "job_id": job.job_id,
-                        "kb_id": kb_id,
-                        "status": "queued",
-                        "files_queued": len(file_ids) if file_ids else 0,
-                        "folders_queued": len(folder_ids) if folder_ids else 0,
-                    },
-                    meta={"message": "Google Drive sync queued to Redis background worker successfully"}
-                )
-            except Exception as queue_err:
-                logger.warning(f"Redis queue unavailable ({queue_err}), falling back to inline synchronous sync.")
-                result = await service.sync_google_drive_source(
-                    kb_id=kb_id,
-                    credentials_dict=credentials,
-                    folder_urls=folder_urls,
-                    file_ids=file_ids,
-                    folder_ids=folder_ids,
-                    user_email=user_email
                 )
 
-                if not result.get("success"):
-                    raise HTTPException(status_code=400, detail=result.get("error"))
+                res = await db.execute(query)
 
-                db_conn.last_synced_at = datetime.now()
-                await db.commit()
-                return result
+                db_conn = res.scalar_one_or_none()
+
+                if not db_conn:
+
+                    raise HTTPException(status_code=404, detail="No registered Google Drive connection found for this KB")
+
+
+
+                connection_params = db_conn.connection_params or {}
+
+                credentials = connection_params.get("credentials") or connection_params
+
+                folder_urls = connection_params.get("folder_urls", [])
+
+
+
+                service = KnowledgeBaseService(db, tenant_id)
+
+                file_ids = req_file_ids
+                folder_ids = req_folder_ids
+                user_email = (sync_req.user_email or sync_req.email) if sync_req else (credentials.get("primary_admin_email") or connection_params.get("primary_admin_email"))
+
+                try:
+                    from app.worker.queue import get_redis_pool
+                    redis_pool = await get_redis_pool()
+                    tp_out = obs.get_traceparent()
+                    enqueue_kwargs = {"traceparent": tp_out} if tp_out else {}
+                    job = await redis_pool.enqueue_job(
+                        "google_drive_sync_job",
+                        kb_id=kb_id,
+                        tenant_id=tenant_id,
+                        credentials=credentials,
+                        folder_urls=folder_urls,
+                        file_ids=file_ids,
+                        folder_ids=folder_ids,
+                        user_email=user_email,
+                        **enqueue_kwargs,
+                    )
+                    db_conn.last_synced_at = datetime.now()
+                    await db.commit()
+                    obs.set_output({"kb_id": kb_id, "job_id": str(getattr(job, "job_id", "")), "status": "queued"})
+                    return format_success(
+                        {
+                            "job_id": job.job_id,
+                            "kb_id": kb_id,
+                            "status": "queued",
+                            "files_queued": len(file_ids) if file_ids else 0,
+                            "folders_queued": len(folder_ids) if folder_ids else 0,
+                        },
+                        meta={"message": "Google Drive sync queued to Redis background worker successfully"}
+                    )
+                except Exception as queue_err:
+                    logger.warning(f"Redis queue unavailable ({queue_err}), falling back to inline synchronous sync.")
+                    result = await service.sync_google_drive_source(
+                        kb_id=kb_id,
+                        credentials_dict=credentials,
+                        folder_urls=folder_urls,
+                        file_ids=file_ids,
+                        folder_ids=folder_ids,
+                        user_email=user_email
+                    )
+
+                    if not result.get("success"):
+                        obs.set_error(result.get("error") or "google_drive_sync_failed")
+                        raise HTTPException(status_code=400, detail=result.get("error"))
+
+                    db_conn.last_synced_at = datetime.now()
+                    await db.commit()
+                    data = result.get("data") or {}
+                    obs.set_output({
+                        "success": True,
+                        "files_synced": data.get("files_synced", 0),
+                        "folders_synced": data.get("folders_synced", 0),
+                        "fallback_inline": True,
+                    })
+                    return result
 
     except HTTPException:
 
@@ -1837,47 +1930,75 @@ async def list_sharepoint_files(request: Request, kb_id: str, parent_id: Optiona
 )
 async def sync_sharepoint_to_graph(request: Request, kb_id: str, sync_req: Optional[schemas.SharePointSyncRequest] = None) -> dict:
     try:
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
+        corr = extract_traceparent(dict(request.headers))
+        req_file_ids = sync_req.file_ids if sync_req else None
+        req_folder_ids = sync_req.folder_ids if sync_req else None
 
-        async with AsyncSessionLocal() as db:
-            from sqlalchemy import select
-            from .models import DatabaseConnection
-            from datetime import datetime
-            import uuid
-            
-            query = select(DatabaseConnection).where(
-                DatabaseConnection.kb_id == uuid.UUID(kb_id),
-                DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
-                DatabaseConnection.db_type == "sharepoint"
-            )
-            res = await db.execute(query)
-            db_conn = res.scalar_one_or_none()
-            if not db_conn:
-                raise HTTPException(status_code=404, detail="No registered SharePoint connection found for this KB")
+        async with workflow_trace(
+            name="kb_sync_sharepoint",
+            module="sharepoint_connector",
+            entry_point="http_kb_sync_sharepoint",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"kb-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={
+                "kb_id": kb_id,
+                "file_count": len(req_file_ids or []),
+                "folder_count": len(req_folder_ids or []),
+            },
+            metadata={"kb_id": kb_id, "connector": "sharepoint"},
+            omit_content=True,
+            tags=["connector", "sharepoint", "http"],
+        ) as obs:
+            async with AsyncSessionLocal() as db:
+                from sqlalchemy import select
+                from .models import DatabaseConnection
+                from datetime import datetime
+                import uuid
+                
+                query = select(DatabaseConnection).where(
+                    DatabaseConnection.kb_id == uuid.UUID(kb_id),
+                    DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
+                    DatabaseConnection.db_type == "sharepoint"
+                )
+                res = await db.execute(query)
+                db_conn = res.scalar_one_or_none()
+                if not db_conn:
+                    raise HTTPException(status_code=404, detail="No registered SharePoint connection found for this KB")
 
-            connection_params = db_conn.connection_params
-            credentials = connection_params.get("credentials", {})
-            site_urls = connection_params.get("site_urls", [])
+                connection_params = db_conn.connection_params
+                credentials = connection_params.get("credentials", {})
+                site_urls = connection_params.get("site_urls", [])
 
-            service = KnowledgeBaseService(db, tenant_id)
-            file_ids = sync_req.file_ids if sync_req else None
-            folder_ids = sync_req.folder_ids if sync_req else None
-            result = await service.sync_sharepoint_source(
-                kb_id=kb_id,
-                credentials_dict=credentials,
-                site_urls=site_urls,
-                file_ids=file_ids,
-                folder_ids=folder_ids
-            )
+                service = KnowledgeBaseService(db, tenant_id)
+                file_ids = req_file_ids
+                folder_ids = req_folder_ids
+                result = await service.sync_sharepoint_source(
+                    kb_id=kb_id,
+                    credentials_dict=credentials,
+                    site_urls=site_urls,
+                    file_ids=file_ids,
+                    folder_ids=folder_ids
+                )
 
-            if not result.get("success"):
-                raise HTTPException(status_code=400, detail=result.get("error"))
+                if not result.get("success"):
+                    obs.set_error(result.get("error") or "sharepoint_sync_failed")
+                    raise HTTPException(status_code=400, detail=result.get("error"))
 
-            # Update sync status timestamp
-            db_conn.last_synced_at = datetime.now()
-            await db.commit()
+                # Update sync status timestamp
+                db_conn.last_synced_at = datetime.now()
+                await db.commit()
 
-            return result
+                data = result.get("data") or {}
+                obs.set_output({
+                    "success": True,
+                    "files_synced": data.get("files_synced", 0),
+                    "folders_synced": data.get("folders_synced", 0),
+                })
+                return result
     except HTTPException:
         raise
     except Exception as e:
@@ -2006,75 +2127,108 @@ async def list_onedrive_files(request: Request, kb_id: str, parent_id: Optional[
 )
 async def sync_onedrive_to_graph(request: Request, kb_id: str, sync_req: Optional[schemas.OneDriveSyncRequest] = None) -> dict:
     try:
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
+        corr = extract_traceparent(dict(request.headers))
+        req_file_ids = sync_req.file_ids if sync_req else None
+        req_folder_ids = sync_req.folder_ids if sync_req else None
 
-        async with AsyncSessionLocal() as db:
-            from sqlalchemy import select
-            from .models import DatabaseConnection
-            from datetime import datetime
-            import uuid
+        async with workflow_trace(
+            name="kb_sync_onedrive",
+            module="onedrive_connector",
+            entry_point="http_kb_sync_onedrive",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"kb-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={
+                "kb_id": kb_id,
+                "file_count": len(req_file_ids or []),
+                "folder_count": len(req_folder_ids or []),
+            },
+            metadata={"kb_id": kb_id, "connector": "onedrive"},
+            omit_content=True,
+            tags=["connector", "onedrive", "http"],
+        ) as obs:
+            async with AsyncSessionLocal() as db:
+                from sqlalchemy import select
+                from .models import DatabaseConnection
+                from datetime import datetime
+                import uuid
 
-            query = select(DatabaseConnection).where(
-                DatabaseConnection.kb_id == uuid.UUID(kb_id),
-                DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
-                DatabaseConnection.db_type == "onedrive"
-            )
-            res = await db.execute(query)
-            db_conn = res.scalar_one_or_none()
-            if not db_conn:
-                raise HTTPException(status_code=404, detail="No registered OneDrive connection found for this KB")
-
-            connection_params = db_conn.connection_params
-            credentials = connection_params.get("credentials", {})
-            if not credentials:
-                credentials = {
-                    "access_token": connection_params.get("access_token"),
-                    "refresh_token": connection_params.get("refresh_token")
-                }
-
-            service = KnowledgeBaseService(db, tenant_id)
-            file_ids = sync_req.file_ids if sync_req else None
-            folder_ids = sync_req.folder_ids if sync_req else None
-
-            try:
-                from app.worker.queue import get_redis_pool
-                redis_pool = await get_redis_pool()
-                job = await redis_pool.enqueue_job(
-                    "onedrive_sync_job",
-                    kb_id=kb_id,
-                    tenant_id=tenant_id,
-                    credentials=credentials,
-                    file_ids=file_ids,
-                    folder_ids=folder_ids,
+                query = select(DatabaseConnection).where(
+                    DatabaseConnection.kb_id == uuid.UUID(kb_id),
+                    DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
+                    DatabaseConnection.db_type == "onedrive"
                 )
-                db_conn.last_synced_at = datetime.now()
-                await db.commit()
-                return format_success(
-                    {
-                        "job_id": job.job_id,
-                        "kb_id": kb_id,
-                        "status": "queued",
-                        "files_queued": len(file_ids) if file_ids else 0,
-                        "folders_queued": len(folder_ids) if folder_ids else 0,
-                    },
-                    meta={"message": "OneDrive sync queued to Redis background worker successfully"}
-                )
-            except Exception as queue_err:
-                logger.warning(f"Redis queue unavailable ({queue_err}), running inline sync for OneDrive.")
-                result = await service.sync_onedrive_source(
-                    kb_id=kb_id,
-                    credentials_dict=credentials,
-                    file_ids=file_ids,
-                    folder_ids=folder_ids
-                )
+                res = await db.execute(query)
+                db_conn = res.scalar_one_or_none()
+                if not db_conn:
+                    raise HTTPException(status_code=404, detail="No registered OneDrive connection found for this KB")
 
-                if not result.get("success"):
-                    raise HTTPException(status_code=400, detail=result.get("error"))
+                connection_params = db_conn.connection_params
+                credentials = connection_params.get("credentials", {})
+                if not credentials:
+                    credentials = {
+                        "access_token": connection_params.get("access_token"),
+                        "refresh_token": connection_params.get("refresh_token")
+                    }
 
-                db_conn.last_synced_at = datetime.now()
-                await db.commit()
+                service = KnowledgeBaseService(db, tenant_id)
+                file_ids = req_file_ids
+                folder_ids = req_folder_ids
 
-                return result
+                try:
+                    from app.worker.queue import get_redis_pool
+                    redis_pool = await get_redis_pool()
+                    tp_out = obs.get_traceparent()
+                    enqueue_kwargs = {"traceparent": tp_out} if tp_out else {}
+                    job = await redis_pool.enqueue_job(
+                        "onedrive_sync_job",
+                        kb_id=kb_id,
+                        tenant_id=tenant_id,
+                        credentials=credentials,
+                        file_ids=file_ids,
+                        folder_ids=folder_ids,
+                        **enqueue_kwargs,
+                    )
+                    db_conn.last_synced_at = datetime.now()
+                    await db.commit()
+                    obs.set_output({"kb_id": kb_id, "job_id": str(getattr(job, "job_id", "")), "status": "queued"})
+                    return format_success(
+                        {
+                            "job_id": job.job_id,
+                            "kb_id": kb_id,
+                            "status": "queued",
+                            "files_queued": len(file_ids) if file_ids else 0,
+                            "folders_queued": len(folder_ids) if folder_ids else 0,
+                        },
+                        meta={"message": "OneDrive sync queued to Redis background worker successfully"}
+                    )
+                except Exception as queue_err:
+                    logger.warning(f"Redis queue unavailable ({queue_err}), running inline sync for OneDrive.")
+                    result = await service.sync_onedrive_source(
+                        kb_id=kb_id,
+                        credentials_dict=credentials,
+                        file_ids=file_ids,
+                        folder_ids=folder_ids
+                    )
+
+                    if not result.get("success"):
+                        obs.set_error(result.get("error") or "onedrive_sync_failed")
+                        raise HTTPException(status_code=400, detail=result.get("error"))
+
+                    db_conn.last_synced_at = datetime.now()
+                    await db.commit()
+
+                    data = result.get("data") or {}
+                    obs.set_output({
+                        "success": True,
+                        "files_synced": data.get("files_synced", 0),
+                        "folders_synced": data.get("folders_synced", 0),
+                        "fallback_inline": True,
+                    })
+                    return result
     except HTTPException:
         raise
     except Exception as e:
@@ -2148,37 +2302,54 @@ async def register_gmail(
 )
 async def sync_gmail_to_graph(request: Request, kb_id: str, sync_req: schemas.GmailSyncRequest) -> dict:
     try:
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
         if sync_req.email and not sync_req.user_email:
             sync_req.user_email = sync_req.email
-        async with AsyncSessionLocal() as db:
-            from sqlalchemy import select
-            from .models import DatabaseConnection
-            from datetime import datetime
-            import uuid
-            
-            query = select(DatabaseConnection).where(
-                DatabaseConnection.kb_id == uuid.UUID(kb_id),
-                DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
-                DatabaseConnection.db_type == "gmail"
-            )
-            res = await db.execute(query)
-            db_conn = res.scalar_one_or_none()
-            if not db_conn:
-                raise HTTPException(status_code=404, detail="No registered Gmail connection found for this KB")
+        corr = extract_traceparent(dict(request.headers))
+        async with workflow_trace(
+            name="kb_sync_gmail",
+            module="gmail_connector",
+            entry_point="http_kb_sync_gmail",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"kb-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={"kb_id": kb_id, "folder_count": len(sync_req.folder_ids or [])},
+            metadata={"kb_id": kb_id, "connector": "gmail"},
+            omit_content=True,
+            tags=["connector", "gmail", "http"],
+        ) as obs:
+            async with AsyncSessionLocal() as db:
+                from sqlalchemy import select
+                from .models import DatabaseConnection
+                from datetime import datetime
+                import uuid
+                
+                query = select(DatabaseConnection).where(
+                    DatabaseConnection.kb_id == uuid.UUID(kb_id),
+                    DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
+                    DatabaseConnection.db_type == "gmail"
+                )
+                res = await db.execute(query)
+                db_conn = res.scalar_one_or_none()
+                if not db_conn:
+                    raise HTTPException(status_code=404, detail="No registered Gmail connection found for this KB")
 
-            service = KnowledgeBaseService(db, tenant_id)
-            result = await service.sync_gmail_source(
-                kb_id=kb_id,
-                sync_req=sync_req.model_dump()
-            )
+                service = KnowledgeBaseService(db, tenant_id)
+                result = await service.sync_gmail_source(
+                    kb_id=kb_id,
+                    sync_req=sync_req.model_dump()
+                )
 
-            if not result.get("success"):
-                raise HTTPException(status_code=400, detail=result.get("error"))
+                if not result.get("success"):
+                    obs.set_error(result.get("error") or "gmail_sync_failed")
+                    raise HTTPException(status_code=400, detail=result.get("error"))
 
-            db_conn.last_synced_at = datetime.now()
-            await db.commit()
-            return result
+                db_conn.last_synced_at = datetime.now()
+                await db.commit()
+                obs.set_output({"success": True, "kb_id": kb_id, "status": "queued"})
+                return result
     except HTTPException:
         raise
     except Exception as e:
@@ -2251,7 +2422,7 @@ async def register_outlook(
 )
 async def sync_outlook_to_graph(request: Request, kb_id: str, sync_req: schemas.OutlookSyncRequest) -> dict:
     try:
-        tenant_id, _ = get_tenant_and_user(request)
+        tenant_id, user_id = get_tenant_and_user(request)
         actual_email = sync_req.user_email or sync_req.email
         if not actual_email:
             raise HTTPException(status_code=400, detail="user_email or email is required for Outlook sync")
@@ -2259,34 +2430,52 @@ async def sync_outlook_to_graph(request: Request, kb_id: str, sync_req: schemas.
         if sync_req.folder_ids and not sync_req.folder_id:
             sync_req.folder_id = sync_req.folder_ids[0]
 
-        async with AsyncSessionLocal() as db:
-            from sqlalchemy import select
-            from .models import DatabaseConnection
-            from datetime import datetime
-            import uuid
-            
-            query = select(DatabaseConnection).where(
-                DatabaseConnection.kb_id == uuid.UUID(kb_id),
-                DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
-                DatabaseConnection.db_type == "outlook"
-            )
-            res = await db.execute(query)
-            db_conn = res.scalar_one_or_none()
-            if not db_conn:
-                raise HTTPException(status_code=404, detail="No registered Outlook connection found for this KB")
+        corr = extract_traceparent(dict(request.headers))
+        async with workflow_trace(
+            name="kb_sync_outlook",
+            module="outlook_connector",
+            entry_point="http_kb_sync_outlook",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"kb-{kb_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={"kb_id": kb_id, "folder_count": len(sync_req.folder_ids or ([sync_req.folder_id] if sync_req.folder_id else []))},
+            metadata={"kb_id": kb_id, "connector": "outlook"},
+            omit_content=True,
+            tags=["connector", "outlook", "http"],
+        ) as obs:
+            async with AsyncSessionLocal() as db:
+                from sqlalchemy import select
+                from .models import DatabaseConnection
+                from datetime import datetime
+                import uuid
+                
+                query = select(DatabaseConnection).where(
+                    DatabaseConnection.kb_id == uuid.UUID(kb_id),
+                    DatabaseConnection.tenant_id == uuid.UUID(tenant_id),
+                    DatabaseConnection.db_type == "outlook"
+                )
+                res = await db.execute(query)
+                db_conn = res.scalar_one_or_none()
+                if not db_conn:
+                    raise HTTPException(status_code=404, detail="No registered Outlook connection found for this KB")
 
-            service = KnowledgeBaseService(db, tenant_id)
-            result = await service.sync_outlook_source(
-                kb_id=kb_id,
-                sync_req=sync_req.model_dump()
-            )
+                service = KnowledgeBaseService(db, tenant_id)
+                result = await service.sync_outlook_source(
+                    kb_id=kb_id,
+                    sync_req=sync_req.model_dump()
+                )
 
-            if not result.get("success"):
-                raise HTTPException(status_code=400, detail=result.get("error"))
+                if not result.get("success"):
+                    obs.set_error(result.get("error") or "outlook_sync_failed")
+                    raise HTTPException(status_code=400, detail=result.get("error"))
 
-            db_conn.last_synced_at = datetime.now()
-            await db.commit()
-            return result
+                db_conn.last_synced_at = datetime.now()
+                await db.commit()
+                data = result.get("data") or {}
+                obs.set_output({"success": True, "messages_synced": data.get("messages_synced", 0)})
+                return result
     except HTTPException:
         raise
     except Exception as e:
@@ -2849,17 +3038,38 @@ async def trigger_graph_cleanup(request: Request, kb_id: str = None):
     Because this was removed from the synchronous ingestion path, this should be 
     called periodically via cron or manually by an admin to keep the graph deduplicated.
     """
-    tenant_id, _ = get_tenant_and_user(request)
+    tenant_id, user_id = get_tenant_and_user(request)
     
     from app.core.graph_cleanup import GraphCleanupService
     
+    parent_corr = extract_traceparent(dict(request.headers))
+    if not (parent_corr.trace_id or parent_corr.traceparent):
+        parent_corr = capture_trace_correlation(
+            request_id=request.headers.get("X-Request-ID"),
+            source_module="knowledge_bases",
+        )
+
     # Run in background to not block the request
     async def run_cleanup():
-        try:
-            cleanup_service = GraphCleanupService(tenant_id=tenant_id, kb_id=kb_id)
-            await cleanup_service.cleanup_graph()
-        except Exception as e:
-            logger.error(f"[Admin] Graph cleanup failed for tenant {tenant_id}: {e}", exc_info=True)
+        async with workflow_trace(
+            name="kb_admin_graph_cleanup",
+            module="graph_cleanup",
+            entry_point="background_task",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            correlation=parent_corr,
+            link_as_child=False,
+            is_background_job=True,
+            detach_from_parent=True,
+            flush_on_exit=True,
+            metadata={"kb_id": kb_id},
+            omit_content=True,
+        ):
+            try:
+                cleanup_service = GraphCleanupService(tenant_id=tenant_id, kb_id=kb_id)
+                await cleanup_service.cleanup_graph()
+            except Exception as e:
+                logger.error(f"[Admin] Graph cleanup failed for tenant {tenant_id}: {e}", exc_info=True)
 
     import asyncio
     asyncio.create_task(run_cleanup())
@@ -2942,12 +3152,34 @@ async def create_website_monitor(
         await db.commit()
         await db.refresh(monitor)
 
+        parent_corr = extract_traceparent(dict(request.headers))
+        if not (parent_corr.trace_id or parent_corr.traceparent):
+            parent_corr = capture_trace_correlation(
+                request_id=request.headers.get("X-Request-ID"),
+                source_module="knowledge_bases",
+            )
+
         # Trigger initial snapshot run in background to establish baseline
         async def initial_sync():
-            async with AsyncSessionLocal() as bg_db:
-                bg_m = await bg_db.get(WebsiteMonitor, monitor.id)
-                if bg_m:
-                    await SitemapMonitorService.check_and_sync(bg_db, bg_m)
+            async with workflow_trace(
+                name="website_monitor_initial_sync",
+                module="knowledge_bases",
+                entry_point="background_task",
+                tenant_id=str(tenant_id),
+                user_id=str(user_id) if user_id is not None else "system",
+                session_id=f"monitor-{monitor.id}",
+                correlation=parent_corr,
+                link_as_child=False,
+                is_background_job=True,
+                detach_from_parent=True,
+                flush_on_exit=True,
+                metadata={"monitor_id": str(monitor.id)},
+                omit_content=True,
+            ):
+                async with AsyncSessionLocal() as bg_db:
+                    bg_m = await bg_db.get(WebsiteMonitor, monitor.id)
+                    if bg_m:
+                        await SitemapMonitorService.check_and_sync(bg_db, bg_m)
 
         asyncio.create_task(initial_sync())
 
@@ -3021,11 +3253,25 @@ async def sync_website_monitor_now(
         if not monitor or monitor.tenant_id != tenant_id:
             raise HTTPException(status_code=404, detail="Website monitor not found")
 
-        sync_result = await SitemapMonitorService.check_and_sync(
-            db=db,
-            monitor=monitor,
-            user_name=user_name
-        )
+        corr = extract_traceparent(dict(request.headers))
+        async with workflow_trace(
+            name="website_monitor_sync_now",
+            module="knowledge_bases",
+            entry_point="http_kb_monitor",
+            tenant_id=str(tenant_id),
+            user_id=str(user_id) if user_id is not None else "system",
+            session_id=f"monitor-{monitor_id}",
+            request_id=request.headers.get("X-Request-ID"),
+            correlation=corr,
+            input={"monitor_id": str(monitor_id)},
+            omit_content=True,
+        ) as obs:
+            sync_result = await SitemapMonitorService.check_and_sync(
+                db=db,
+                monitor=monitor,
+                user_name=user_name
+            )
+            obs.set_output({"status": sync_result.get("status"), "chunks_created": sync_result.get("chunks_created", 0)})
 
         return format_success(
             sync_result,

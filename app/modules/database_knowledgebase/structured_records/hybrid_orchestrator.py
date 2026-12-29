@@ -23,6 +23,11 @@ from app.core.config import get_settings
 from app.core.llm.gateway import GatewayOpenAICompatClient
 from app.modules.database_knowledgebase.models.database_knowledgebase import DatabaseKnowledgebase
 from app.modules.database_knowledgebase.models.duckdb_table import DBDuckDBTable
+from app.modules.database_knowledgebase.observability.langfuse_bridge import (
+    dbkb_stage_span,
+    dbkb_workflow_trace,
+    safe_stage_update,
+)
 from app.modules.database_knowledgebase.security.boundary import wrap_untrusted_metadata
 from .phase0_engine import (
     ExtractedEntities,
@@ -246,6 +251,41 @@ class SourceRouter:
                 operations=["RETRIEVE_COMPANY_PROCEDURE"] if has_doc_kbs else [],
                 confidence=1.0,
             )
+
+        with dbkb_stage_span(
+            "hybrid_source_routing",
+            metadata={"has_doc_kbs": has_doc_kbs, "has_db_kbs": has_db_kbs, "use_llm": use_llm},
+        ) as route_span:
+            base_plan = await self._route_with_db_kbs(
+                resolved_q=resolved_q,
+                has_doc_kbs=has_doc_kbs,
+                has_db_kbs=has_db_kbs,
+                doc_summary=doc_summary,
+                db_summary=db_summary,
+                use_llm=use_llm,
+            )
+            safe_stage_update(
+                route_span,
+                output={
+                    "intent": base_plan.intent,
+                    "sources": list(base_plan.sources),
+                    "confidence": base_plan.confidence,
+                    "safety_override_applied": base_plan.safety_override_applied,
+                    "operations": list(base_plan.operations),
+                },
+            )
+            return base_plan
+
+    async def _route_with_db_kbs(
+        self,
+        *,
+        resolved_q: str,
+        has_doc_kbs: bool,
+        has_db_kbs: bool,
+        doc_summary: str,
+        db_summary: str,
+        use_llm: bool,
+    ) -> RoutingPlan:
 
         # Base deterministic plan (reuses Phase 0 rules + analytical SQL detection)
         base_plan = Phase0SourceRouter.route(
@@ -497,6 +537,47 @@ class UnifiedHybridExecutionService:
         chat_history: Optional[Any] = None,
         use_llm: bool = False,
     ) -> RoutingPlan:
+        with dbkb_workflow_trace(
+            name="hybrid_plan_query",
+            module="database_knowledgebase",
+            entry_point="hybrid_orchestrator",
+            tenant_id=self.tenant_id,
+            agent_id=str(agent_id),
+            session_id=f"agent-{agent_id}",
+            query=query,
+            metadata={"has_doc_kbs": has_doc_kbs, "use_llm": use_llm},
+        ) as obs:
+            plan = await self._plan_query_impl(
+                query=query,
+                agent_id=agent_id,
+                has_doc_kbs=has_doc_kbs,
+                has_db_kbs=has_db_kbs,
+                doc_kbs=doc_kbs,
+                chat_history=chat_history,
+                use_llm=use_llm,
+            )
+            obs.set_output(
+                {
+                    "intent": plan.intent,
+                    "sources": list(plan.sources),
+                    "confidence": plan.confidence,
+                    "safety_override_applied": plan.safety_override_applied,
+                    "operations": list(plan.operations),
+                }
+            )
+            return plan
+
+    async def _plan_query_impl(
+        self,
+        *,
+        query: str,
+        agent_id: str | uuid.UUID,
+        has_doc_kbs: bool,
+        has_db_kbs: Optional[bool] = None,
+        doc_kbs: Optional[Sequence[Any]] = None,
+        chat_history: Optional[Any] = None,
+        use_llm: bool = False,
+    ) -> RoutingPlan:
         if has_db_kbs is None:
             has_db_kbs = await self.has_structured_sources(agent_id)
         doc_summary, db_summary = ("", "")
@@ -526,13 +607,20 @@ class UnifiedHybridExecutionService:
             and not Phase0SourceRouter._POLICY_RE.search(plan.resolved_query)
         ):
             try:
-                probe_res = await self.structured_service.retrieve(
-                    query=plan.resolved_query,
-                    agent_id=agent_id,
-                    operations=["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"],
-                    ticket_ids=plan.entities.ticket_ids,
-                    top_k=3,
-                )
+                with dbkb_stage_span("hybrid_live_pg_probe", metadata={"agent_id": str(agent_id)}) as probe_span:
+                    probe_res = await self.structured_service.retrieve(
+                        query=plan.resolved_query,
+                        agent_id=agent_id,
+                        operations=["SEARCH_SIMILAR_TICKETS", "CHECK_RESOLUTION"],
+                        ticket_ids=plan.entities.ticket_ids,
+                        top_k=3,
+                    )
+                    safe_stage_update(
+                        probe_span,
+                        output={
+                            "ticket_evidence_count": len(probe_res.ticket_evidence) if probe_res else 0,
+                        },
+                    )
                 if probe_res and probe_res.ticket_evidence:
                     if "STRUCTURED_DB" not in plan.sources:
                         plan.sources.append("STRUCTURED_DB")
@@ -557,14 +645,36 @@ class UnifiedHybridExecutionService:
     ) -> Optional[StructuredEvidenceResult]:
         if "STRUCTURED_DB" not in plan.sources:
             return None
-        result = await self.structured_service.retrieve(
-            query=plan.resolved_query,
-            agent_id=agent_id,
+        with dbkb_workflow_trace(
+            name="hybrid_structured_retrieval",
+            module="database_knowledgebase",
+            entry_point="hybrid_orchestrator",
+            tenant_id=self.tenant_id,
             user_id=user_id,
-            operations=plan.operations,
-            ticket_ids=plan.entities.ticket_ids,
-            top_k=top_k,
-        )
+            agent_id=str(agent_id),
+            session_id=f"agent-{agent_id}",
+            query=plan.resolved_query,
+            metadata={"intent": plan.intent, "operations": list(plan.operations), "top_k": top_k},
+        ) as obs:
+            result = await self.structured_service.retrieve(
+                query=plan.resolved_query,
+                agent_id=agent_id,
+                user_id=user_id,
+                operations=plan.operations,
+                ticket_ids=plan.entities.ticket_ids,
+                top_k=top_k,
+            )
+            obs.set_output(
+                {
+                    "ticket_evidence_count": len(result.ticket_evidence) if result else 0,
+                    "citations_count": len(result.source_citations) if result else 0,
+                    "analytical_sql_executed": bool(
+                        result and result.analytical_sql and result.analytical_sql.executed
+                    ),
+                    "freshness_warnings_count": len(result.freshness_warnings) if result else 0,
+                }
+            )
+            return result
 
         # DuckDB backend querying disabled (live PostgreSQL direct query is used instead).
         # duck_tables = await AgentSourceInventory.list_agent_duckdb_tables(self.db, self.tenant_id, agent_id)

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import httpx
@@ -7,6 +8,15 @@ import uuid
 from typing import Awaitable, Callable, Optional
 from uuid import UUID
 from fastapi import WebSocket, WebSocketDisconnect
+from app.core.observability import (
+    detect_inline_llm_error,
+    get_langfuse_config,
+    sanitize_error,
+    sanitize_text_for_trace,
+    start_trace,
+    summarize_sources,
+    trace_scope,
+)
 from .schemas import UnifiedChatRequest
 from .events import LoopEvent
 from .adapters import ChannelAdapter
@@ -265,8 +275,11 @@ async def run_unified_rag_websocket_loop(
                 purpose="rag_websocket_turn",
             )
 
+            obs_cfg = get_langfuse_config()
+            embed_trace_active = bool(obs_cfg.is_active and obs_cfg.trace_embed) if channel == "embed" else False
+            obs_enabled = embed_trace_active if channel == "embed" else obs_cfg.is_active
+
             if has_ephemeral_pdfs:
-                is_dashboard_obs = channel != "embed"
                 ephem_res = await ConversationPDFAdapter.retrieve_evidence(
                     query=original_query,
                     tenant_id=tenant_id,
@@ -274,8 +287,8 @@ async def run_unified_rag_websocket_loop(
                     session_id=active_session_id,
                     ephemeral_doc_ids=req_ephem_ids or None,
                     agent_id=agent_id,
-                    enable_observability=is_dashboard_obs,
-                    keep_trace_open=is_dashboard_obs,
+                    enable_observability=obs_enabled,
+                    keep_trace_open=obs_enabled,
                     conversation_id=active_session_id,
                     request_id=turn_request_id,
                 )
@@ -291,6 +304,42 @@ async def run_unified_rag_websocket_loop(
                     ephemeral_strong_match = ephem_res.has_strong_match
                     ephemeral_max_page = ephem_res.max_page
                     ephemeral_trace_session = ephem_res.trace_session
+
+            turn_trace_session = ephemeral_trace_session
+            if turn_trace_session is None:
+                if channel == "embed":
+                    raw_embed_id = str(attachment_user_id or active_session_id or user_id or "anon")
+                    anon_digest = hashlib.sha256(f"{tenant_id}:{raw_embed_id}".encode("utf-8")).hexdigest()[:20]
+                    trace_user_id = f"embed:{anon_digest}"
+                    trace_name = "embed_websocket_turn"
+                    trace_module = "embed"
+                    trace_tags = ["embed", "websocket", "public_widget"]
+                    trace_enabled_override: Optional[bool] = embed_trace_active
+                else:
+                    trace_user_id = str(user_id)
+                    trace_name = "rag_websocket_turn"
+                    trace_module = "rag"
+                    trace_tags = ["rag", "websocket", channel]
+                    trace_enabled_override = None
+
+                turn_trace_session = start_trace(
+                    name=trace_name,
+                    module=trace_module,
+                    tenant_id=str(tenant_id),
+                    user_id=trace_user_id,
+                    agent_id=str(agent_id),
+                    session_id=str(active_session_id or "default"),
+                    request_id=turn_request_id,
+                    input=original_query,
+                    entry_point=f"ws:{turn_source_module}",
+                    tags=trace_tags,
+                    enabled_override=trace_enabled_override,
+                    metadata={
+                        "kb_count": len(kb_ids or []),
+                        "has_history": bool(chat_history_str),
+                        "channel": channel,
+                    },
+                )
 
             try:
                 if not has_error:
@@ -320,6 +369,7 @@ async def run_unified_rag_websocket_loop(
                         "ephemeral_doc_items": ephemeral_doc_items,
                         "ephemeral_strong_match": ephemeral_strong_match,
                         "just_attached_ephemeral": req_just_attached,
+                        "trace_session": turn_trace_session,
                     }
                     if ephemeral_trace_session is not None:
                         initial_state["ephemeral_trace"] = ephemeral_trace_session
@@ -333,7 +383,7 @@ async def run_unified_rag_websocket_loop(
                         initial_state["target_kb_id"] = effective_target_kb
                         
                     graph = build_rag_graph().compile()
-                    with privacy_request_context(turn_privacy_ctx):
+                    with trace_scope(turn_trace_session), privacy_request_context(turn_privacy_ctx):
                         graph_task = asyncio.create_task(graph.ainvoke(initial_state))
                     
                     # Watchdog: ensure sentinel None is queued if graph_task dies prematurely
@@ -395,8 +445,8 @@ async def run_unified_rag_websocket_loop(
                     except Exception as e:
                         ws_stream_guard.abort()
                         has_error = True
-                        if ephemeral_trace_session is not None:
-                            ephemeral_trace_session.record_stage_error("graph_execution", e)
+                        if turn_trace_session is not None:
+                            turn_trace_session.record_stage_error("graph_execution", e)
                         logger.error(f"[LANGGRAPH] Execution failed: {e}", exc_info=True)
                         await adapter.send_error(websocket, str(e))
                         final_state = {}
@@ -441,22 +491,16 @@ async def run_unified_rag_websocket_loop(
 
                     full_response = "".join(response_buffer)
             finally:
-                if ephemeral_trace_session is not None and not ephemeral_trace_session.closed:
+                if turn_trace_session is not None and not turn_trace_session.closed:
                     try:
-                        from app.modules.instant_pdf.observability.sanitization import (
-                            sanitize_text_for_trace,
-                            summarize_sources,
-                        )
-                        from app.modules.instant_pdf.observability.tracing import detect_inline_llm_error
-
                         final_answer_text = "".join(response_buffer) or full_response
                         inline_err = detect_inline_llm_error(final_answer_text)
-                        with ephemeral_trace_session.span(
+                        with turn_trace_session.span(
                             "final_response",
                             output={
                                 "answer": sanitize_text_for_trace(
                                     final_answer_text,
-                                    ephemeral_trace_session.config,
+                                    turn_trace_session.config,
                                     kind="output",
                                 ),
                                 "answer_char_length": len(final_answer_text),
@@ -471,7 +515,7 @@ async def run_unified_rag_websocket_loop(
                                 final_span.set_error(inline_err or "websocket_turn_error")
 
                         if has_error or inline_err:
-                            ephemeral_trace_session.finish(
+                            turn_trace_session.finish(
                                 error=inline_err or "websocket_turn_error",
                                 output={
                                     "source_origin": source_origin,
@@ -479,12 +523,12 @@ async def run_unified_rag_websocket_loop(
                                 },
                             )
                         else:
-                            ephemeral_trace_session.finish(
+                            turn_trace_session.finish(
                                 status="success",
                                 output={
                                     "answer": sanitize_text_for_trace(
                                         final_answer_text,
-                                        ephemeral_trace_session.config,
+                                        turn_trace_session.config,
                                         kind="output",
                                     ),
                                     "source_origin": source_origin,
@@ -493,7 +537,7 @@ async def run_unified_rag_websocket_loop(
                                 },
                             )
                     except Exception:
-                        ephemeral_trace_session.finish()
+                        turn_trace_session.finish()
 
             if has_error:
                 try:

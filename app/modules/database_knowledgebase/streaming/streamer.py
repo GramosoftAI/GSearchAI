@@ -20,6 +20,8 @@ from fastapi import Request
 from .models import DatabaseStreamEvent, DatabaseStreamEventType
 from .sink import DatabasePipelineEventSink
 from .sanitizer import StreamingSanitizer
+from ..observability.langfuse_bridge import dbkb_workflow_trace
+from app.core.observability import extract_traceparent
 
 logger = logging.getLogger(__name__)
 
@@ -50,162 +52,194 @@ async def stream_database_query(
 
     done_event = asyncio.Event()
 
-    # 1. Start background query pipeline task
-    async def _run_query_pipeline():
-        from app.modules.database_knowledgebase.disambiguation.exceptions import DisambiguationRequiredError
-        try:
-            await service.query_database(
-                kb_id=kb_id,
-                user_query=user_query,
-                top_k_tables=top_k_tables,
-                top_k_columns_per_table=top_k_columns_per_table,
-                use_llm=use_llm,
-                execution_config=execution_config,
-                request_id=correlation_id,
-                event_sink=sink,
-                resolved_entities=resolved_entities,
-                selected_tables=selected_tables,
-                execution_strategy=execution_strategy,
-            )
-
-        except DisambiguationRequiredError as exc:
-            logger.info(f"Disambiguation required for query {query_id}")
-            if not sink.is_terminal:
-                await sink.emit(
-                    DatabaseStreamEventType.QUERY_ERROR,
-                    stage="DISAMBIGUATION",
-                    status="disambiguation_required",
-                    data={
-                        "error_code": 300,
-                        "stage": "DISAMBIGUATION",
-                        "retryable": False,
-                        "message": exc.message,
-                        "options": exc.options,
-                        "entity_type": getattr(exc, "entity_type", "user"),
-                        "candidate_tables": getattr(exc, "candidate_tables", []),
-                        "all_tables": getattr(exc, "all_tables", []),
-                        "table_aliases": getattr(exc, "table_aliases", {}),
-                        "matched_term": getattr(exc, "matched_term", None),
-                        "disambiguation_context": getattr(exc, "disambiguation_context", {}),
-                        "correlation_id": correlation_id,
-                    },
-                )
-
-        except asyncio.CancelledError:
-            logger.info(f"Query task cancelled for query {query_id}")
-            raise
-        except Exception as exc:
-            logger.exception(f"Unhandled exception in streaming query pipeline: {exc}")
-            if not sink.is_terminal:
-                safe_code = StreamingSanitizer.resolve_safe_error_code(exc)
-                safe_msg = StreamingSanitizer.resolve_safe_error_message(exc, "INTERNAL")
-                await sink.emit(
-                    DatabaseStreamEventType.QUERY_ERROR,
-                    stage="INTERNAL",
-                    status="error",
-                    data={
-                        "error_code": safe_code,
-                        "stage": "INTERNAL",
-                        "retryable": False,
-                        "message": safe_msg,
-                        "correlation_id": correlation_id,
-                    },
-                )
-        finally:
-            done_event.set()
-            if not sink.is_terminal:
-                await sink.queue.put(None)
-
-    query_task = asyncio.create_task(_run_query_pipeline())
-
-    # 2. Start dedicated disconnect watcher task (active polling even when event queue is idle)
-    async def _watch_client_disconnect():
-        try:
-            while not done_event.is_set():
-                if await request.is_disconnected():
-                    logger.info(f"Active disconnect watcher detected client disconnect for query {query_id}")
-                    sink.cancel("Client disconnected")
-                    if not query_task.done():
-                        query_task.cancel()
-                    break
-                await asyncio.sleep(DISCONNECT_POLL_INTERVAL_SECONDS)
-        except asyncio.CancelledError:
-            pass
-
-    watcher_task = asyncio.create_task(_watch_client_disconnect())
-
-    # 3. Stream SSE frames to client
-    try:
-        while True:
-            # Check disconnect state before waiting (drain any enqueued terminal event first)
-            if sink.is_cancelled and sink.queue.empty():
-                break
-
-            if done_event.is_set() and sink.queue.empty():
-                break
-
+    with dbkb_workflow_trace(
+        name="database_kb_stream_query",
+        module="database_knowledgebase",
+        entry_point="database_kb_sse",
+        tenant_id=getattr(service, "tenant_id", None),
+        user_id=getattr(service, "user_id", None),
+        kb_id=kb_id,
+        request_id=correlation_id,
+        query=user_query,
+        correlation=extract_traceparent(getattr(request, "headers", None)),
+        metadata={
+            "query_id": query_id,
+            "top_k_tables": top_k_tables,
+            "use_llm": use_llm,
+            "execution_strategy": execution_strategy,
+        },
+        flush_on_exit=True,
+    ) as obs:
+        # 1. Start background query pipeline task
+        async def _run_query_pipeline():
+            from app.modules.database_knowledgebase.disambiguation.exceptions import DisambiguationRequiredError
             try:
-                # Wait for next event or heartbeat timeout
-                event = await asyncio.wait_for(
-                    sink.queue.get(),
-                    timeout=heartbeat_interval_seconds,
+                ans = await service.query_database(
+                    kb_id=kb_id,
+                    user_query=user_query,
+                    top_k_tables=top_k_tables,
+                    top_k_columns_per_table=top_k_columns_per_table,
+                    use_llm=use_llm,
+                    execution_config=execution_config,
+                    request_id=correlation_id,
+                    event_sink=sink,
+                    resolved_entities=resolved_entities,
+                    selected_tables=selected_tables,
+                    execution_strategy=execution_strategy,
                 )
-            except asyncio.TimeoutError:
-                # Queue was idle: check disconnect and emit keepalive
-                if await request.is_disconnected():
-                    logger.info(f"Idle timeout detected client disconnect for query {query_id}")
-                    sink.cancel("Client disconnected during idle queue")
-                    if not query_task.done():
-                        query_task.cancel()
-                    break
+                if ans is not None:
+                    obs.set_output(
+                        {
+                            "row_count": getattr(ans, "row_count", 0),
+                            "status": getattr(ans, "status", "success"),
+                        }
+                    )
 
-                # Emit keepalive frame to maintain intermediate proxy connections
-                yield ": keepalive\n\n"
-                continue
+            except DisambiguationRequiredError as exc:
+                obs.set_output({"disambiguation_required": True})
+                logger.info(f"Disambiguation required for query {query_id}")
+                if not sink.is_terminal:
+                    await sink.emit(
+                        DatabaseStreamEventType.QUERY_ERROR,
+                        stage="DISAMBIGUATION",
+                        status="disambiguation_required",
+                        data={
+                            "error_code": 300,
+                            "stage": "DISAMBIGUATION",
+                            "retryable": False,
+                            "message": exc.message,
+                            "options": exc.options,
+                            "entity_type": getattr(exc, "entity_type", "user"),
+                            "candidate_tables": getattr(exc, "candidate_tables", []),
+                            "all_tables": getattr(exc, "all_tables", []),
+                            "table_aliases": getattr(exc, "table_aliases", {}),
+                            "matched_term": getattr(exc, "matched_term", None),
+                            "disambiguation_context": getattr(exc, "disambiguation_context", {}),
+                            "correlation_id": correlation_id,
+                        },
+                    )
 
-            # None is sentinel indicating stream complete
-            if event is None:
-                break
+            except asyncio.CancelledError:
+                obs.set_output({"cancelled": True}, status="cancelled")
+                logger.info(f"Query task cancelled for query {query_id}")
+                raise
+            except Exception as exc:
+                obs.set_error(exc)
+                logger.exception(f"Unhandled exception in streaming query pipeline: {exc}")
+                if not sink.is_terminal:
+                    safe_code = StreamingSanitizer.resolve_safe_error_code(exc)
+                    safe_msg = StreamingSanitizer.resolve_safe_error_message(exc, "INTERNAL")
+                    await sink.emit(
+                        DatabaseStreamEventType.QUERY_ERROR,
+                        stage="INTERNAL",
+                        status="error",
+                        data={
+                            "error_code": safe_code,
+                            "stage": "INTERNAL",
+                            "retryable": False,
+                            "message": safe_msg,
+                            "correlation_id": correlation_id,
+                        },
+                    )
+            finally:
+                done_event.set()
+                if not sink.is_terminal:
+                    await sink.queue.put(None)
 
-            # Yield SSE frame
-            yield event.to_sse_frame()
+        query_task = asyncio.create_task(_run_query_pipeline())
 
-    except (asyncio.CancelledError, GeneratorExit):
-        logger.info(f"SSE generator cancelled/closed by client for query {query_id}")
-        sink.cancel("Client connection closed")
-        if not query_task.done():
-            query_task.cancel()
-
-    finally:
-        # Stop watcher task
-        watcher_task.cancel()
-        try:
-            await watcher_task
-        except asyncio.CancelledError:
-            pass
-
-        # If query task is still running, cancel and await it to guarantee resource cleanup
-        if not query_task.done():
-            query_task.cancel()
+        # 2. Start dedicated disconnect watcher task (active polling even when event queue is idle)
+        async def _watch_client_disconnect():
             try:
-                await query_task
+                while not done_event.is_set():
+                    if await request.is_disconnected():
+                        logger.info(f"Active disconnect watcher detected client disconnect for query {query_id}")
+                        sink.cancel("Client disconnected")
+                        if not query_task.done():
+                            query_task.cancel()
+                        break
+                    await asyncio.sleep(DISCONNECT_POLL_INTERVAL_SECONDS)
             except asyncio.CancelledError:
                 pass
-            except Exception as exc:
-                logger.debug(f"Exception during query task cancellation: {exc}")
 
-        # Best-effort attempt to emit query.cancelled if client requested cancellation
-        # and socket might still be open (wrapped in try/except to tolerate already-closed sockets)
-        if sink.is_cancelled and not sink.is_terminal:
+        watcher_task = asyncio.create_task(_watch_client_disconnect())
+
+        # 3. Stream SSE frames to client
+        try:
+            while True:
+                # Check disconnect state before waiting (drain any enqueued terminal event first)
+                if sink.is_cancelled and sink.queue.empty():
+                    break
+
+                if done_event.is_set() and sink.queue.empty():
+                    break
+
+                try:
+                    # Wait for next event or heartbeat timeout
+                    event = await asyncio.wait_for(
+                        sink.queue.get(),
+                        timeout=heartbeat_interval_seconds,
+                    )
+                except asyncio.TimeoutError:
+                    # Queue was idle: check disconnect and emit keepalive
+                    if await request.is_disconnected():
+                        logger.info(f"Idle timeout detected client disconnect for query {query_id}")
+                        sink.cancel("Client disconnected during idle queue")
+                        if not query_task.done():
+                            query_task.cancel()
+                        break
+
+                    # Emit keepalive frame to maintain intermediate proxy connections
+                    yield ": keepalive\n\n"
+                    continue
+
+                # None is sentinel indicating stream complete
+                if event is None:
+                    break
+
+                # Yield SSE frame
+                yield event.to_sse_frame()
+
+        except (asyncio.CancelledError, GeneratorExit):
+            obs.set_output({"cancelled": True}, status="cancelled")
+            logger.info(f"SSE generator cancelled/closed by client for query {query_id}")
+            sink.cancel("Client connection closed")
+            if not query_task.done():
+                query_task.cancel()
+
+        finally:
+            # Stop watcher task
+            watcher_task.cancel()
             try:
-                await sink.emit(
-                    DatabaseStreamEventType.QUERY_CANCELLED,
-                    stage="STREAM",
-                    status="cancelled",
-                    data={"stage": "STREAM", "reason": "Query cancelled by client"},
-                )
-                cancelled_event = await sink.queue.get()
-                if cancelled_event is not None:
-                    yield cancelled_event.to_sse_frame()
-            except Exception as write_err:
-                logger.debug(f"Best-effort query.cancelled write ignored on closed socket: {write_err}")
+                await watcher_task
+            except asyncio.CancelledError:
+                pass
+
+            # If query task is still running, cancel and await it to guarantee resource cleanup
+            if not query_task.done():
+                query_task.cancel()
+                try:
+                    await query_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    logger.debug(f"Exception during query task cancellation: {exc}")
+
+            # Best-effort attempt to emit query.cancelled if client requested cancellation
+            # and socket might still be open (wrapped in try/except to tolerate already-closed sockets)
+            if sink.is_cancelled and not sink.is_terminal:
+                obs.set_output({"cancelled": True, "events_emitted": sink._seq}, status="cancelled")
+                try:
+                    await sink.emit(
+                        DatabaseStreamEventType.QUERY_CANCELLED,
+                        stage="STREAM",
+                        status="cancelled",
+                        data={"stage": "STREAM", "reason": "Query cancelled by client"},
+                    )
+                    cancelled_event = await sink.queue.get()
+                    if cancelled_event is not None:
+                        yield cancelled_event.to_sse_frame()
+                except Exception as write_err:
+                    logger.debug(f"Best-effort query.cancelled write ignored on closed socket: {write_err}")
+            elif not sink.is_cancelled:
+                obs.set_output({"events_emitted": sink._seq})

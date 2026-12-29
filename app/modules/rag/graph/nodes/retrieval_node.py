@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from app.modules.rag.graph.nodes._obs import langgraph_node_span
 from app.modules.rag.graph.state import GraphState
 from app.modules.rag.pipeline import RAGPipeline
 from app.core.embeddings import EmbeddingGenerator
@@ -7,6 +8,25 @@ from app.core.embeddings import EmbeddingGenerator
 logger = logging.getLogger(__name__)
 
 async def retrieval_node(state: GraphState) -> GraphState:
+    with langgraph_node_span(
+        "retrieval_node",
+        state,
+        input=state.get("query"),
+        metadata={"intent": state.get("intent")},
+    ) as span:
+        result = await _retrieval_node_impl(state)
+        if span is not None and isinstance(result, dict):
+            span.update(
+                metadata={
+                    "chunk_count": len(result.get("retrieved_chunks") or []),
+                    "triplet_count": len(result.get("graph_triplets") or []),
+                    "has_error": bool(result.get("error")),
+                }
+            )
+        return result
+
+
+async def _retrieval_node_impl(state: GraphState) -> GraphState:
     """
     Executes Vector, Graph, and RRF retrieval.
     Deduplicates Triplets and sets the graph_triplets bypass flag.

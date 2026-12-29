@@ -26,6 +26,13 @@ from datetime import datetime
 from app.core.config import get_settings
 from app.core.embeddings import EmbeddingGenerator
 from app.core.neo4j_repository import Neo4jRepository
+from app.core.observability import (
+    TraceCorrelationContext,
+    get_langfuse_config,
+    sanitize_error,
+    start_trace,
+    trace_scope,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -70,14 +77,42 @@ class PersonalMemoryService:
         self.llm_client = DeepInfraLLMClient()
         self.neo4j_repo = Neo4jRepository(tenant_id)
 
-    async def add_memory(self, user_id: str, message: str) -> Dict[str, Any]:
+    async def add_memory(
+        self,
+        user_id: str,
+        message: str,
+        *,
+        session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        parent_correlation: Optional[TraceCorrelationContext] = None,
+        trace_enabled: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """
         Extract and save personal memories from a user message.
         """
         if not settings.use_personal_memory:
             return {"count": 0, "status": "disabled"}
 
-        try:
+        cfg = get_langfuse_config()
+        bg_enabled = False if trace_enabled is False else bool(cfg.is_active and cfg.trace_background_jobs)
+        bg_trace = start_trace(
+            name="personal_memory_background",
+            module="memory",
+            tenant_id=str(self.tenant_id or "default"),
+            user_id=str(user_id or "system"),
+            agent_id=str(agent_id or "default"),
+            session_id=str(session_id or "default"),
+            request_id=request_id,
+            entry_point="memory.personalization",
+            tags=["memory", "background", "personalization"],
+            correlation=parent_correlation,
+            link_as_child=False,
+            enabled_override=bg_enabled,
+        )
+
+        with trace_scope(bg_trace):
+          try:
             # 1. Extract via LLM
             prompt = PERSONAL_MEMORY_PROMPT.format(message=message[:2000])
             response_text = await self.llm_client.generate(
@@ -90,6 +125,7 @@ class PersonalMemoryService:
 
             memories = self._parse_memories(response_text)
             if not memories:
+                bg_trace.finish(status="success", metadata={"count": 0, "status": "no_info"})
                 return {"count": 0, "status": "no_info"}
 
             # 2. Generate embeddings for memories
@@ -126,16 +162,19 @@ class PersonalMemoryService:
             RETURN count(mem) as count
             """
             
-            await self.neo4j_repo.execute_write(
-                query, 
-                {"memories": memory_data, "tenant_id": self.tenant_id}
-            )
+            with bg_trace.span("personal_memory_neo4j_write", metadata={"count": len(memory_data)}):
+                await self.neo4j_repo.execute_write(
+                    query, 
+                    {"memories": memory_data, "tenant_id": self.tenant_id}
+                )
 
             logger.info(f" Saved {len(memory_data)} personal memories for user {user_id[:8]}")
+            bg_trace.finish(status="success", metadata={"count": len(memory_data), "status": "success"})
             return {"count": len(memory_data), "status": "success"}
 
-        except Exception as e:
+          except Exception as e:
             from app.core.llm.gateway.exceptions import AIGatewayError
+            bg_trace.finish(status="error", error=sanitize_error(e))
             if isinstance(e, AIGatewayError):
                 raise
             logger.error("Failed to add personal memory (%s)", type(e).__name__)

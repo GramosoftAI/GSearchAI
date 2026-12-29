@@ -224,9 +224,10 @@ class EphemeralQAEngine:
                 if gen_span is not None:
                     answer_text = "".join(chunks)
                     inline_err = detect_inline_llm_error(answer_text)
+                    effective_model = getattr(gen_span, "_resolved_model", None) or model_name
                     usage_details, cost_details = build_usage_and_cost_details(
                         usage_payload,
-                        model_name=model_name,
+                        model_name=effective_model,
                     )
                     if gen_error is None and inline_err is not None:
                         gen_span.set_error(inline_err, metadata={"inline_stream_error": True})
@@ -235,8 +236,8 @@ class EphemeralQAEngine:
                     elif gen_error is None:
                         gen_span.update(
                             output=sanitize_text_for_trace(answer_text, trace.config, kind="output"),
-                            usage_details=usage_details,
-                            cost_details=cost_details,
+                            usage_details=None if gen_span.usage_recorded else usage_details,
+                            cost_details=None if gen_span.usage_recorded else cost_details,
                             metadata={
                                 "chunk_count": len(chunks),
                                 "answer_char_length": len(answer_text),

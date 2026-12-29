@@ -1,12 +1,30 @@
 import logging
 import math
 import asyncio
+from app.modules.rag.graph.nodes._obs import langgraph_node_span
 from app.modules.rag.graph.state import GraphState
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 async def rerank_node(state: GraphState) -> GraphState:
+    chunks = state.get("retrieved_chunks", [])
+    with langgraph_node_span(
+        "rerank_node",
+        state,
+        metadata={"input_chunks": len(chunks)},
+    ) as span:
+        result = await _rerank_node_impl(state)
+        if span is not None and isinstance(result, dict):
+            span.update(
+                metadata={
+                    "output_chunks": len(result.get("reranked_chunks") or []),
+                }
+            )
+        return result
+
+
+async def _rerank_node_impl(state: GraphState) -> GraphState:
     """
     Executes DeepInfra LLM-based reranking on retrieved chunks.
     Implements dual-logic cutoffs (flat vs relative 15%).
