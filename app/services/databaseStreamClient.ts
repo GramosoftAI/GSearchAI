@@ -78,6 +78,7 @@ export interface StreamQueryOptions {
   selectedTables?: string[];
   executionStrategy?: "separate" | "union";
   includeVisualization?: boolean;
+  rowLimit?: number | "ALL";
   onDisambiguationRequired?: (data: {
     message: string;
     options: any[];
@@ -150,6 +151,9 @@ export class DatabaseStreamClient {
     }
     if (options.includeVisualization !== undefined) {
       payload["include_visualization"] = options.includeVisualization;
+    }
+    if (options.rowLimit !== undefined) {
+      payload["row_limit"] = options.rowLimit;
     }
 
     try {

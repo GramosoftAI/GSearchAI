@@ -1632,6 +1632,8 @@ export default function DatabaseKnowledgePage() {
   const [userQuery, setUserQuery] = useState("");
   const [queryLoading, setQueryLoading] = useState(false);
   const [isChartEnabled, setIsChartEnabled] = useState<boolean>(true);
+  const [rowLimitMode, setRowLimitMode] = useState<"custom" | "ALL">("custom");
+  const [rowLimitValue, setRowLimitValue] = useState<string>("50");
   const [visualizationLoading, setVisualizationLoading] = useState<boolean>(false);
   const [detailModalData, setDetailModalData] = useState<{ title: string; content: string } | null>(null);
   const [observabilityOpen, setObservabilityOpen] = useState(false);
@@ -4157,6 +4159,13 @@ export default function DatabaseKnowledgePage() {
     }));
 
     const chartEnabledForRun = isChartEnabled;
+    const parsedLimit = Number.parseInt(rowLimitValue, 10);
+    const effectiveRowLimit: number | "ALL" =
+      rowLimitMode === "ALL"
+        ? "ALL"
+        : Number.isFinite(parsedLimit) && parsedLimit >= 1
+          ? Math.min(10000, parsedLimit)
+          : 50;
     try {
       const token = getCookie(AUTH_COOKIE_KEY);
       await DatabaseStreamClient.streamQuery({
@@ -4168,6 +4177,7 @@ export default function DatabaseKnowledgePage() {
         conversationHistory: conversationHistory.length > 0 ? conversationHistory : undefined,
         useLlm: true,
         includeVisualization: chartEnabledForRun,
+        rowLimit: effectiveRowLimit,
         resolvedEntities: explicitResolvedEntities,
         selectedTables: explicitSelectedTables,
         executionStrategy: explicitStrategy,
@@ -5180,6 +5190,85 @@ export default function DatabaseKnowledgePage() {
                                   >
                                     ✨ Query Rephrasing: {isRephraseEnabled ? "ON" : "OFF"}
                                   </button>
+                                  <div
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 5,
+                                      padding: "3px 8px 3px 10px",
+                                      borderRadius: 9999,
+                                      fontSize: 12,
+                                      fontWeight: 500,
+                                      border: rowLimitMode === "ALL" ? "1px solid #f59e0b" : "1px solid #14b8a6",
+                                      backgroundColor: rowLimitMode === "ALL" ? "#fffbeb" : "#f8fafc",
+                                      color: rowLimitMode === "ALL" ? "#92400e" : "#334155",
+                                    }}
+                                    title="Maximum rows returned per query (default 50, up to 10000, or ALL)"
+                                  >
+                                    <span style={{ whiteSpace: "nowrap" }}>Limit:</span>
+                                    {rowLimitMode === "custom" ? (
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        max={10000}
+                                        value={rowLimitValue}
+                                        onChange={(e) => {
+                                          const raw = e.target.value;
+                                          if (raw === "") {
+                                            setRowLimitValue("");
+                                            return;
+                                          }
+                                          const n = Number.parseInt(raw, 10);
+                                          if (Number.isFinite(n)) {
+                                            setRowLimitValue(String(Math.max(1, Math.min(10000, n))));
+                                          }
+                                        }}
+                                        onBlur={() => {
+                                          if (!rowLimitValue || Number.parseInt(rowLimitValue, 10) < 1) {
+                                            setRowLimitValue("50");
+                                          }
+                                        }}
+                                        aria-label="Row limit"
+                                        style={{
+                                          width: 56,
+                                          padding: "1px 4px",
+                                          borderRadius: 6,
+                                          border: "1px solid #cbd5e1",
+                                          backgroundColor: "#ffffff",
+                                          fontSize: 12,
+                                          fontWeight: 600,
+                                          color: "#0f172a",
+                                          textAlign: "center",
+                                          outline: "none",
+                                        }}
+                                      />
+                                    ) : (
+                                      <span style={{ fontWeight: 700, padding: "1px 4px" }}>ALL</span>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (rowLimitMode === "ALL") {
+                                          setRowLimitMode("custom");
+                                          if (!rowLimitValue) setRowLimitValue("50");
+                                        } else {
+                                          setRowLimitMode("ALL");
+                                        }
+                                      }}
+                                      style={{
+                                        padding: "1px 7px",
+                                        borderRadius: 9999,
+                                        border: "1px solid " + (rowLimitMode === "ALL" ? "#f59e0b" : "#cbd5e1"),
+                                        backgroundColor: rowLimitMode === "ALL" ? "#fef3c7" : "#ffffff",
+                                        color: rowLimitMode === "ALL" ? "#92400e" : "#475569",
+                                        fontSize: 11,
+                                        fontWeight: 600,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {rowLimitMode === "ALL" ? "ALL ✓" : "ALL"}
+                                    </button>
+                                  </div>
                                 </div>
 
                                 <div className="flex items-center gap-2">
