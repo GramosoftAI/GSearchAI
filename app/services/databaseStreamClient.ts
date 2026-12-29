@@ -58,11 +58,19 @@ export interface StreamQueryError {
   retryable?: boolean;
 }
 
+export interface ConversationHistoryTurn {
+  question: string;
+  sql_query?: string | null;
+  answer_text?: string | null;
+}
+
 export interface StreamQueryOptions {
   apiBaseUrl: string;
   kbId: string;
   query: string;
   token?: string;
+  sessionId?: string | null;
+  conversationHistory?: ConversationHistoryTurn[];
   useLlm?: boolean;
   timeoutSeconds?: number;
   abortSignal?: AbortSignal;
@@ -70,6 +78,7 @@ export interface StreamQueryOptions {
   selectedTables?: string[];
   executionStrategy?: "separate" | "union";
   includeVisualization?: boolean;
+  rowLimit?: number | "ALL";
   onDisambiguationRequired?: (data: {
     message: string;
     options: any[];
@@ -98,6 +107,8 @@ export class DatabaseStreamClient {
       kbId,
       query,
       token,
+      sessionId,
+      conversationHistory,
       useLlm = true,
       timeoutSeconds,
       abortSignal,
@@ -129,11 +140,20 @@ export class DatabaseStreamClient {
       selected_tables: selectedTables,
       execution_strategy: options.executionStrategy,
     };
+    if (sessionId && !sessionId.startsWith("session_") && !sessionId.startsWith("temp_")) {
+      payload["session_id"] = sessionId;
+    }
+    if (conversationHistory && conversationHistory.length > 0) {
+      payload["conversation_history"] = conversationHistory;
+    }
     if (timeoutSeconds) {
       payload["timeout_seconds"] = timeoutSeconds;
     }
     if (options.includeVisualization !== undefined) {
       payload["include_visualization"] = options.includeVisualization;
+    }
+    if (options.rowLimit !== undefined) {
+      payload["row_limit"] = options.rowLimit;
     }
 
     try {
