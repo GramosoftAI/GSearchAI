@@ -111,25 +111,37 @@ async def query_database(
     service: NewDBService = Depends(get_new_db_service),
 ):
     try:
+        raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
+        effective_user_id = str(raw_user_id) if raw_user_id else None
+        caller_user_uuid = None
+        if raw_user_id:
+            try:
+                caller_user_uuid = uuid.UUID(str(raw_user_id))
+            except (ValueError, TypeError):
+                caller_user_uuid = None
+
         resp = await service.query_database(
             kb_id=id,
             user_query=payload.query,
             top_k=payload.top_k_tables,
             model=payload.model,
             resolved_entities=payload.resolved_entities,
+            user_id=caller_user_uuid,
         )
         from app.core.config import get_settings
+        from app.modules.database_knowledgebase.masking import load_masked_column_rules
         from app.modules.database_knowledgebase.visualization.service import VisualizationService
 
         settings = get_settings()
-        raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
-        effective_user_id = str(raw_user_id) if raw_user_id else None
         if (
             VisualizationService.is_enabled(settings, payload.include_visualization)
             and resp.success
             and not getattr(resp, "disambiguation_options", None)
         ):
             try:
+                masked_rules = await load_masked_column_rules(
+                    service.db, user_id=caller_user_uuid, kb_id=id
+                )
                 viz_svc = get_new_db_visualization_service()
                 resp.visualization = await viz_svc.generate_visualization(
                     user_question=payload.query,
@@ -137,6 +149,8 @@ async def query_database(
                     tenant_id=service.tenant_id,
                     user_id=effective_user_id,
                     kb_id=str(id),
+                    masked_rules=masked_rules,
+                    executed_sql=getattr(resp, "sql", None),
                 )
             except Exception as viz_err:
                 logger.warning(

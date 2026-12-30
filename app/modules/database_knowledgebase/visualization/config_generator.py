@@ -11,8 +11,11 @@ import logging
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 import yaml
+
+if TYPE_CHECKING:
+    from ..masking import ColumnMaskingContext
 
 from pydantic import ValidationError
 
@@ -350,7 +353,8 @@ class ChartConfigurationGenerator:
             "2. Do NOT include or override chart_type, recommended_chart_type, x_axis_column, "
             "y_axis_columns, series_dimension, or source data.\n"
             "3. Keys in series_labels must ONLY reference existing column names or observed series values.\n"
-            "4. Do NOT invent data values or SQL."
+            "4. Do NOT invent data values or SQL.\n"
+            "5. If any sample cell contains a placeholder token such as `[VAL_...]`, preserve that exact token verbatim if referenced—do NOT add privacy disclaimers."
         )
 
         return [
@@ -416,6 +420,7 @@ class ChartConfigurationGenerator:
         recommendation: ChartRecommendation,
         profile: DatasetProfile,
         sample_rows: Optional[List[Dict[str, Any]]] = None,
+        mask_context: Optional["ColumnMaskingContext"] = None,
     ) -> GeneratedChartConfiguration:
         """Generate presentation metadata via LLMGateway with deterministic fallback."""
         if (
@@ -440,7 +445,14 @@ class ChartConfigurationGenerator:
                 fallback_reason="LLMGateway unavailable",
             )
 
-        sanitized_rows = self._sanitize_sample_rows(sample_rows, recommendation, profile)
+        effective_sample_rows = (
+            mask_context.mask_rows(sample_rows)
+            if (mask_context is not None and mask_context.is_active and sample_rows)
+            else sample_rows
+        )
+        sanitized_rows = self._sanitize_sample_rows(
+            effective_sample_rows, recommendation, profile
+        )
         messages = self._build_messages(
             user_question=user_question,
             recommendation=recommendation,
@@ -465,14 +477,25 @@ class ChartConfigurationGenerator:
                 raw_text=llm_response.text,
                 recommendation=recommendation,
                 profile=profile,
-                sample_rows=sample_rows,
+                sample_rows=effective_sample_rows,
             )
+            stage_trace: Optional[Dict[str, Any]] = None
+            if mask_context is not None and mask_context.is_active:
+                raw_config_dump = config.model_dump(mode="json")
+                if mask_context.has_mappings:
+                    config = mask_context.demask_chart_configuration(config)
+                stage_trace = mask_context.build_stage_trace(
+                    stage="chart_generation",
+                    before_demask=raw_config_dump,
+                    after_demask=config.model_dump(mode="json"),
+                )
             return GeneratedChartConfiguration(
                 recommendation=recommendation,
                 configuration=config,
                 used_fallback=False,
                 model_used=llm_response.model,
                 latency_ms=llm_response.latency_ms,
+                masking_trace=stage_trace,
             )
         except (asyncio.TimeoutError, json.JSONDecodeError, ValidationError, ValueError) as exc:
             logger.warning(

@@ -48,7 +48,8 @@ class GroundedAnswerPromptBuilder:
         "5. ZERO HALLUCINATION: Every single number, date, name, and statistic in your answer MUST exist in <database_result>\n"
         "   or be an exact stated count of the rows provided.\n"
         "6. NO SPECULATION: If the result is empty or has 0 rows, state clearly that no matching records were found in the database.\n"
-        "7. TONE: Professional, factual, concise, natural, and direct."
+        "7. PLACEHOLDER TOKENS: If any cell contains a placeholder token such as `[VAL_...]`, output that exact token verbatim as the value—do NOT add privacy disclaimers or state that the value cannot be disclosed.\n"
+        "8. TONE: Professional, factual, concise, natural, and direct."
     )
 
     @classmethod

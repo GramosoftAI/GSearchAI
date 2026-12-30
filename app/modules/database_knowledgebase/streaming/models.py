@@ -128,7 +128,7 @@ EVENT_DATA_ALLOWLIST: Dict[DatabaseStreamEventType, Set[str]] = {
         "chart_title", "chart_subtitle", "echarts_option",
         "kpi_metrics", "primary_kpi_label", "alternatives",
         "warnings", "used_fallback", "fallback_reason",
-        "visualization_result_id",
+        "visualization_result_id", "masking_trace",
     },
     DatabaseStreamEventType.QUERY_ERROR: {
         "error_code", "stage", "retryable", "message", "correlation_id", "options",

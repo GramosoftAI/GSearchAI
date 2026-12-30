@@ -7,7 +7,9 @@ behind a single fault-isolated entry point for both NEW_DB and Legacy query path
 
 import logging
 import re
-from typing import TYPE_CHECKING, List, Optional, Union
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+
+from ..masking import ColumnMaskingContext
 
 from .adapter import ResultAdapter
 from .config_generator import ChartConfigurationGenerator
@@ -169,6 +171,9 @@ class VisualizationService:
         user_id: Optional[str] = None,
         kb_id: Optional[str] = None,
         retain_result: bool = True,
+        mask_context: Optional[ColumnMaskingContext] = None,
+        masked_rules: Optional[List[Tuple[str, str]]] = None,
+        executed_sql: Optional[str] = None,
     ) -> VisualizationResponse:
         """Build VisualizationResponse from an existing query result without re-executing SQL."""
         try:
@@ -208,11 +213,18 @@ class VisualizationService:
                     )
 
             if use_llm:
+                effective_mask_ctx = mask_context
+                if effective_mask_ctx is None and masked_rules:
+                    effective_mask_ctx = ColumnMaskingContext(
+                        masked_rules=masked_rules,
+                        sql=executed_sql,
+                    )
                 generated_cfg = await self.config_generator.generate(
                     user_question=user_question,
                     recommendation=recommendation,
                     profile=profile,
                     sample_rows=normalized.rows,
+                    mask_context=effective_mask_ctx,
                 )
             else:
                 fallback_cfg = ChartConfigurationGenerator.build_fallback_configuration(
@@ -297,6 +309,7 @@ class VisualizationService:
                 visualization_result_id=visualization_result_id,
                 recommendation=recommendation,
                 configuration=generated_cfg.configuration,
+                masking_trace=generated_cfg.masking_trace,
             )
         except Exception as exc:
             logger.warning(

@@ -1241,11 +1241,32 @@ class DatabaseKnowledgebaseService:
         user_query: str,
         result: CanonicalQueryResult,
         use_llm: bool = True,
+        mask_context: Optional[Any] = None,
     ) -> GroundedDatabaseAnswer:
         """
         Phase 2D: Synthesize verified natural-language answer from CanonicalQueryResult.
         """
         answering_service = DatabaseAnswerSynthesisService(max_fast_path_rows=500)
+        if mask_context is not None and mask_context.is_active:
+            masked_rows = mask_context.mask_rows(result.rows, columns=result.columns)
+            masked_result = result.model_copy(update={"rows": masked_rows})
+            answer = await answering_service.synthesize_answer(
+                result=masked_result,
+                user_query=user_query,
+                use_llm=use_llm,
+            )
+            before_demask = answer.answer_text
+            if mask_context.has_mappings:
+                answer.answer_text = mask_context.demask_text(before_demask) or before_demask
+            answer.generation_metadata = dict(answer.generation_metadata or {})
+            answer.generation_metadata["masking_before_demask"] = before_demask
+            answer.generation_metadata["masking_after_demask"] = answer.answer_text
+            from ..answering.evidence import EvidenceExtractor
+            answer.rows = result.rows
+            answer.raw_result = result
+            answer.evidence = EvidenceExtractor.extract(result, user_query=user_query)
+            return answer
+
         return await answering_service.synthesize_answer(
             result=result,
             user_query=user_query,
@@ -3273,19 +3294,49 @@ class DatabaseKnowledgebaseService:
 
             t_syn_start = time.perf_counter()
             from ..answering.grounded_synthesizer import GroundedAnswerSynthesizer
+            from ..masking import ColumnMaskingContext, load_masked_column_rules
 
-            answer_text = await GroundedAnswerSynthesizer.synthesize_answer(
+            effective_user_id = user_id or self.user_id
+            masked_rules = await load_masked_column_rules(
+                self.db, user_id=effective_user_id, kb_id=kb_id
+            )
+            mask_ctx = ColumnMaskingContext(
+                masked_rules=masked_rules,
+                sql=cand_sql.sanitized_sql,
+            )
+            synth_rows = (
+                mask_ctx.mask_rows(canonical_result.rows, columns=canonical_result.columns)
+                if mask_ctx.is_active
+                else canonical_result.rows
+            )
+
+            raw_llm_answer = await GroundedAnswerSynthesizer.synthesize_answer(
                 question=effective_query,
                 sql=cand_sql.sanitized_sql,
                 result={
                     "columns": canonical_result.columns,
-                    "rows": canonical_result.rows,
+                    "rows": synth_rows,
                     "row_count": canonical_result.row_count,
                     "truncated": canonical_result.truncated,
                 },
                 schema_interpretation=schema_interpretation,
             )
+            answer_text = (
+                mask_ctx.demask_text(raw_llm_answer) or raw_llm_answer
+                if mask_ctx.has_mappings
+                else raw_llm_answer
+            )
             t_syn_ms = (time.perf_counter() - t_syn_start) * 1000.0
+
+            tracer.record_masking(
+                stage="summarization",
+                enabled=mask_ctx.is_active,
+                configured_rules=[f"{t}.{c}" for t, c in masked_rules],
+                masked_columns=mask_ctx.masked_columns_used,
+                mappings=mask_ctx.get_trace_mappings(),
+                before_demask=raw_llm_answer,
+                after_demask=answer_text,
+            )
 
             tracer.record_synthesis(
                 answer_type="NARRATIVE",
@@ -4528,11 +4579,40 @@ class DatabaseKnowledgebaseService:
                 )
 
             t_syn_start = time.perf_counter()
+            from ..masking import ColumnMaskingContext, load_masked_column_rules
+
+            effective_user_id = user_id or self.user_id
+            masked_rules = await load_masked_column_rules(
+                self.db, user_id=effective_user_id, kb_id=kb_id
+            )
+            executed_sql = (
+                candidate_sql.parameterized.parameterized_sql
+                if hasattr(candidate_sql, "parameterized")
+                else getattr(candidate_sql, "sanitized_sql", None)
+            )
+            mask_ctx = ColumnMaskingContext(
+                masked_rules=masked_rules,
+                sql=executed_sql,
+            )
             answer = await self.synthesize_database_answer(
                 kb_id=kb_id,
                 user_query=user_query,
                 result=canonical_result,
                 use_llm=use_llm,
+                mask_context=mask_ctx,
+            )
+            tracer.record_masking(
+                stage="summarization",
+                enabled=mask_ctx.is_active,
+                configured_rules=[f"{t}.{c}" for t, c in masked_rules],
+                masked_columns=mask_ctx.masked_columns_used,
+                mappings=mask_ctx.get_trace_mappings(),
+                before_demask=(answer.generation_metadata or {}).get("masking_before_demask")
+                if mask_ctx.is_active
+                else None,
+                after_demask=(answer.generation_metadata or {}).get("masking_after_demask")
+                if mask_ctx.is_active
+                else None,
             )
             t_syn_ms = (time.perf_counter() - t_syn_start) * 1000.0
             is_fallback = getattr(answer.grounding_status, "value", str(answer.grounding_status)) == "FALLBACK_DETERMINISTIC"
@@ -5335,7 +5415,10 @@ class DatabaseKnowledgebaseService:
         return tables_info
 
     async def get_column_mappings(
-        self, kb_id: uuid.UUID, table_name: Optional[str] = None
+        self,
+        kb_id: uuid.UUID,
+        table_name: Optional[str] = None,
+        user_id: Optional[uuid.UUID] = None,
     ) -> Dict[str, Any]:
         """Return enriched column mappings merged with schema snapshot columns."""
         entity = await self.repo.get_by_id(kb_id)
@@ -5344,6 +5427,7 @@ class DatabaseKnowledgebaseService:
 
         from sqlalchemy import select, and_, func
         from ..models.column_alias import KBColumnAlias
+        from ..models.column_masking import DBKBColumnMasking
 
         conds = [KBColumnAlias.db_knowledgebase_id == kb_id]
         if table_name:
@@ -5353,6 +5437,24 @@ class DatabaseKnowledgebaseService:
             (r.table_name.lower(), r.column_name.lower()): r
             for r in res.scalars().all()
         }
+
+        effective_user_id = user_id or self.user_id
+        masked_lookup: Dict[tuple, bool] = {}
+        if effective_user_id is not None:
+            mask_conds = [
+                DBKBColumnMasking.user_id == effective_user_id,
+                DBKBColumnMasking.db_knowledgebase_id == kb_id,
+                DBKBColumnMasking.is_masked.is_(True),
+            ]
+            if table_name:
+                mask_conds.append(func.lower(DBKBColumnMasking.table_name) == table_name.lower())
+            mask_res = await self.db.execute(
+                select(DBKBColumnMasking).where(and_(*mask_conds))
+            )
+            masked_lookup = {
+                (m.table_name.lower(), m.column_name.lower()): bool(m.is_masked)
+                for m in mask_res.scalars().all()
+            }
 
         tables_info = await self._load_schema_tables_info(kb_id)
         mappings_by_table: Dict[str, List[Dict[str, Any]]] = {}
@@ -5384,6 +5486,7 @@ class DatabaseKnowledgebaseService:
                     "distinct_count": rec.distinct_count if rec else None,
                     "sample_values": (rec.sample_values if (rec and isinstance(rec.sample_values, list)) else col.get("sample_values")) or [],
                     "is_sensitive": bool(rec.is_sensitive if rec else False),
+                    "is_masked": masked_lookup.get((t_n.lower(), c_n.lower()), False),
                     "business_name": (rec.business_name if (rec and rec.business_name) else (syns_val[0] if syns_val else None)),
                     "description": (rec.description if rec else None) or col.get("description"),
                     "synonyms": syns_val,
@@ -5555,6 +5658,7 @@ class DatabaseKnowledgebaseService:
         self,
         kb_id: uuid.UUID,
         items: List[Dict[str, Any]],
+        user_id: Optional[uuid.UUID] = None,
     ) -> Dict[str, Any]:
         """Setup Steps 3 & 6: Save edited business names, descriptions, synonyms, and review status."""
         entity = await self.repo.get_by_id(kb_id)
@@ -5567,6 +5671,7 @@ class DatabaseKnowledgebaseService:
         from ..resolution import ColumnCatalogIndexer
 
         tenant_uuid = uuid.UUID(str(self.tenant_id))
+        effective_user_id = user_id or self.user_id
         saved_tables: Set[str] = set()
         now_dt = datetime.utcnow()
 
@@ -5611,6 +5716,15 @@ class DatabaseKnowledgebaseService:
                 },
             )
             await self.db.execute(stmt)
+            if item.get("is_masked") is not None and effective_user_id is not None:
+                await self._apply_column_masking_toggle(
+                    tenant_uuid=tenant_uuid,
+                    user_id=effective_user_id,
+                    kb_id=kb_id,
+                    table_name=t_n,
+                    column_name=c_n,
+                    is_masked=bool(item.get("is_masked")),
+                )
             saved_tables.add(t_n)
 
         await self.db.commit()
@@ -5623,7 +5737,152 @@ class DatabaseKnowledgebaseService:
         except Exception:
             pass
 
-        return await self.get_column_mappings(kb_id=kb_id, table_name=list(saved_tables)[0] if len(saved_tables) == 1 else None)
+        return await self.get_column_mappings(
+            kb_id=kb_id,
+            table_name=list(saved_tables)[0] if len(saved_tables) == 1 else None,
+            user_id=effective_user_id,
+        )
+
+    async def get_column_masking(
+        self,
+        kb_id: uuid.UUID,
+        user_id: uuid.UUID,
+        table_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return per-user, per-KB column masking toggles."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+        from sqlalchemy import select, and_, func
+        from ..models.column_masking import DBKBColumnMasking
+
+        conds = [
+            DBKBColumnMasking.user_id == user_id,
+            DBKBColumnMasking.db_knowledgebase_id == kb_id,
+            DBKBColumnMasking.is_masked.is_(True),
+        ]
+        if table_name:
+            conds.append(func.lower(DBKBColumnMasking.table_name) == table_name.lower())
+
+        res = await self.db.execute(
+            select(DBKBColumnMasking)
+            .where(and_(*conds))
+            .order_by(DBKBColumnMasking.table_name.asc(), DBKBColumnMasking.column_name.asc())
+        )
+        rows = res.scalars().all()
+
+        items: List[Dict[str, Any]] = []
+        masking_map: Dict[str, Dict[str, bool]] = {}
+        masked_count = 0
+        for rec in rows:
+            is_masked = bool(rec.is_masked)
+            if is_masked:
+                masked_count += 1
+            items.append(
+                {
+                    "table_name": rec.table_name,
+                    "column_name": rec.column_name,
+                    "is_masked": is_masked,
+                }
+            )
+            masking_map.setdefault(rec.table_name, {})[rec.column_name] = is_masked
+
+        return {
+            "success": True,
+            "db_knowledgebase_id": kb_id,
+            "user_id": user_id,
+            "items": items,
+            "masking_map": masking_map,
+            "masked_count": masked_count,
+        }
+
+    async def _apply_column_masking_toggle(
+        self,
+        *,
+        tenant_uuid: uuid.UUID,
+        user_id: uuid.UUID,
+        kb_id: uuid.UUID,
+        table_name: str,
+        column_name: str,
+        is_masked: bool,
+    ) -> None:
+        """Store only active (is_masked=True) rows; delete row when unmasked (is_masked=False)."""
+        from sqlalchemy import and_, delete, func
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from ..models.column_masking import DBKBColumnMasking
+
+        if is_masked:
+            stmt = pg_insert(DBKBColumnMasking).values(
+                id=uuid.uuid4(),
+                tenant_id=tenant_uuid,
+                user_id=user_id,
+                db_knowledgebase_id=kb_id,
+                table_name=table_name,
+                column_name=column_name,
+                is_masked=True,
+            ).on_conflict_do_update(
+                constraint="uq_db_kb_col_masking_user_kb_tbl_col",
+                set_={
+                    "is_masked": True,
+                    "updated_at": func.now(),
+                },
+            )
+            await self.db.execute(stmt)
+        else:
+            await self.db.execute(
+                delete(DBKBColumnMasking).where(
+                    and_(
+                        DBKBColumnMasking.user_id == user_id,
+                        DBKBColumnMasking.db_knowledgebase_id == kb_id,
+                        func.lower(DBKBColumnMasking.table_name) == table_name.lower(),
+                        func.lower(DBKBColumnMasking.column_name) == column_name.lower(),
+                    )
+                )
+            )
+
+    async def save_column_masking(
+        self,
+        kb_id: uuid.UUID,
+        user_id: uuid.UUID,
+        items: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Persist per-user, per-KB active column masking rows (only is_masked=True rows are stored)."""
+        entity = await self.repo.get_by_id(kb_id)
+        if not entity:
+            raise TenantMismatchError(detail=f"Database knowledgebase '{kb_id}' not found.")
+
+        from sqlalchemy import and_, delete
+        from ..models.column_masking import DBKBColumnMasking
+
+        tenant_uuid = uuid.UUID(str(self.tenant_id))
+        for item in items:
+            t_n = str(item.get("table_name") or "").strip()
+            c_n = str(item.get("column_name") or "").strip()
+            if not t_n or not c_n:
+                continue
+            await self._apply_column_masking_toggle(
+                tenant_uuid=tenant_uuid,
+                user_id=user_id,
+                kb_id=kb_id,
+                table_name=t_n,
+                column_name=c_n,
+                is_masked=bool(item.get("is_masked", False)),
+            )
+
+        # Clean up any legacy is_masked=False rows for this user + KB
+        await self.db.execute(
+            delete(DBKBColumnMasking).where(
+                and_(
+                    DBKBColumnMasking.user_id == user_id,
+                    DBKBColumnMasking.db_knowledgebase_id == kb_id,
+                    DBKBColumnMasking.is_masked.is_(False),
+                )
+            )
+        )
+
+        await self.db.commit()
+        return await self.get_column_masking(kb_id=kb_id, user_id=user_id)
 
     async def verify_column_mappings(
         self,
