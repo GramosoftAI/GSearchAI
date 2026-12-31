@@ -9,6 +9,7 @@ from collections import OrderedDict
 
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient
 from app.core.config import get_settings
+from app.core.observability import safe_span_update, stage_span
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -157,6 +158,48 @@ class QueryRouter:
         """
         Main query routing entry point. Executes a multi-stage routing strategy.
         """
+        with stage_span(
+            "rag_query_routing",
+            metadata={"has_tenant": bool(tenant_id)},
+            omit_content=True,
+        ) as sp:
+            res = await self._route_query_impl(query, tenant_id=tenant_id, user_id=user_id)
+            if sp is not None:
+                src = getattr(res, "source", "") or ""
+                reason = getattr(res, "reason", "") or ""
+                if src == "cache":
+                    resolution = "cache_hit"
+                    llm_used = False
+                elif src == "mock":
+                    resolution = "template_match"
+                    llm_used = False
+                elif src in ("hardcoded_analytics", "regex_business", "regex_deterministic"):
+                    resolution = "deterministic_regex"
+                    llm_used = False
+                elif reason.startswith("Structured Identifier match"):
+                    resolution = "identifier_match"
+                    llm_used = False
+                elif reason == "Default fallback":
+                    resolution = "fallback"
+                    llm_used = True
+                else:
+                    resolution = "llm"
+                    llm_used = True
+                safe_span_update(
+                    sp,
+                    metadata={
+                        "resolution": resolution,
+                        "source": src or "unknown",
+                        "intent": res.intent.name if getattr(res, "intent", None) else "UNKNOWN",
+                        "confidence": float(getattr(res, "confidence", 0.0) or 0.0),
+                        "llm_used": llm_used,
+                        "requested_entity_count": len(getattr(res, "requested_entities", None) or []),
+                        "requested_group_count": len(getattr(res, "requested_groups", None) or []),
+                    },
+                )
+            return res
+
+    async def _route_query_impl(self, query: str, tenant_id: Optional[str] = None, user_id: Optional[str] = None) -> RouteResult:
         start_time = time.perf_counter()
         query_strip = query.strip()
         query_lower = query_strip.lower()
@@ -327,6 +370,20 @@ class QueryRouter:
         """
         Extracts keywords, entities, and intent for better downstream retrieval.
         """
+        with stage_span("rag_query_rewriting", omit_content=True) as sp:
+            parsed = await self._rewrite_query_impl(query, tenant_id=tenant_id, user_id=user_id)
+            safe_span_update(
+                sp,
+                metadata={
+                    "keyword_count": len(parsed.get("keywords") or []),
+                    "entity_count": len(parsed.get("entities") or []),
+                    "has_date_filter": bool(parsed.get("date_filter")),
+                    "has_intent": bool(parsed.get("intent")),
+                },
+            )
+            return parsed
+
+    async def _rewrite_query_impl(self, query: str, tenant_id: Optional[str] = None, user_id: Optional[str] = None) -> dict:
         current_time = datetime.now().strftime("%A, %B %d, %Y %I:%M %p")
         prompt = f"""
 Rewrite this user query for enterprise RAG retrieval.
@@ -389,6 +446,19 @@ Return ONLY valid JSON in this exact format, with no markdown formatting, explan
         """
         Use LLM to determine the user's intent for complex queries.
         """
+        with stage_span("rag_query_classification", omit_content=True) as sp:
+            res = await self._llm_classify_impl(query, rewritten, tenant_id=tenant_id, user_id=user_id)
+            safe_span_update(
+                sp,
+                metadata={
+                    "intent": res.intent.name if getattr(res, "intent", None) else "UNKNOWN",
+                    "confidence": float(getattr(res, "confidence", 0.0) or 0.0),
+                    "source": getattr(res, "source", "llm"),
+                },
+            )
+            return res
+
+    async def _llm_classify_impl(self, query: str, rewritten: dict, tenant_id: Optional[str] = None, user_id: Optional[str] = None) -> RouteResult:
         current_time = datetime.now().strftime("%A, %B %d, %Y %I:%M %p")
         prompt = f"""
 You are an enterprise RAG router.

@@ -173,7 +173,7 @@ class UniversalAIGatewayClient:
             _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
             request_id=ctx.request_id,
         )
-        sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db)
+        sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db, retain_scope=True)
         obs = start_gateway_observation(
             operation=op.value,
             context=ctx,
@@ -265,9 +265,10 @@ class UniversalAIGatewayClient:
                 production_ready=PROVENANCE_PRODUCTION_READY,
                 outcome="ok",
             )
+            restored_content = self._egress.restore_for_dispatch(sanitized, raw_result.content, ctx=ctx)
             return TextGenerationResponse(
                 request_id=ctx.request_id,
-                content=raw_result.content,
+                content=restored_content,
                 metadata=raw_result.metadata,
                 usage=raw_result.usage,
                 egress=sanitized.egress_summary,
@@ -278,6 +279,7 @@ class UniversalAIGatewayClient:
                 obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
             raise
         finally:
+            self._egress.release_scope(sanitized)
             obs.close()
 
     async def generate_with_usage(
@@ -294,7 +296,7 @@ class UniversalAIGatewayClient:
             _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
             request_id=ctx.request_id,
         )
-        sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db)
+        sanitized = await self._egress.sanitize_text_request(request, operation=op, db=db, retain_scope=True)
         obs = start_gateway_observation(
             operation=op.value,
             context=ctx,
@@ -394,9 +396,10 @@ class UniversalAIGatewayClient:
                 production_ready=PROVENANCE_PRODUCTION_READY,
                 outcome="ok",
             )
+            restored_content = self._egress.restore_for_dispatch(sanitized, raw_result.content, ctx=ctx)
             return GenerationWithUsageResponse(
                 request_id=ctx.request_id,
-                content=raw_result.content,
+                content=restored_content,
                 metadata=raw_result.metadata,
                 usage=raw_result.usage,
                 egress=sanitized.egress_summary,
@@ -407,6 +410,7 @@ class UniversalAIGatewayClient:
                 obs.record_error(exc, cancelled=isinstance(exc, asyncio.CancelledError))
             raise
         finally:
+            self._egress.release_scope(sanitized)
             obs.close()
 
     async def stream_text(
@@ -424,7 +428,7 @@ class UniversalAIGatewayClient:
             _dispatch_cap=_GATEWAY_DISPATCH_CAPABILITY,
             request_id=ctx.request_id,
         )
-        sanitized = await self._egress.sanitize_stream_request(request, db=db)
+        sanitized = await self._egress.sanitize_stream_request(request, db=db, retain_scope=True)
         obs = start_gateway_observation(
             operation=op.value,
             context=ctx,
@@ -435,6 +439,8 @@ class UniversalAIGatewayClient:
 
         stream_hasher = hashlib.sha256()
         stream_text_chunks: list[str] = []
+        restore_active = self._egress.has_active_scope(sanitized)
+        restore_buf = ""
         last_meta: Optional[ProviderResponseMetadata] = None
         last_usage = None
         final_finish_reason: Optional[str] = None
@@ -501,12 +507,28 @@ class UniversalAIGatewayClient:
                             obs.mark_first_token()
                             stream_hasher.update(chunk.text_delta.encode("utf-8"))
                             stream_text_chunks.append(chunk.text_delta)
-                        yield StreamEvent(
-                            request_id=ctx.request_id,
-                            kind="delta",
-                            text_delta=chunk.text_delta,
-                            metadata=chunk.metadata,
-                        )
+                        emit_delta = chunk.text_delta
+                        if restore_active and chunk.text_delta:
+                            restore_buf += chunk.text_delta
+                            cut = len(restore_buf)
+                            last_lt = restore_buf.rfind("<")
+                            if last_lt != -1:
+                                last_gt = restore_buf.rfind(">", last_lt)
+                                if last_gt == -1 and (len(restore_buf) - last_lt) <= 72:
+                                    cut = last_lt
+                            if cut > 0:
+                                ready = restore_buf[:cut]
+                                restore_buf = restore_buf[cut:]
+                                emit_delta = self._egress.restore_for_dispatch(sanitized, ready, ctx=ctx)
+                            else:
+                                emit_delta = ""
+                        if emit_delta or not restore_active:
+                            yield StreamEvent(
+                                request_id=ctx.request_id,
+                                kind="delta",
+                                text_delta=emit_delta,
+                                metadata=chunk.metadata,
+                            )
                     elif chunk.kind == "usage":
                         if saw_usage:
                             raise ProviderExecutionError(
@@ -597,6 +619,16 @@ class UniversalAIGatewayClient:
                             },
                             stream_text_preview=full_streamed_text,
                         )
+                        if restore_active and restore_buf:
+                            flushed = self._egress.restore_for_dispatch(sanitized, restore_buf, ctx=ctx)
+                            restore_buf = ""
+                            if flushed:
+                                yield StreamEvent(
+                                    request_id=ctx.request_id,
+                                    kind="delta",
+                                    text_delta=flushed,
+                                    metadata=chunk.metadata,
+                                )
                         yield StreamEvent(
                             request_id=ctx.request_id,
                             kind="complete",
@@ -700,6 +732,7 @@ class UniversalAIGatewayClient:
                 if not completed and not failed and not cancelled:
                     cancelled = True
                     obs.record_error("StreamClosedEarly", cancelled=True)
+                self._egress.release_scope(sanitized)
                 obs.close()
                 if completed and not failed and not cancelled:
                     log_gateway_event(

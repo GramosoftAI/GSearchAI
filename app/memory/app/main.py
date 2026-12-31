@@ -38,11 +38,21 @@ import asyncio
 import logging
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timezone
-from fastapi import FastAPI, BackgroundTasks
+from fastapi import FastAPI, BackgroundTasks, Request
 from pydantic import BaseModel
 from sqlalchemy import select, delete
 from neo4j import AsyncGraphDatabase
 from dotenv import load_dotenv
+
+from app.core.observability import (
+    capture_trace_correlation,
+    extract_traceparent,
+    safe_span_update,
+    shutdown_langfuse_observability,
+    stage_span,
+    validate_langfuse_startup,
+    workflow_trace,
+)
 
 # Ensure current directory is in sys.path so 'schema' is importable when run from root
 import sys
@@ -831,13 +841,21 @@ async def _query_graph_relations(tenant_id: str, user_id: str, agent_id: str, co
 async def startup_event():
     logger.info("[STARTUP] Initializing Relational DB schemas...")
     await init_db()
-    logger.info("[STARTUP] Memory Core API ready.") 
+    try:
+        validate_langfuse_startup()
+    except Exception as exc:
+        logger.debug(f"[STARTUP] Langfuse observability startup check ignored: {type(exc).__name__}")
+    logger.info("[STARTUP] Memory Core API ready.")
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     logger.info("[SHUTDOWN] Closing Neo4j Driver Connection...")
     await neo4j_driver.close()
+    try:
+        await shutdown_langfuse_observability()
+    except Exception as exc:
+        logger.debug(f"[SHUTDOWN] Langfuse observability shutdown ignored: {type(exc).__name__}")
     logger.info("[SHUTDOWN] Neo4j Driver closed successfully.")
 
 
@@ -845,10 +863,11 @@ async def shutdown_event():
 # API ENDPOINTS
 # ============================================================================
 @app.post("/api/v1/memory/process-turn")
-async def process_turn(payload: MemoryProcessRequest):
+async def process_turn(payload: MemoryProcessRequest, request: Request = None):
     import uuid as _uuid
     from app.core.llm.deepinfra_runtime import build_trusted_privacy_context, privacy_request_context
 
+    corr = extract_traceparent(dict(request.headers)) if request is not None else None
     pgw_ctx = build_trusted_privacy_context(
         request_id=payload.request_id or f"mem-proc-{_uuid.uuid4().hex}",
         tenant_id=payload.tenant_id,
@@ -858,61 +877,98 @@ async def process_turn(payload: MemoryProcessRequest):
         source_module="memory_api",
         purpose="memory_process_turn",
     )
-    with privacy_request_context(pgw_ctx):
-        return await _process_turn_with_context(payload)
+    async with workflow_trace(
+        name="memory_api_process_turn",
+        module="memory_api",
+        entry_point="memory_api.process_turn",
+        tenant_id=payload.tenant_id,
+        user_id=payload.user_id,
+        agent_id=payload.agent_id,
+        session_id=payload.session_id,
+        request_id=pgw_ctx.request_id,
+        correlation=corr,
+        link_as_child=True,
+        omit_content=True,
+        metadata={"has_traceparent": bool(corr and corr.traceparent)},
+    ) as obs:
+        with privacy_request_context(pgw_ctx):
+            result = await _process_turn_with_context(payload)
+        obs.set_output(
+            {
+                "status": result.get("status"),
+                "is_feedback_only": bool(result.get("is_feedback_only", False)),
+                "is_history_query": bool(result.get("is_history_query", False)),
+                "has_guidance_context": bool(result.get("guidance_context")),
+            }
+        )
+        return result
 
 
 async def _process_turn_with_context(payload: MemoryProcessRequest):
-    if _is_delete_statement(payload.query):
-        is_feedback_only = True
-    else:
-        # ---------------------------------------------------------------
-        # DETERMINISTIC GUARDS (prevent LLM misclassification)
-        # These checks run BEFORE the LLM call to catch obvious cases
-        # where the small triage model gets confused by imperative verbs
-        # like "Trace", "Describe", "Compare", "Detail", "Explain".
-        # ---------------------------------------------------------------
-        query_stripped = payload.query.strip()
-        word_count = len(query_stripped.split())
-
-        # Guard 1: If it looks like a question (starts with question word
-        #          or ends with '?'), it is NEVER feedback.
-        if _QUESTION_INDICATOR.search(query_stripped):
-            logger.info(f"[process-turn] Deterministic guard: question indicator matched → NORMAL_QUERY | query={query_stripped[:80]!r}")
-            is_feedback_only = False
-
-        # Guard 2: Long messages (>20 words) are almost never simple
-        #          preference statements — they are analytical queries.
-        elif word_count > 20:
-            logger.info(f"[process-turn] Deterministic guard: long query ({word_count} words) → NORMAL_QUERY | query={query_stripped[:80]!r}")
-            is_feedback_only = False
-
-        # Guard 3: Use existing deterministic preference detector.
-        #          If the regex says it IS a preference, trust it.
-        elif _is_deterministic_preference_statement(query_stripped):
-            logger.info(f"[process-turn] Deterministic guard: preference pattern matched → FEEDBACK_ONLY | query={query_stripped[:80]!r}")
+    with stage_span(
+        "memory_context_processing",
+        metadata={"phase": "triage", "query_word_count": len(payload.query.split())},
+    ) as triage_sp:
+        if _is_delete_statement(payload.query):
             is_feedback_only = True
-
-        # Guard 4: Only call LLM for short, ambiguous statements that
-        #          don't match any deterministic pattern.
+            triage_mode = "delete_heuristic"
         else:
-            triage_prompt = (
-                "You are a precise agent memory router. Analyze the user's message and categorize it.\n\n"
-                "Reply with EXACTLY 'FEEDBACK_ONLY' if the user's message is doing one of the following:\n"
-                "1. Stating a personal fact, instruction, preference, or rule for you to remember (e.g., 'remember that I am a developer', 'from now on, use python', 'always reply in markdown').\n"
-                "2. Providing corrective feedback or adjustments to your behavior.\n"
-                "3. Giving a simple conversational acknowledgement or greeting/closing that does not ask for information (e.g., 'got it', 'thanks', 'ok', 'good job').\n"
-                "4. Requesting to delete, forget, or clear memories (e.g., 'forget my name').\n\n"
-                "Reply with EXACTLY 'NORMAL_QUERY' if the user's message is:\n"
-                "1. Asking a question, requesting information, or looking up facts about the organization, database, documents, or team members (e.g., 'who is CCO', 'tell me about Arun', 'who is CEO', 'what is the capital of France').\n"
-                "2. Directing you to analyze data, search documents, or extract records.\n"
-                "3. Stating a short keyword, search term, ID, serial number, or code (e.g., 'SL.NO 5402', '5402', 'ID-203', 'invoice').\n\n"
-                "CRITICAL: If the message is a question, search query, serial number, ID, code, or generic keyword (even if it is extremely short or lacks grammar/question words), you MUST output 'NORMAL_QUERY'.\n"
-                "Output ONLY the category name ('FEEDBACK_ONLY' or 'NORMAL_QUERY') with no other text, explanation, or quotes."
-            )
-            triage_decision, usage_triage = await run_llm_completion(triage_prompt, f"<user_message>\n{payload.query}\n</user_message>", priority="live")
-            is_feedback_only = "FEEDBACK_ONLY" in triage_decision
-            asyncio.create_task(log_telemetry_to_backend(payload.tenant_id, payload.user_id, usage_triage, "Episodic Triage", payload.query))
+            # ---------------------------------------------------------------
+            # DETERMINISTIC GUARDS (prevent LLM misclassification)
+            # These checks run BEFORE the LLM call to catch obvious cases
+            # where the small triage model gets confused by imperative verbs
+            # like "Trace", "Describe", "Compare", "Detail", "Explain".
+            # ---------------------------------------------------------------
+            query_stripped = payload.query.strip()
+            word_count = len(query_stripped.split())
+
+            # Guard 1: If it looks like a question (starts with question word
+            #          or ends with '?'), it is NEVER feedback.
+            if _QUESTION_INDICATOR.search(query_stripped):
+                logger.info(f"[process-turn] Deterministic guard: question indicator matched → NORMAL_QUERY | query={query_stripped[:80]!r}")
+                is_feedback_only = False
+                triage_mode = "question_guard"
+
+            # Guard 2: Long messages (>20 words) are almost never simple
+            #          preference statements — they are analytical queries.
+            elif word_count > 20:
+                logger.info(f"[process-turn] Deterministic guard: long query ({word_count} words) → NORMAL_QUERY | query={query_stripped[:80]!r}")
+                is_feedback_only = False
+                triage_mode = "long_query_guard"
+
+            # Guard 3: Use existing deterministic preference detector.
+            #          If the regex says it IS a preference, trust it.
+            elif _is_deterministic_preference_statement(query_stripped):
+                logger.info(f"[process-turn] Deterministic guard: preference pattern matched → FEEDBACK_ONLY | query={query_stripped[:80]!r}")
+                is_feedback_only = True
+                triage_mode = "preference_pattern"
+
+            # Guard 4: Only call LLM for short, ambiguous statements that
+            #          don't match any deterministic pattern.
+            else:
+                triage_prompt = (
+                    "You are a precise agent memory router. Analyze the user's message and categorize it.\n\n"
+                    "Reply with EXACTLY 'FEEDBACK_ONLY' if the user's message is doing one of the following:\n"
+                    "1. Stating a personal fact, instruction, preference, or rule for you to remember (e.g., 'remember that I am a developer', 'from now on, use python', 'always reply in markdown').\n"
+                    "2. Providing corrective feedback or adjustments to your behavior.\n"
+                    "3. Giving a simple conversational acknowledgement or greeting/closing that does not ask for information (e.g., 'got it', 'thanks', 'ok', 'good job').\n"
+                    "4. Requesting to delete, forget, or clear memories (e.g., 'forget my name').\n\n"
+                    "Reply with EXACTLY 'NORMAL_QUERY' if the user's message is:\n"
+                    "1. Asking a question, requesting information, or looking up facts about the organization, database, documents, or team members (e.g., 'who is CCO', 'tell me about Arun', 'who is CEO', 'what is the capital of France').\n"
+                    "2. Directing you to analyze data, search documents, or extract records.\n"
+                    "3. Stating a short keyword, search term, ID, serial number, or code (e.g., 'SL.NO 5402', '5402', 'ID-203', 'invoice').\n\n"
+                    "CRITICAL: If the message is a question, search query, serial number, ID, code, or generic keyword (even if it is extremely short or lacks grammar/question words), you MUST output 'NORMAL_QUERY'.\n"
+                    "Output ONLY the category name ('FEEDBACK_ONLY' or 'NORMAL_QUERY') with no other text, explanation, or quotes."
+                )
+                triage_decision, usage_triage = await run_llm_completion(triage_prompt, f"<user_message>\n{payload.query}\n</user_message>", priority="live")
+                is_feedback_only = "FEEDBACK_ONLY" in triage_decision
+                triage_mode = "llm_triage"
+                asyncio.create_task(log_telemetry_to_backend(payload.tenant_id, payload.user_id, usage_triage, "Episodic Triage", payload.query))
+
+        safe_span_update(
+            triage_sp,
+            output={"triage_mode": triage_mode, "is_feedback_only": is_feedback_only},
+        )
 
     if is_feedback_only:
         return {
@@ -928,40 +984,61 @@ async def _process_turn_with_context(payload: MemoryProcessRequest):
     graph_context_elements = []
 
     if is_history_query:
-        async with AsyncSessionLocal() as db:
-            query_stmt = (
-                select(EpisodicMemory.summarization)
-                .filter(
-                    EpisodicMemory.tenant_id == payload.tenant_id,
-                    EpisodicMemory.user_id == payload.user_id,
-                    EpisodicMemory.agent_id == payload.agent_id
+        with stage_span(
+            "memory_context_processing",
+            metadata={"phase": "session_history_lookup", "limit": 5},
+        ) as hist_sp:
+            async with AsyncSessionLocal() as db:
+                query_stmt = (
+                    select(EpisodicMemory.summarization)
+                    .filter(
+                        EpisodicMemory.tenant_id == payload.tenant_id,
+                        EpisodicMemory.user_id == payload.user_id,
+                        EpisodicMemory.agent_id == payload.agent_id
+                    )
+                    .order_by(EpisodicMemory.created_at.desc())
+                    .limit(5)
                 )
-                .order_by(EpisodicMemory.created_at.desc())
-                .limit(5)
-            )
-            result = await db.execute(query_stmt)
-            matched = result.scalars().all()
-            guidance_blocks = list(reversed([s for s in matched if s]))
+                result = await db.execute(query_stmt)
+                matched = result.scalars().all()
+                guidance_blocks = list(reversed([s for s in matched if s]))
+            safe_span_update(hist_sp, output={"matched_count": len(guidance_blocks)})
 
-        graph_context_elements = await query_session_history_graph(
-            payload.tenant_id, payload.user_id, payload.agent_id, payload.session_id
-        )
+        with stage_span(
+            "memory_graph_lookup",
+            metadata={"mode": "session_history"},
+        ) as graph_sp:
+            graph_context_elements = await query_session_history_graph(
+                payload.tenant_id, payload.user_id, payload.agent_id, payload.session_id
+            )
+            safe_span_update(graph_sp, output={"fact_count": len(graph_context_elements)})
 
     else:
-        query_embedding = await get_embedding(payload.query, priority="live")
-        async with AsyncSessionLocal() as db:
-            query_stmt = (
-                select(EpisodicMemory.summarization)
-                .filter(
-                    EpisodicMemory.tenant_id == payload.tenant_id,
-                    EpisodicMemory.user_id == payload.user_id,
-                    EpisodicMemory.agent_id == payload.agent_id
+        with stage_span(
+            "memory_query_embedding",
+            metadata={"priority": "live", "embed_dim": EMBED_DIM},
+        ) as emb_sp:
+            query_embedding = await get_embedding(payload.query, priority="live")
+            safe_span_update(emb_sp, output={"vector_dim": len(query_embedding)})
+
+        with stage_span(
+            "memory_vector_search",
+            metadata={"limit": 4},
+        ) as vec_sp:
+            async with AsyncSessionLocal() as db:
+                query_stmt = (
+                    select(EpisodicMemory.summarization)
+                    .filter(
+                        EpisodicMemory.tenant_id == payload.tenant_id,
+                        EpisodicMemory.user_id == payload.user_id,
+                        EpisodicMemory.agent_id == payload.agent_id
+                    )
+                    .order_by(EpisodicMemory.summary_vector.cosine_distance(query_embedding))
+                    .limit(4)
                 )
-                .order_by(EpisodicMemory.summary_vector.cosine_distance(query_embedding))
-                .limit(4)
-            )
-            result = await db.execute(query_stmt)
-            guidance_blocks = [s for s in result.scalars().all() if s]
+                result = await db.execute(query_stmt)
+                guidance_blocks = [s for s in result.scalars().all() if s]
+            safe_span_update(vec_sp, output={"matched_count": len(guidance_blocks)})
 
         entity_extraction_prompt = (
             "You are a strict data parsing tool. Extract named entities, key concepts, or topics "
@@ -969,49 +1046,73 @@ async def _process_turn_with_context(payload: MemoryProcessRequest):
             "Return ONLY a JSON object: {\"entities\": [\"entity1\", \"entity2\"]}\n"
             "Example Query: 'what is my 10th grade mark?' -> JSON: {\"entities\": [\"10th grade mark\", \"10th grade\", \"mark\"]}"
         )
-        entities_raw, usage_entities = await run_llm_completion(entity_extraction_prompt, f"<user_query>\n{payload.query}\n</user_query>", priority="live")
-        entity_names = _extract_entity_names(entities_raw)
+        with stage_span(
+            "memory_llm_summarization",
+            metadata={"task": "entity_extraction"},
+        ) as ent_sp:
+            entities_raw, usage_entities = await run_llm_completion(entity_extraction_prompt, f"<user_query>\n{payload.query}\n</user_query>", priority="live")
+            entity_names = _extract_entity_names(entities_raw)
+            safe_span_update(ent_sp, output={"entity_count": len(entity_names)})
         asyncio.create_task(log_telemetry_to_backend(payload.tenant_id, payload.user_id, usage_entities, "Episodic Entity Extraction", payload.query))
 
         if entity_names:
-            graph_context_elements = await _query_graph_relations(
-                payload.tenant_id, payload.user_id, payload.agent_id, entity_names
-            )
-
-    # COMPOUND QUERY SUPPORT: If user is updating a preference AND asking a question in the same turn,
-    # save the preference immediately so it's included in guidance_context for this turn!
-    if _PREFERENCE_PATTERNS.search(payload.query):
-        if _QUESTION_INDICATOR.search(payload.query):
-            logger.info(f"[COMPOUND QUERY BYPASS] Skipping eager preference extraction because query is a question: {payload.query!r}")
-        else:
-            try:
-                logger.info(f"[COMPOUND QUERY] Extracting and saving preference immediately for turn query: {payload.query!r}")
-                save_req = MemorySaveRequest(
-                    query=payload.query,
-                    ai_response="",
-                    session_id=payload.session_id,
-                    agent_id=payload.agent_id,
-                    user_id=payload.user_id,
-                    tenant_id=payload.tenant_id
+            with stage_span(
+                "memory_graph_lookup",
+                metadata={"mode": "entity_relations", "entity_count": len(entity_names)},
+            ) as graph_sp:
+                graph_context_elements = await _query_graph_relations(
+                    payload.tenant_id, payload.user_id, payload.agent_id, entity_names
                 )
-                await save_user_preference(save_req)
-            except Exception as pe:
-                logger.error(f"[COMPOUND QUERY PREFERENCE ERROR] Failed inline preference update: {pe}")
+                safe_span_update(graph_sp, output={"fact_count": len(graph_context_elements)})
 
-    preferences = await get_user_preferences(payload.tenant_id, payload.user_id, payload.agent_id)
+    with stage_span(
+        "memory_context_processing",
+        metadata={"phase": "assembly", "compound_preference_candidate": bool(_PREFERENCE_PATTERNS.search(payload.query))},
+    ) as ctx_sp:
+        # COMPOUND QUERY SUPPORT: If user is updating a preference AND asking a question in the same turn,
+        # save the preference immediately so it's included in guidance_context for this turn!
+        if _PREFERENCE_PATTERNS.search(payload.query):
+            if _QUESTION_INDICATOR.search(payload.query):
+                logger.info(f"[COMPOUND QUERY BYPASS] Skipping eager preference extraction because query is a question: {payload.query!r}")
+            else:
+                try:
+                    logger.info(f"[COMPOUND QUERY] Extracting and saving preference immediately for turn query: {payload.query!r}")
+                    save_req = MemorySaveRequest(
+                        query=payload.query,
+                        ai_response="",
+                        session_id=payload.session_id,
+                        agent_id=payload.agent_id,
+                        user_id=payload.user_id,
+                        tenant_id=payload.tenant_id
+                    )
+                    await save_user_preference(save_req)
+                except Exception as pe:
+                    logger.error(f"[COMPOUND QUERY PREFERENCE ERROR] Failed inline preference update: {pe}")
 
-    guidance_context = ""
-    if preferences or guidance_blocks or graph_context_elements:
-        guidance_context = "## PERSISTENT EPISODIC & USER PREFERENCE CONTEXT\n"
-        if preferences:
-            guidance_context += "### Stored User Profile & Preferences (Active Overrides):\n" + \
-                "\n".join([f"- {p['key']}: {p['value']}" for p in preferences]) + "\n"
-        if guidance_blocks:
-            guidance_context += "### Historic Conversation Summaries:\n" + \
-                "\n".join([f"- {s}" for s in guidance_blocks]) + "\n"
-        if graph_context_elements:
-            guidance_context += "### Knowledge Graph Facts:\n" + \
-                "\n".join([f"- {g}" for g in graph_context_elements])
+        preferences = await get_user_preferences(payload.tenant_id, payload.user_id, payload.agent_id)
+
+        guidance_context = ""
+        if preferences or guidance_blocks or graph_context_elements:
+            guidance_context = "## PERSISTENT EPISODIC & USER PREFERENCE CONTEXT\n"
+            if preferences:
+                guidance_context += "### Stored User Profile & Preferences (Active Overrides):\n" + \
+                    "\n".join([f"- {p['key']}: {p['value']}" for p in preferences]) + "\n"
+            if guidance_blocks:
+                guidance_context += "### Historic Conversation Summaries:\n" + \
+                    "\n".join([f"- {s}" for s in guidance_blocks]) + "\n"
+            if graph_context_elements:
+                guidance_context += "### Knowledge Graph Facts:\n" + \
+                    "\n".join([f"- {g}" for g in graph_context_elements])
+
+        safe_span_update(
+            ctx_sp,
+            output={
+                "preference_count": len(preferences),
+                "episodic_count": len(guidance_blocks),
+                "graph_fact_count": len(graph_context_elements),
+                "has_guidance_context": bool(guidance_context),
+            },
+        )
 
     return {
         "session_id": payload.session_id,
@@ -1023,12 +1124,52 @@ async def _process_turn_with_context(payload: MemoryProcessRequest):
 
 
 @app.post("/api/v1/memory/save-turn")
-async def save_turn(payload: MemorySaveRequest, background_tasks: BackgroundTasks):
-    background_tasks.add_task(async_ingest_turn, payload)
+async def save_turn(payload: MemorySaveRequest, background_tasks: BackgroundTasks, request: Request = None):
+    corr = extract_traceparent(dict(request.headers)) if request is not None else None
+    async with workflow_trace(
+        name="memory_api_save_turn",
+        module="memory_api",
+        entry_point="memory_api.save_turn",
+        tenant_id=payload.tenant_id,
+        user_id=payload.user_id,
+        agent_id=payload.agent_id,
+        session_id=payload.session_id,
+        request_id=payload.request_id,
+        correlation=corr,
+        link_as_child=True,
+        omit_content=True,
+        metadata={
+            "is_feedback_only": bool(payload.is_feedback_only),
+            "has_traceparent": bool(corr and corr.traceparent),
+        },
+    ) as obs:
+        with stage_span(
+            "memory_save_validation",
+            metadata={
+                "is_feedback_only": bool(payload.is_feedback_only),
+                "has_query": bool(payload.query),
+                "has_ai_response": bool(payload.ai_response),
+            },
+        ) as val_sp:
+            safe_span_update(val_sp, output={"valid": True})
+
+        with stage_span("memory_background_scheduling") as sched_sp:
+            bg_corr = capture_trace_correlation(
+                request_id=payload.request_id,
+                source_module="memory_api",
+            )
+            if not (bg_corr.trace_id or bg_corr.traceparent) and corr is not None:
+                bg_corr = corr
+            background_tasks.add_task(async_ingest_turn, payload, trace_correlation=bg_corr)
+            safe_span_update(
+                sched_sp,
+                output={"scheduled": True, "has_traceparent": bool(bg_corr and bg_corr.traceparent)},
+            )
+        obs.set_output({"status": "queued", "has_traceparent": bool(bg_corr and bg_corr.traceparent)})
     return {"status": "queued"}
 
 
-async def async_ingest_turn(payload: MemorySaveRequest):
+async def async_ingest_turn(payload: MemorySaveRequest, trace_correlation: Optional[Any] = None):
     import uuid as _uuid
     from app.core.llm.deepinfra_runtime import build_trusted_privacy_context, privacy_request_context
 
@@ -1041,32 +1182,63 @@ async def async_ingest_turn(payload: MemorySaveRequest):
         source_module="memory_api",
         purpose="memory_save_turn",
     )
-    with privacy_request_context(pgw_ctx):
-        return await _async_ingest_turn_with_context(payload)
+    async with workflow_trace(
+        name="memory_api_async_ingest_turn",
+        module="memory_api",
+        entry_point="memory_api.async_ingest_turn",
+        tenant_id=payload.tenant_id,
+        user_id=payload.user_id,
+        agent_id=payload.agent_id,
+        session_id=payload.session_id,
+        request_id=pgw_ctx.request_id,
+        correlation=trace_correlation,
+        link_as_child=False,
+        is_background_job=True,
+        detach_from_parent=True,
+        reuse_active_trace=False,
+        omit_content=True,
+        flush_on_exit=True,
+        metadata={
+            "is_feedback_only": bool(payload.is_feedback_only),
+            "has_parent_correlation": bool(trace_correlation and getattr(trace_correlation, "trace_id", None)),
+        },
+    ) as obs:
+        with privacy_request_context(pgw_ctx):
+            outcome = await _async_ingest_turn_with_context(payload)
+        obs.set_output(outcome or {"status": "completed"})
+        return outcome
 
 
 async def _async_ingest_turn_with_context(payload: MemorySaveRequest):
-    if payload.is_feedback_only or _is_delete_statement(payload.query):
-        await save_user_preference(payload)
-        return
+    with stage_span(
+        "memory_classification",
+        metadata={"is_feedback_only": bool(payload.is_feedback_only)},
+    ) as cls_sp:
+        if payload.is_feedback_only or _is_delete_statement(payload.query):
+            safe_span_update(cls_sp, output={"disposition": "preference_or_delete"})
+            await save_user_preference(payload)
+            return {"status": "preference_or_delete"}
 
-    user_interaction = f"User: {payload.query}\nAssistant: {payload.ai_response}"
-    
-    # Check if the AI response indicates a failure to find information or missing data
-    if await _is_no_answer_found(payload.ai_response):
-        logger.info(f"[INGEST BYPASS] Skipping memory storage because AI response indicates info is missing or not found: {payload.ai_response!r}")
-        return
+        user_interaction = f"User: {payload.query}\nAssistant: {payload.ai_response}"
 
-    import re
-    query_lower = payload.query.lower().strip()
-    task_verbs_pattern = r"^(list|show|find|calculate|filter|get|summarize|count|group|sort|display)\b"
-    analytical_pattern = r"(where|when|>|<|=|above|below|between|transactions|sales|revenue|discount|price)"
-    
-    is_task_query = re.search(task_verbs_pattern, query_lower) and (re.search(analytical_pattern, query_lower) or any(op in query_lower for op in ['>', '<', '=']))
-    
-    if is_task_query:
-        logger.info(f"[INGEST BYPASS] Skipping memory storage because query is classified as a pure task/analytical query. Word count: {len(payload.query.split())}. Query: {payload.query!r}")
-        return
+        # Check if the AI response indicates a failure to find information or missing data
+        if await _is_no_answer_found(payload.ai_response):
+            logger.info(f"[INGEST BYPASS] Skipping memory storage because AI response indicates info is missing or not found: {payload.ai_response!r}")
+            safe_span_update(cls_sp, output={"disposition": "bypass_no_answer"})
+            return {"status": "skipped_no_answer"}
+
+        import re
+        query_lower = payload.query.lower().strip()
+        task_verbs_pattern = r"^(list|show|find|calculate|filter|get|summarize|count|group|sort|display)\b"
+        analytical_pattern = r"(where|when|>|<|=|above|below|between|transactions|sales|revenue|discount|price)"
+
+        is_task_query = re.search(task_verbs_pattern, query_lower) and (re.search(analytical_pattern, query_lower) or any(op in query_lower for op in ['>', '<', '=']))
+
+        if is_task_query:
+            logger.info(f"[INGEST BYPASS] Skipping memory storage because query is classified as a pure task/analytical query. Word count: {len(payload.query.split())}. Query: {payload.query!r}")
+            safe_span_update(cls_sp, output={"disposition": "bypass_task_query"})
+            return {"status": "skipped_task_query"}
+        safe_span_update(cls_sp, output={"disposition": "episodic_ingest"})
 
     combined_prompt = (
         "Analyze this conversation turn and produce BOTH of the following in ONE JSON response:\n\n"
@@ -1091,43 +1263,71 @@ async def _async_ingest_turn_with_context(payload: MemorySaveRequest):
         '"triplets": [{"subject": "10th grade mark", "relation": "HAS_VALUE", "object": "90%"}]}\n\n'
         f"CONVERSATION:\n{user_interaction}"
     )
-    combined_raw, usage_ingest = await run_llm_completion(
-        "You are a strict extraction system. Return ONLY valid JSON.",
-        combined_prompt,
-        priority="background",
-    )
-    combined_data = _extract_json_block(combined_raw) or {}
+    with stage_span(
+        "memory_llm_summarization",
+        metadata={"task": "turn_summarization_and_triplets", "priority": "background"},
+    ) as sum_sp:
+        combined_raw, usage_ingest = await run_llm_completion(
+            "You are a strict extraction system. Return ONLY valid JSON.",
+            combined_prompt,
+            priority="background",
+        )
+        combined_data = _extract_json_block(combined_raw) or {}
 
-    summary_text = str(combined_data.get("summary", "")).strip()
-    triplets_list = combined_data.get("triplets", [])
-    
+        summary_text = str(combined_data.get("summary", "")).strip()
+        triplets_list = combined_data.get("triplets", [])
+        safe_span_update(
+            sum_sp,
+            output={
+                "has_summary": bool(summary_text and summary_text.lower() != "null"),
+                "triplet_count": len(triplets_list) if isinstance(triplets_list, list) else 0,
+            },
+        )
+
     if (not summary_text or summary_text.lower() == 'null') and not triplets_list:
         logger.info(f"[INGEST BYPASS] Skipping writes because LLM returned empty summary and triplets. Word count: {len(payload.query.split())}. Query: {payload.query!r}")
-        return
+        return {"status": "skipped_empty_extraction"}
 
     if not summary_text:
         summary_text = f"User interacted regarding: {payload.query[:50]}"
 
-    raw_vector = await get_embedding(f"{payload.query} {payload.ai_response}", priority="background")
-    summary_vector = await get_embedding(summary_text, priority="background")
-
-    async with AsyncSessionLocal() as db:
-        new_memory = EpisodicMemory(
-            user_id=payload.user_id,
-            session_id=payload.session_id,
-            tenant_id=payload.tenant_id,
-            agent_id=payload.agent_id,
-            user_query=payload.query,
-            ai_response=payload.ai_response,
-            summarization=summary_text,
-            raw_vector=raw_vector,
-            summary_vector=summary_vector,
-            metadata_json=payload.metadata or {}
+    with stage_span(
+        "memory_embedding_generation",
+        metadata={"embedding_count": 2, "embed_dim": EMBED_DIM, "priority": "background"},
+    ) as emb_sp:
+        raw_vector = await get_embedding(f"{payload.query} {payload.ai_response}", priority="background")
+        summary_vector = await get_embedding(summary_text, priority="background")
+        safe_span_update(
+            emb_sp,
+            output={"raw_dim": len(raw_vector), "summary_dim": len(summary_vector)},
         )
-        db.add(new_memory)
-        await db.commit()
 
-    triplets_json = json.dumps({"triplets": triplets_list})
-    await push_triplets_to_isolated_graph(
-        payload.tenant_id, payload.user_id, payload.agent_id, payload.session_id, triplets_json
-    )
+    with stage_span(
+        "memory_persistence_preparation",
+        metadata={"triplet_count": len(triplets_list) if isinstance(triplets_list, list) else 0},
+    ) as pers_sp:
+        async with AsyncSessionLocal() as db:
+            new_memory = EpisodicMemory(
+                user_id=payload.user_id,
+                session_id=payload.session_id,
+                tenant_id=payload.tenant_id,
+                agent_id=payload.agent_id,
+                user_query=payload.query,
+                ai_response=payload.ai_response,
+                summarization=summary_text,
+                raw_vector=raw_vector,
+                summary_vector=summary_vector,
+                metadata_json=payload.metadata or {}
+            )
+            db.add(new_memory)
+            await db.commit()
+
+        triplets_json = json.dumps({"triplets": triplets_list})
+        await push_triplets_to_isolated_graph(
+            payload.tenant_id, payload.user_id, payload.agent_id, payload.session_id, triplets_json
+        )
+        safe_span_update(
+            pers_sp,
+            output={"persisted_episodic": True, "triplet_count": len(triplets_list) if isinstance(triplets_list, list) else 0},
+        )
+    return {"status": "ingested", "triplet_count": len(triplets_list) if isinstance(triplets_list, list) else 0}

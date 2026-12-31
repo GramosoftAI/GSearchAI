@@ -89,7 +89,9 @@ from ..knowledge_bases.services.scraper_service import ScraperService
 from ...core.observability import (
     capture_trace_correlation,
     extract_traceparent,
+    safe_span_update,
     sanitize_source_label,
+    stage_span,
     workflow_trace,
 )
 
@@ -2093,357 +2095,313 @@ async def instant_ingest_pdf(
 
 
 
-    try:
+    incoming_corr = extract_traceparent(dict(request.headers))
+    route_exc: Optional[BaseException] = None
+    route_result: Optional[dict] = None
+    async with workflow_trace(
+        name="agent_instant_ingest_pdf",
+        module="agents",
+        entry_point="http_agent_ingest_pdf",
+        correlation=incoming_corr,
+        omit_content=True,
+        metadata={"processing_mode": "background"},
+    ) as obs:
+        try:
+            tenant_id, user_id = get_tenant_and_user(request)
 
+            val_exc: Optional[BaseException] = None
+            content = b""
+            filename = ""
+            is_spreadsheet = False
+            is_document = False
+            replaced_existing = False
+            with stage_span(
+                "agent_pdf_ingest_validation",
+                metadata={"processing_mode": "background"},
+                omit_content=True,
+            ) as val_sp:
+                try:
+                    filename = file.filename
+                    ext = filename.lower().split(".")[-1]
+                    if ext not in ["pdf", "csv", "xlsx", "xls", "docx", "doc", "txt", "md"]:
+                        safe_span_update(
+                            val_sp,
+                            metadata={
+                                "success": False,
+                                "resolution": "unsupported_format",
+                                "duplicate_rejected": False,
+                                "replaced_existing": False,
+                                "error_type": "HTTPException",
+                            },
+                        )
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Unsupported file format. Supported formats: PDF, CSV, Excel (.xlsx, .xls), DOCX, DOC, TXT, MD"
+                        )
 
+                    content = await file.read()
 
-        tenant_id, user_id = get_tenant_and_user(request)
+                    import hashlib
+                    import uuid
+                    file_hash = hashlib.sha256(content).hexdigest()
 
+                    async with AsyncSessionLocal() as db:
+                        from sqlalchemy import select, or_
+                        from app.modules.knowledge_bases.models import KnowledgeBase
+                        from ...core.s3 import S3StorageService
 
+                        s3_service = S3StorageService()
+                        s3_url = s3_service.get_s3_url(str(tenant_id), filename)
+                        is_spreadsheet = filename.lower().endswith(('.csv', '.xls', '.xlsx'))
+                        is_document = filename.lower().endswith(('.doc', '.docx', '.txt', '.md'))
+                        kb_name = f"Spreadsheet: {filename}" if is_spreadsheet else (f"Document: {filename}" if is_document else f"PDF: {filename}")
 
+                        stmt = select(KnowledgeBase).where(
+                            KnowledgeBase.tenant_id == uuid.UUID(tenant_id),
+                            KnowledgeBase.file_hash == file_hash,
+                            KnowledgeBase.is_active == True
+                        )
+                        res = await db.execute(stmt)
+                        existing_kb = res.scalars().first()
+                        if existing_kb:
+                            logger.info(f"Duplicate file hash detected in instant_ingest_pdf for tenant {tenant_id}: {filename} (Hash: {file_hash}). Rejecting upload.")
+                            safe_span_update(
+                                val_sp,
+                                metadata={
+                                    "success": False,
+                                    "resolution": "duplicate_rejected",
+                                    "file_size_bytes": len(content),
+                                    "duplicate_rejected": True,
+                                    "replaced_existing": False,
+                                    "error_type": "HTTPException",
+                                },
+                            )
+                            raise HTTPException(
+                                status_code=400,
+                                detail="File already uploaded. Duplicates are not allowed."
+                            )
 
+                        stmt_modified = select(KnowledgeBase).where(
+                            KnowledgeBase.tenant_id == uuid.UUID(tenant_id),
+                            KnowledgeBase.is_active == True,
+                            or_(
+                                KnowledgeBase.s3_path == s3_url,
+                                KnowledgeBase.name == kb_name
+                            )
+                        )
+                        res_modified = await db.execute(stmt_modified)
+                        existing_kb_modified = res_modified.scalars().first()
+                        if existing_kb_modified:
+                            logger.info(f"Modified file upload detected for {filename}. Deleting old KB {existing_kb_modified.id} before re-ingestion.")
+                            from app.modules.knowledge_bases.service import KnowledgeBaseService
+                            kb_service = KnowledgeBaseService(db, tenant_id)
+                            await kb_service.delete_kb(str(existing_kb_modified.id), user_id=user_id)
+                            replaced_existing = True
 
+                    file_category = "spreadsheet" if is_spreadsheet else ("document" if is_document else "pdf")
+                    safe_span_update(
+                        val_sp,
+                        metadata={
+                            "success": True,
+                            "resolution": "validated",
+                            "file_size_bytes": len(content),
+                            "file_category": file_category,
+                            "duplicate_rejected": False,
+                            "replaced_existing": replaced_existing,
+                        },
+                    )
+                except Exception as exc:
+                    val_exc = exc
+                    if not isinstance(exc, HTTPException):
+                        safe_span_update(
+                            val_sp,
+                            metadata={
+                                "success": False,
+                                "resolution": "validation_error",
+                                "error_type": type(exc).__name__,
+                            },
+                        )
+            if val_exc is not None:
+                raise val_exc
 
+            upload_exc: Optional[BaseException] = None
+            with stage_span(
+                "agent_pdf_ingest_upload",
+                metadata={"file_size_bytes": len(content)},
+                omit_content=True,
+            ) as upload_sp:
+                try:
+                    from ...core.s3 import S3StorageService
+                    s3_service = S3StorageService()
+                    await s3_service.store_file_if_not_duplicate(str(tenant_id), filename, content)
+                    safe_span_update(
+                        upload_sp,
+                        metadata={"success": True, "file_size_bytes": len(content)},
+                    )
+                except Exception as exc:
+                    upload_exc = exc
+                    safe_span_update(
+                        upload_sp,
+                        metadata={
+                            "success": False,
+                            "file_size_bytes": len(content),
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+            if upload_exc is not None:
+                raise upload_exc
 
-        filename = file.filename
+            from app.modules.jobs.service import JobService
+            from app.modules.jobs.schemas import JobCreate
+            from app.modules.jobs.worker import run_pdf_ingestion_job
+            from ...core.pdf_extractor import PDFExtractor
 
+            sched_exc: Optional[BaseException] = None
+            job_id = ""
+            extraction_mode = "pdf_ingestion"
+            with stage_span(
+                "agent_pdf_ingest_background_scheduling",
+                metadata={"processing_mode": "background"},
+                omit_content=True,
+            ) as sched_sp:
+                try:
+                    async with AsyncSessionLocal() as db:
+                        await db.execute(
+                            text("SELECT set_config('app.current_tenant', :tenant_id, false)"),
+                            {"tenant_id": str(tenant_id)}
+                        )
 
+                        agent_service = AgentService(db, tenant_id)
+                        agent_result = await agent_service.get_agent(agent_id)
+                        if not agent_result.get("success"):
+                            raise HTTPException(status_code=404, detail="Agent not found")
 
-        ext = filename.lower().split(".")[-1]
+                        job_service = JobService(db, tenant_id)
+                        is_spreadsheet = filename.lower().endswith(('.csv', '.xls', '.xlsx'))
+                        job_type = "excel_ingestion" if is_spreadsheet else "pdf_ingestion"
+                        extraction_mode = job_type
+                        job_create = JobCreate(job_type=job_type, file_name=filename)
+                        job_result = await job_service.create_job(user_id, job_create)
 
+                        if not job_result.get("success"):
+                            raise HTTPException(status_code=500, detail="Failed to create processing job")
 
+                        job_id = str(job_result["data"]["job"].id)
 
-        if ext not in ["pdf", "csv", "xlsx", "xls", "docx", "doc", "txt", "md"]:
+                    import asyncio
 
+                    def _task_done_cb(task: asyncio.Task):
+                        if task.cancelled():
+                            logger.warning(f"Ingestion task for job {job_id} was cancelled.")
+                            return
+                        exc = task.exception()
+                        if exc:
+                            logger.error(f"Ingestion task for job {job_id} failed with unhandled exception: {exc}", exc_info=exc)
 
+                    parent_corr = extract_traceparent(dict(request.headers))
+                    if not (parent_corr is not None and (parent_corr.trace_id or parent_corr.traceparent)):
+                        parent_corr = capture_trace_correlation(
+                            request_id=request.headers.get("X-Request-ID"),
+                            source_module="agents_routes",
+                        )
+                    corr_kwargs = (
+                        {"trace_correlation": parent_corr}
+                        if (parent_corr is not None and (parent_corr.trace_id or parent_corr.traceparent))
+                        else {}
+                    )
 
-            raise HTTPException(
+                    if is_spreadsheet:
+                        from app.modules.jobs.worker import run_excel_ingestion_job
+                        task = asyncio.create_task(
+                            run_excel_ingestion_job(
+                                tenant_id=str(tenant_id),
+                                user_id=str(user_id),
+                                agent_id=str(agent_id),
+                                job_id=job_id,
+                                filename=filename,
+                                content=content,
+                                **corr_kwargs,
+                            )
+                        )
+                        task.add_done_callback(_task_done_cb)
+                    else:
+                        task = asyncio.create_task(
+                            run_pdf_ingestion_job(
+                                tenant_id=str(tenant_id),
+                                user_id=str(user_id),
+                                agent_id=str(agent_id),
+                                job_id=job_id,
+                                filename=filename,
+                                content=content,
+                                **corr_kwargs,
+                            )
+                        )
+                        task.add_done_callback(_task_done_cb)
 
+                    safe_span_update(
+                        sched_sp,
+                        metadata={
+                            "success": True,
+                            "processing_mode": "background",
+                            "background_scheduled": True,
+                            "extraction_mode": extraction_mode,
+                        },
+                    )
+                except Exception as exc:
+                    sched_exc = exc
+                    safe_span_update(
+                        sched_sp,
+                        metadata={
+                            "success": False,
+                            "processing_mode": "background",
+                            "background_scheduled": False,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+            if sched_exc is not None:
+                raise sched_exc
 
+            safe_span_update(
+                obs.span,
+                metadata={
+                    "success": True,
+                    "processing_mode": "background",
+                    "background_scheduled": True,
+                    "extraction_mode": extraction_mode,
+                },
+            )
+            route_result = {
+                "success": True,
+                "job_id": job_id,
+                "status": "queued",
+                "meta": {"message": "Document ingestion has been queued in the background. Use the job_id to poll for status."}
+            }
 
-                status_code=400,
-
-
-
-                detail="Unsupported file format. Supported formats: PDF, CSV, Excel (.xlsx, .xls), DOCX, DOC, TXT, MD"
-
-
-
+        except HTTPException as exc:
+            route_exc = exc
+            safe_span_update(
+                obs.span,
+                metadata={
+                    "success": False,
+                    "error_type": type(exc).__name__,
+                    "status_code": exc.status_code,
+                },
             )
 
-
-
-
-
-
-
-        content = await file.read()
-
-
-
-        # Calculate file hash
-
-        import hashlib
-
-        import uuid
-
-        file_hash = hashlib.sha256(content).hexdigest()
-
-
-
-        # Check database for duplicate hash
-
-        async with AsyncSessionLocal() as db:
-
-            from sqlalchemy import select, or_
-
-            from app.modules.knowledge_bases.models import KnowledgeBase
-
-            from ...core.s3 import S3StorageService
-
-            
-
-            s3_service = S3StorageService()
-
-            s3_url = s3_service.get_s3_url(str(tenant_id), filename)
-
-            is_spreadsheet = filename.lower().endswith(('.csv', '.xls', '.xlsx'))
-
-            is_document = filename.lower().endswith(('.doc', '.docx', '.txt', '.md'))
-
-            kb_name = f"Spreadsheet: {filename}" if is_spreadsheet else (f"Document: {filename}" if is_document else f"PDF: {filename}")
-
-
-
-            # 1. Check for exact duplicate content first
-
-            stmt = select(KnowledgeBase).where(
-
-                KnowledgeBase.tenant_id == uuid.UUID(tenant_id),
-
-                KnowledgeBase.file_hash == file_hash,
-
-                KnowledgeBase.is_active == True
-
+        except Exception as e:
+            route_exc = HTTPException(status_code=500, detail=str(e))
+            safe_span_update(
+                obs.span,
+                metadata={
+                    "success": False,
+                    "error_type": type(e).__name__,
+                },
             )
-
-            res = await db.execute(stmt)
-
-            existing_kb = res.scalars().first()
-
-            if existing_kb:
-
-                logger.info(f"Duplicate file hash detected in instant_ingest_pdf for tenant {tenant_id}: {filename} (Hash: {file_hash}). Rejecting upload.")
-
-                raise HTTPException(
-
-                    status_code=400,
-
-                    detail="File already uploaded. Duplicates are not allowed."
-
-                )
-
-
-
-            # 2. Check for same filename/s3_url but different hash (modified content)
-
-            stmt_modified = select(KnowledgeBase).where(
-
-                KnowledgeBase.tenant_id == uuid.UUID(tenant_id),
-
-                KnowledgeBase.is_active == True,
-
-                or_(
-
-                    KnowledgeBase.s3_path == s3_url,
-
-                    KnowledgeBase.name == kb_name
-
-                )
-
-            )
-
-            res_modified = await db.execute(stmt_modified)
-
-            existing_kb_modified = res_modified.scalars().first()
-
-            if existing_kb_modified:
-
-                logger.info(f"Modified file upload detected for {filename}. Deleting old KB {existing_kb_modified.id} before re-ingestion.")
-
-                from app.modules.knowledge_bases.service import KnowledgeBaseService
-
-                kb_service = KnowledgeBaseService(db, tenant_id)
-
-                await kb_service.delete_kb(str(existing_kb_modified.id), user_id=user_id)
-
-
-
-        # ----------------------------------------------------
-
-        # S3 STORAGE & DUPLICATE PREVENTION
-
-        # ----------------------------------------------------
-
-        from ...core.s3 import S3StorageService
-
-        s3_service = S3StorageService()
-
-        await s3_service.store_file_if_not_duplicate(str(tenant_id), filename, content)
-
-
-
-
-
-        # ----------------------------------------------------
-
-        # DOCUMENT PIPELINE (BACKGROUND JOBS)
-
-        # ----------------------------------------------------
-
-        from app.modules.jobs.service import JobService
-
-        from app.modules.jobs.schemas import JobCreate
-
-        from app.modules.jobs.worker import run_pdf_ingestion_job
-
-        from ...core.pdf_extractor import PDFExtractor
-
-
-
-        async with AsyncSessionLocal() as db:
-
-            # Set context
-
-            await db.execute(
-
-                text("SELECT set_config('app.current_tenant', :tenant_id, false)"),
-
-                {"tenant_id": str(tenant_id)}
-
-            )
-
-            
-
-            # 1. Verify Agent belongs to User/Tenant
-
-            agent_service = AgentService(db, tenant_id)
-
-            agent_result = await agent_service.get_agent(agent_id)
-
-            if not agent_result.get("success"):
-
-                raise HTTPException(status_code=404, detail="Agent not found")
-
-                
-
-        # 2. Create Job in DB
-
-            job_service = JobService(db, tenant_id)
-
-            is_spreadsheet = filename.lower().endswith(('.csv', '.xls', '.xlsx'))
-
-            job_type = "excel_ingestion" if is_spreadsheet else "pdf_ingestion"
-
-            job_create = JobCreate(job_type=job_type, file_name=filename)
-
-            job_result = await job_service.create_job(user_id, job_create)
-
-            
-
-            if not job_result.get("success"):
-
-                raise HTTPException(status_code=500, detail="Failed to create processing job")
-
-                
-
-            job_id = str(job_result["data"]["job"].id)
-
-            
-
-        # 3. Launch ingestion as an independent async task
-
-        import asyncio
-
-
-
-        def _task_done_cb(task: asyncio.Task):
-
-            """Log any unhandled exception from background ingestion tasks."""
-
-            if task.cancelled():
-
-                logger.warning(f"Ingestion task for job {job_id} was cancelled.")
-
-                return
-
-            exc = task.exception()
-
-            if exc:
-
-                logger.error(f"Ingestion task for job {job_id} failed with unhandled exception: {exc}", exc_info=exc)
-
-
-
-        parent_corr = extract_traceparent(dict(request.headers))
-        if not (parent_corr.trace_id or parent_corr.traceparent):
-            parent_corr = capture_trace_correlation(
-                request_id=request.headers.get("X-Request-ID"),
-                source_module="agents_routes",
-            )
-        corr_kwargs = {"trace_correlation": parent_corr} if (parent_corr.trace_id or parent_corr.traceparent) else {}
-
-        if is_spreadsheet:
-
-            from app.modules.jobs.worker import run_excel_ingestion_job
-
-            task = asyncio.create_task(
-
-                run_excel_ingestion_job(
-
-                    tenant_id=str(tenant_id),
-
-                    user_id=str(user_id),
-
-                    agent_id=str(agent_id),
-
-                    job_id=job_id,
-
-                    filename=filename,
-
-                    content=content,
-
-                    **corr_kwargs,
-
-                )
-
-            )
-
-            task.add_done_callback(_task_done_cb)
-
-        else:
-
-            task = asyncio.create_task(
-
-                run_pdf_ingestion_job(
-
-                    tenant_id=str(tenant_id),
-
-                    user_id=str(user_id),
-
-                    agent_id=str(agent_id),
-
-                    job_id=job_id,
-
-                    filename=filename,
-
-                    content=content,
-
-                    **corr_kwargs,
-
-                )
-
-            )
-
-            task.add_done_callback(_task_done_cb)
-
-
-
-        return {
-
-            "success": True,
-
-            "job_id": job_id,
-
-            "status": "queued",
-
-            "meta": {"message": "Document ingestion has been queued in the background. Use the job_id to poll for status."}
-
-        }
-
-
-
-
-
-
-
-    except HTTPException:
-
-
-
-        raise
-
-
-
-    except Exception as e:
-
-
-
-        logger.error(f"Instant Ingest file error: {e}")
-
-
-
-        raise HTTPException(status_code=500, detail=str(e))
+            logger.error(f"Instant Ingest file error: {e}")
+
+    if route_exc is not None:
+        raise route_exc
+    return route_result
 
 
 

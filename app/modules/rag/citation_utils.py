@@ -15,7 +15,7 @@ STOP_WORDS = {
 }
 
 _HEADER_LINE_RE = re.compile(
-    r'^(?:Topic|Section|Source File|Document [^:]+):\s*.*$',
+    r'^(?:Topic|Section|Source File|Document(?:\s+[^:]+)?):\s*.*$',
     re.IGNORECASE,
 )
 _LIST_PREFIX_RE = re.compile(r'^\s*(?:\d{1,3}[.)]|[-*•])\s+')
@@ -54,6 +54,7 @@ def _clean_unit_text(text: str) -> str:
                 continue
         cleaned_lines.append(s)
     joined = " ".join(cleaned_lines).strip()
+    joined = re.sub(r'</?(?:b|i|u|em|strong|span|code|br)\b[^>]*>', '', joined, flags=re.IGNORECASE)
     joined = re.sub(r'\*\*([^*]+)\*\*', r'\1', joined)
     joined = re.sub(r'__([^_]+)__', r'\1', joined)
     joined = _LIST_PREFIX_RE.sub('', joined).strip()
@@ -326,14 +327,25 @@ def extract_citation_evidence(
     line_start = 1
     line_end = 1
     if supporting_snippets:
-        first_terms = _tokenize_content(supporting_snippets[0])[:6]
-        last_terms = _tokenize_content(supporting_snippets[-1])[:6]
+        norm_snips = [_normalize_for_substring(s) for s in supporting_snippets if _normalize_for_substring(s)]
+        snip_token_sets = [set(_tokenize_content(s)) for s in supporting_snippets]
         matched_line_indices = []
         for l_idx, line in enumerate(lines):
-            line_lower = line.strip().lower()
-            if not line_lower or _HEADER_LINE_RE.match(line.strip()):
+            raw_l = line.strip()
+            if not raw_l or _HEADER_LINE_RE.match(raw_l):
                 continue
-            if any(term in line_lower for term in first_terms) or any(term in line_lower for term in last_terms):
+            l_norm = _normalize_for_substring(raw_l)
+            if not l_norm:
+                continue
+            l_toks = set(_tokenize_content(raw_l))
+            if len(l_norm) >= 12 and any(l_norm in sn or (len(sn) >= 16 and sn in l_norm) for sn in norm_snips):
+                matched_line_indices.append(l_idx + 1)
+                continue
+            if l_toks and any(
+                (len(l_toks & s_toks) >= 2 and (len(l_toks & s_toks) / len(l_toks)) >= 0.60)
+                for s_toks in snip_token_sets
+                if s_toks
+            ):
                 matched_line_indices.append(l_idx + 1)
         if matched_line_indices:
             line_start = matched_line_indices[0]

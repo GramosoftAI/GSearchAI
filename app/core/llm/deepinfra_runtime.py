@@ -131,7 +131,7 @@ _active_privacy_context: ContextVar[Optional[PrivacyRequestContext]] = ContextVa
     default=None,
 )
 
-_runtime_lock = threading.Lock()
+_runtime_lock = threading.RLock()
 _shared_privacy_gateway: Optional[PrivacyGateway] = None
 _shared_deepinfra_gateway_client: Optional[UniversalAIGatewayClient] = None
 

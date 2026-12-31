@@ -7,6 +7,7 @@ from typing import Optional, Dict
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient, strip_think_tags
 from app.core.llm.routing import LLMTask
 from app.core.config import get_settings
+from app.core.observability import safe_span_update, stage_span
 
 logger = logging.getLogger(__name__)
 
@@ -107,15 +108,48 @@ class CypherGenerator:
         cache_key = hashlib.md5(normalized.encode()).hexdigest()
 
         # 1. Cache lookup
-        if cache_key in _cypher_cache:
+        with stage_span(
+            "cypher_cache_lookup",
+            metadata={"llm_used": False},
+            omit_content=True,
+        ) as cache_sp:
+            is_cache_hit = cache_key in _cypher_cache
+            if is_cache_hit:
+                cached_cypher = _cypher_cache[cache_key]
+            safe_span_update(
+                cache_sp,
+                metadata={
+                    "cache_hit": is_cache_hit,
+                    "llm_used": False,
+                    "success": True,
+                    **({"resolution": "cache_hit"} if is_cache_hit else {}),
+                },
+            )
+        if is_cache_hit:
             return CypherResult(
-                cypher=_cypher_cache[cache_key],
+                cypher=cached_cypher,
                 from_template=False,
                 cache_hit=True,
             )
 
         # 2. Template matching — zero LLM cost
-        template_cypher = _match_template(question)
+        with stage_span(
+            "cypher_template_resolution",
+            metadata={"cache_hit": False, "llm_used": False},
+            omit_content=True,
+        ) as tpl_sp:
+            template_cypher = _match_template(question)
+            template_matched = bool(template_cypher)
+            safe_span_update(
+                tpl_sp,
+                metadata={
+                    "cache_hit": False,
+                    "template_matched": template_matched,
+                    "llm_used": False,
+                    "success": True,
+                    **({"resolution": "template_match"} if template_matched else {}),
+                },
+            )
         if template_cypher:
             _cypher_cache[cache_key] = template_cypher
             return CypherResult(cypher=template_cypher, from_template=True, cache_hit=False)
@@ -137,26 +171,95 @@ class CypherGenerator:
 
         user_prompt = f"<user_question>\n{question}\n</user_question>"
 
-        raw = await self.llm.generate_cloud(
-            prompt=user_prompt,
-            system_prompt=system_prompt,
-            model=self.model,
-            task=LLMTask.CYPHER_GENERATION,
-            tenant_id=tenant_id,
-            user_id=user_id,
-        )
+        llm_exc: Optional[BaseException] = None
+        cypher = ""
+        with stage_span(
+            "cypher_llm_generation",
+            metadata={
+                "resolution": "llm",
+                "cache_hit": False,
+                "template_matched": False,
+                "llm_used": True,
+            },
+            omit_content=True,
+        ) as llm_sp:
+            try:
+                raw = await self.llm.generate_cloud(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    model=self.model,
+                    task=LLMTask.CYPHER_GENERATION,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                )
 
-        cypher = strip_think_tags(raw).strip()
+                cypher = strip_think_tags(raw).strip()
 
-        # Strip accidental markdown fences
-        if cypher.startswith("```"):
-            cypher = cypher.split("```")[1]
-            if cypher.startswith("cypher"):
-                cypher = cypher[6:]
-            cypher = cypher.strip()
+                # Strip accidental markdown fences
+                if cypher.startswith("```"):
+                    cypher = cypher.split("```")[1]
+                    if cypher.startswith("cypher"):
+                        cypher = cypher[6:]
+                    cypher = cypher.strip()
+
+                safe_span_update(
+                    llm_sp,
+                    metadata={
+                        "resolution": "llm",
+                        "cache_hit": False,
+                        "template_matched": False,
+                        "llm_used": True,
+                        "success": True,
+                    },
+                )
+            except Exception as exc:
+                llm_exc = exc
+                safe_span_update(
+                    llm_sp,
+                    metadata={
+                        "resolution": "llm",
+                        "cache_hit": False,
+                        "template_matched": False,
+                        "llm_used": True,
+                        "success": False,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+        if llm_exc is not None:
+            raise llm_exc
 
         # 4. Validate before spending answer-generation tokens
-        await self._validate_cypher(cypher, tenant_id=tenant_id)
+        val_exc: Optional[BaseException] = None
+        with stage_span(
+            "cypher_generation_validation",
+            metadata={"resolution": "llm", "llm_used": True},
+            omit_content=True,
+        ) as val_sp:
+            try:
+                await self._validate_cypher(cypher, tenant_id=tenant_id)
+                safe_span_update(
+                    val_sp,
+                    metadata={
+                        "resolution": "llm",
+                        "llm_used": True,
+                        "success": True,
+                        "validation_passed": True,
+                    },
+                )
+            except Exception as exc:
+                val_exc = exc
+                safe_span_update(
+                    val_sp,
+                    metadata={
+                        "resolution": "llm",
+                        "llm_used": True,
+                        "success": False,
+                        "validation_passed": False,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+        if val_exc is not None:
+            raise val_exc
 
         _cypher_cache[cache_key] = cypher
         return CypherResult(cypher=cypher, from_template=False, cache_hit=False)

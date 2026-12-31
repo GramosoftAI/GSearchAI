@@ -151,18 +151,19 @@ FORMATTING RULES
 ==================================================
 Use Markdown tables whenever information is easier to compare in rows and columns.
 Use bullet points when listing multiple items.
+When a bullet point or numbered list item has a label, category, term, or heading followed by an explanation, always bold the label using Markdown double asterisks (e.g., `- **Label:** Explanation.`).
 Use paragraphs for explanations.
 
 Example of a compact, complete list for eligibility/limits:
 Question: Who is eligible for the Senior Plan and what are the restrictions?
 Answer:
-Eligibility:
-- Must be a citizen or permanent resident
-- Must be over 65 years old (as of next birthday)
-- Must intend to travel internationally
-Restrictions:
-- Maximum coverage of $10,000
-- Excludes pre-existing conditions diagnosed within the last 6 months
+**Eligibility:**
+- **Residency:** Must be a citizen or permanent resident.
+- **Age:** Must be over 65 years old (as of next birthday).
+- **Travel intent:** Must intend to travel internationally.
+**Restrictions:**
+- **Coverage limit:** Maximum coverage of $10,000.
+- **Pre-existing conditions:** Excludes conditions diagnosed within the last 6 months.
 
 ==================================================
 SOURCE CITATION RULES (STRICT)

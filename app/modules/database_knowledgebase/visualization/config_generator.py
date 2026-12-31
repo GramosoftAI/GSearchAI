@@ -22,6 +22,7 @@ from app.core.multi_llm.factory import LLMProviderFactory
 from app.core.multi_llm.gateway.gateway import LLMGateway
 from app.core.multi_llm.router.router import LLMRouter
 from app.core.multi_llm.types import LLMRequest, Message, TaskType
+from ..observability.langfuse_bridge import dbkb_stage_span, safe_stage_update
 
 from .models import (
     AnalyticalRole,
@@ -418,54 +419,210 @@ class ChartConfigurationGenerator:
         sample_rows: Optional[List[Dict[str, Any]]] = None,
     ) -> GeneratedChartConfiguration:
         """Generate presentation metadata via LLMGateway with deterministic fallback."""
-        if (
-            not recommendation.can_visualize
-            or recommendation.visualization_kind != VisualizationKind.CHART
-        ):
-            fallback_cfg = self.build_fallback_configuration(recommendation, profile)
-            return GeneratedChartConfiguration(
-                recommendation=recommendation,
-                configuration=fallback_cfg,
-                used_fallback=False,
-                fallback_reason=None,
-            )
+        with dbkb_stage_span(
+            "dbkb_visualization_request",
+            metadata={
+                "can_visualize": bool(recommendation.can_visualize),
+                "is_chart_kind": recommendation.visualization_kind == VisualizationKind.CHART,
+            },
+            omit_content=True,
+        ) as req_sp:
+            if (
+                not recommendation.can_visualize
+                or recommendation.visualization_kind != VisualizationKind.CHART
+            ):
+                fallback_cfg = self.build_fallback_configuration(recommendation, profile)
+                safe_stage_update(
+                    req_sp,
+                    metadata={
+                        "success": True,
+                        "resolution": "deterministic",
+                        "llm_used": False,
+                        "used_fallback": False,
+                        "configuration_generated": True,
+                    },
+                )
+                return GeneratedChartConfiguration(
+                    recommendation=recommendation,
+                    configuration=fallback_cfg,
+                    used_fallback=False,
+                    fallback_reason=None,
+                )
 
-        gateway = self._get_gateway()
-        if gateway is None:
-            fallback_cfg = self.build_fallback_configuration(recommendation, profile)
-            return GeneratedChartConfiguration(
-                recommendation=recommendation,
-                configuration=fallback_cfg,
-                used_fallback=True,
-                fallback_reason="LLMGateway unavailable",
-            )
+            gateway = self._get_gateway()
+            if gateway is None:
+                fallback_cfg = self.build_fallback_configuration(recommendation, profile)
+                safe_stage_update(
+                    req_sp,
+                    metadata={
+                        "success": True,
+                        "resolution": "fallback",
+                        "llm_used": False,
+                        "used_fallback": True,
+                        "configuration_generated": True,
+                        "error_type": "GatewayUnavailable",
+                    },
+                )
+                return GeneratedChartConfiguration(
+                    recommendation=recommendation,
+                    configuration=fallback_cfg,
+                    used_fallback=True,
+                    fallback_reason="LLMGateway unavailable",
+                )
 
-        sanitized_rows = self._sanitize_sample_rows(sample_rows, recommendation, profile)
-        messages = self._build_messages(
-            user_question=user_question,
-            recommendation=recommendation,
-            profile=profile,
-            sanitized_rows=sanitized_rows,
-        )
-        request = LLMRequest(
-            messages=messages,
-            temperature=0.0,
-            max_tokens=self.MAX_OUTPUT_TOKENS,
-            json_schema=ChartConfiguration.model_json_schema(),
-            stream=False,
-            task_type=TaskType.DEFAULT,
-        )
+            with dbkb_stage_span(
+                "dbkb_visualization_context_preparation",
+                omit_content=True,
+            ) as prep_sp:
+                sanitized_rows = self._sanitize_sample_rows(sample_rows, recommendation, profile)
+                messages = self._build_messages(
+                    user_question=user_question,
+                    recommendation=recommendation,
+                    profile=profile,
+                    sanitized_rows=sanitized_rows,
+                )
+                request = LLMRequest(
+                    messages=messages,
+                    temperature=0.0,
+                    max_tokens=self.MAX_OUTPUT_TOKENS,
+                    json_schema=ChartConfiguration.model_json_schema(),
+                    stream=False,
+                    task_type=TaskType.DEFAULT,
+                )
+                safe_stage_update(
+                    prep_sp,
+                    metadata={
+                        "success": True,
+                        "sample_row_count": len(sanitized_rows),
+                        "message_count": len(messages),
+                    },
+                )
 
-        try:
-            llm_response = await asyncio.wait_for(
-                gateway.chat(TaskType.DEFAULT, request),
-                timeout=self.timeout_seconds,
-            )
-            config = self._parse_and_validate(
-                raw_text=llm_response.text,
-                recommendation=recommendation,
-                profile=profile,
-                sample_rows=sample_rows,
+            gen_exc: Optional[BaseException] = None
+            llm_response = None
+            with dbkb_stage_span(
+                "dbkb_visualization_generation",
+                metadata={"resolution": "llm", "llm_used": True},
+                omit_content=True,
+            ) as gen_sp:
+                try:
+                    llm_response = await asyncio.wait_for(
+                        gateway.chat(TaskType.DEFAULT, request),
+                        timeout=self.timeout_seconds,
+                    )
+                    safe_stage_update(
+                        gen_sp,
+                        metadata={
+                            "success": True,
+                            "resolution": "llm",
+                            "llm_used": True,
+                        },
+                    )
+                except Exception as exc:
+                    gen_exc = exc
+                    safe_stage_update(
+                        gen_sp,
+                        metadata={
+                            "success": False,
+                            "resolution": "fallback",
+                            "llm_used": True,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
+            if gen_exc is not None:
+                logger.warning(
+                    f"[Visualization] {'ChartConfiguration fallback triggered' if isinstance(gen_exc, asyncio.TimeoutError) else 'LLMGateway failed for ChartConfiguration'} ({type(gen_exc).__name__}): {gen_exc}"
+                )
+                fallback_cfg = self.build_fallback_configuration(recommendation, profile)
+                safe_stage_update(
+                    req_sp,
+                    metadata={
+                        "success": True,
+                        "resolution": "fallback",
+                        "llm_used": True,
+                        "used_fallback": True,
+                        "configuration_generated": True,
+                        "error_type": type(gen_exc).__name__,
+                    },
+                )
+                return GeneratedChartConfiguration(
+                    recommendation=recommendation,
+                    configuration=fallback_cfg,
+                    used_fallback=True,
+                    fallback_reason=f"{type(gen_exc).__name__}: {gen_exc}",
+                )
+
+            val_exc: Optional[BaseException] = None
+            config = None
+            with dbkb_stage_span(
+                "dbkb_visualization_validation",
+                metadata={"resolution": "llm", "llm_used": True},
+                omit_content=True,
+            ) as val_sp:
+                try:
+                    config = self._parse_and_validate(
+                        raw_text=llm_response.text,
+                        recommendation=recommendation,
+                        profile=profile,
+                        sample_rows=sample_rows,
+                    )
+                    safe_stage_update(
+                        val_sp,
+                        metadata={
+                            "success": True,
+                            "validation_passed": True,
+                            "resolution": "llm",
+                            "llm_used": True,
+                        },
+                    )
+                except Exception as exc:
+                    val_exc = exc
+                    safe_stage_update(
+                        val_sp,
+                        metadata={
+                            "success": False,
+                            "validation_passed": False,
+                            "resolution": "fallback",
+                            "llm_used": True,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
+            if val_exc is not None:
+                logger.warning(
+                    f"[Visualization] ChartConfiguration fallback triggered ({type(val_exc).__name__}): {val_exc}"
+                )
+                fallback_cfg = self.build_fallback_configuration(recommendation, profile)
+                safe_stage_update(
+                    req_sp,
+                    metadata={
+                        "success": True,
+                        "resolution": "fallback",
+                        "llm_used": True,
+                        "used_fallback": True,
+                        "validation_passed": False,
+                        "configuration_generated": True,
+                        "error_type": type(val_exc).__name__,
+                    },
+                )
+                return GeneratedChartConfiguration(
+                    recommendation=recommendation,
+                    configuration=fallback_cfg,
+                    used_fallback=True,
+                    fallback_reason=f"{type(val_exc).__name__}: {val_exc}",
+                )
+
+            safe_stage_update(
+                req_sp,
+                metadata={
+                    "success": True,
+                    "resolution": "llm",
+                    "llm_used": True,
+                    "used_fallback": False,
+                    "validation_passed": True,
+                    "configuration_generated": True,
+                },
             )
             return GeneratedChartConfiguration(
                 recommendation=recommendation,
@@ -473,26 +630,4 @@ class ChartConfigurationGenerator:
                 used_fallback=False,
                 model_used=llm_response.model,
                 latency_ms=llm_response.latency_ms,
-            )
-        except (asyncio.TimeoutError, json.JSONDecodeError, ValidationError, ValueError) as exc:
-            logger.warning(
-                f"[Visualization] ChartConfiguration fallback triggered ({type(exc).__name__}): {exc}"
-            )
-            fallback_cfg = self.build_fallback_configuration(recommendation, profile)
-            return GeneratedChartConfiguration(
-                recommendation=recommendation,
-                configuration=fallback_cfg,
-                used_fallback=True,
-                fallback_reason=f"{type(exc).__name__}: {exc}",
-            )
-        except Exception as exc:
-            logger.warning(
-                f"[Visualization] LLMGateway failed for ChartConfiguration ({type(exc).__name__}): {exc}"
-            )
-            fallback_cfg = self.build_fallback_configuration(recommendation, profile)
-            return GeneratedChartConfiguration(
-                recommendation=recommendation,
-                configuration=fallback_cfg,
-                used_fallback=True,
-                fallback_reason=f"{type(exc).__name__}: {exc}",
             )

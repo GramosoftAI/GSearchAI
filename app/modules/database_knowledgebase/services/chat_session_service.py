@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from ..models.chat_history import DBKBChatMessage, DBKBChatSession
+from ..observability.langfuse_bridge import dbkb_stage_span, safe_stage_update
 
 logger = logging.getLogger(__name__)
 
@@ -203,19 +204,36 @@ class DBKBChatSessionService:
         user_id: uuid.UUID,
         title: Optional[str] = None,
     ) -> DBKBChatSession:
-        clean_title = str(title or "").strip()[:120] or "New Query"
-        now = datetime.now(timezone.utc)
-        session_obj = DBKBChatSession(
-            db_knowledgebase_id=kb_id,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            title=clean_title,
-            message_count=0,
-            last_message_at=now,
-        )
-        db.add(session_obj)
-        await db.commit()
-        await db.refresh(session_obj)
+        op_exc: Optional[BaseException] = None
+        session_obj: Optional[DBKBChatSession] = None
+        with dbkb_stage_span(
+            "dbkb_chat_session_create",
+            metadata={"operation": "create"},
+            omit_content=True,
+        ) as sp:
+            try:
+                clean_title = str(title or "").strip()[:120] or "New Query"
+                now = datetime.now(timezone.utc)
+                session_obj = DBKBChatSession(
+                    db_knowledgebase_id=kb_id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    title=clean_title,
+                    message_count=0,
+                    last_message_at=now,
+                )
+                db.add(session_obj)
+                await db.commit()
+                await db.refresh(session_obj)
+                safe_stage_update(sp, metadata={"success": True, "operation": "create"})
+            except Exception as exc:
+                op_exc = exc
+                safe_stage_update(
+                    sp,
+                    metadata={"success": False, "operation": "create", "error_type": type(exc).__name__},
+                )
+        if op_exc is not None:
+            raise op_exc
         return session_obj
 
     @staticmethod
@@ -226,15 +244,40 @@ class DBKBChatSessionService:
         tenant_id: uuid.UUID,
         user_id: uuid.UUID,
     ) -> Optional[DBKBChatSession]:
-        res = await db.execute(
-            select(DBKBChatSession).where(
-                DBKBChatSession.id == session_id,
-                DBKBChatSession.db_knowledgebase_id == kb_id,
-                DBKBChatSession.tenant_id == tenant_id,
-                DBKBChatSession.user_id == user_id,
-            )
-        )
-        return res.scalar_one_or_none()
+        op_exc: Optional[BaseException] = None
+        session_obj: Optional[DBKBChatSession] = None
+        with dbkb_stage_span(
+            "dbkb_chat_session_lookup",
+            metadata={"operation": "lookup"},
+            omit_content=True,
+        ) as sp:
+            try:
+                res = await db.execute(
+                    select(DBKBChatSession).where(
+                        DBKBChatSession.id == session_id,
+                        DBKBChatSession.db_knowledgebase_id == kb_id,
+                        DBKBChatSession.tenant_id == tenant_id,
+                        DBKBChatSession.user_id == user_id,
+                    )
+                )
+                session_obj = res.scalar_one_or_none()
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "lookup",
+                        "session_found": session_obj is not None,
+                    },
+                )
+            except Exception as exc:
+                op_exc = exc
+                safe_stage_update(
+                    sp,
+                    metadata={"success": False, "operation": "lookup", "error_type": type(exc).__name__},
+                )
+        if op_exc is not None:
+            raise op_exc
+        return session_obj
 
     @staticmethod
     async def get_session_messages(
@@ -244,18 +287,44 @@ class DBKBChatSessionService:
         tenant_id: uuid.UUID,
         user_id: uuid.UUID,
     ) -> List[DBKBChatMessage]:
-        stmt = (
-            select(DBKBChatMessage)
-            .where(
-                DBKBChatMessage.session_id == session_id,
-                DBKBChatMessage.db_knowledgebase_id == kb_id,
-                DBKBChatMessage.tenant_id == tenant_id,
-                DBKBChatMessage.user_id == user_id,
-            )
-            .order_by(asc(DBKBChatMessage.position), asc(DBKBChatMessage.created_at))
-        )
-        res = await db.execute(stmt)
-        return list(res.scalars().all())
+        op_exc: Optional[BaseException] = None
+        messages: List[DBKBChatMessage] = []
+        with dbkb_stage_span(
+            "dbkb_chat_session_history_load",
+            metadata={"operation": "history_load"},
+            omit_content=True,
+        ) as sp:
+            try:
+                stmt = (
+                    select(DBKBChatMessage)
+                    .where(
+                        DBKBChatMessage.session_id == session_id,
+                        DBKBChatMessage.db_knowledgebase_id == kb_id,
+                        DBKBChatMessage.tenant_id == tenant_id,
+                        DBKBChatMessage.user_id == user_id,
+                    )
+                    .order_by(asc(DBKBChatMessage.position), asc(DBKBChatMessage.created_at))
+                )
+                res = await db.execute(stmt)
+                messages = list(res.scalars().all())
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "history_load",
+                        "history_loaded": bool(messages),
+                        "message_count": len(messages),
+                    },
+                )
+            except Exception as exc:
+                op_exc = exc
+                safe_stage_update(
+                    sp,
+                    metadata={"success": False, "operation": "history_load", "error_type": type(exc).__name__},
+                )
+        if op_exc is not None:
+            raise op_exc
+        return messages
 
     @staticmethod
     async def rename_session(
@@ -266,17 +335,43 @@ class DBKBChatSessionService:
         user_id: uuid.UUID,
         title: str,
     ) -> Optional[DBKBChatSession]:
-        session_obj = await DBKBChatSessionService.get_session(
-            db, kb_id, session_id, tenant_id, user_id
-        )
-        if not session_obj:
-            return None
-        clean_title = str(title or "").strip()[:120]
-        if clean_title:
-            session_obj.title = clean_title
-            session_obj.updated_at = datetime.now(timezone.utc)
-            await db.commit()
-            await db.refresh(session_obj)
+        op_exc: Optional[BaseException] = None
+        session_obj: Optional[DBKBChatSession] = None
+        with dbkb_stage_span(
+            "dbkb_chat_session_update",
+            metadata={"operation": "rename"},
+            omit_content=True,
+        ) as sp:
+            try:
+                session_obj = await DBKBChatSessionService.get_session(
+                    db, kb_id, session_id, tenant_id, user_id
+                )
+                if not session_obj:
+                    safe_stage_update(
+                        sp,
+                        metadata={"success": True, "operation": "rename", "session_found": False, "updated": False},
+                    )
+                    return None
+                clean_title = str(title or "").strip()[:120]
+                updated = False
+                if clean_title:
+                    session_obj.title = clean_title
+                    session_obj.updated_at = datetime.now(timezone.utc)
+                    await db.commit()
+                    await db.refresh(session_obj)
+                    updated = True
+                safe_stage_update(
+                    sp,
+                    metadata={"success": True, "operation": "rename", "session_found": True, "updated": updated},
+                )
+            except Exception as exc:
+                op_exc = exc
+                safe_stage_update(
+                    sp,
+                    metadata={"success": False, "operation": "rename", "error_type": type(exc).__name__},
+                )
+        if op_exc is not None:
+            raise op_exc
         return session_obj
 
     @staticmethod
@@ -287,16 +382,37 @@ class DBKBChatSessionService:
         tenant_id: uuid.UUID,
         user_id: uuid.UUID,
     ) -> bool:
-        res = await db.execute(
-            delete(DBKBChatSession).where(
-                DBKBChatSession.id == session_id,
-                DBKBChatSession.db_knowledgebase_id == kb_id,
-                DBKBChatSession.tenant_id == tenant_id,
-                DBKBChatSession.user_id == user_id,
-            )
-        )
-        await db.commit()
-        return bool(res.rowcount and res.rowcount > 0)
+        op_exc: Optional[BaseException] = None
+        deleted = False
+        with dbkb_stage_span(
+            "dbkb_chat_session_update",
+            metadata={"operation": "delete"},
+            omit_content=True,
+        ) as sp:
+            try:
+                res = await db.execute(
+                    delete(DBKBChatSession).where(
+                        DBKBChatSession.id == session_id,
+                        DBKBChatSession.db_knowledgebase_id == kb_id,
+                        DBKBChatSession.tenant_id == tenant_id,
+                        DBKBChatSession.user_id == user_id,
+                    )
+                )
+                await db.commit()
+                deleted = bool(res.rowcount and res.rowcount > 0)
+                safe_stage_update(
+                    sp,
+                    metadata={"success": True, "operation": "delete", "deleted": deleted},
+                )
+            except Exception as exc:
+                op_exc = exc
+                safe_stage_update(
+                    sp,
+                    metadata={"success": False, "operation": "delete", "error_type": type(exc).__name__},
+                )
+        if op_exc is not None:
+            raise op_exc
+        return deleted
 
     @staticmethod
     async def save_turn(
@@ -306,85 +422,112 @@ class DBKBChatSessionService:
         user_id: uuid.UUID,
         payload: Dict[str, Any],
     ) -> Dict[str, Any]:
-        question = str(payload.get("question") or "").strip()
-        if not question:
-            raise ValueError("question is required")
-
-        session_obj: Optional[DBKBChatSession] = None
-        session_id_raw = payload.get("session_id")
-        if session_id_raw:
+        op_exc: Optional[BaseException] = None
+        result_dict: Optional[Dict[str, Any]] = None
+        with dbkb_stage_span(
+            "dbkb_chat_session_persistence",
+            metadata={"operation": "save_turn"},
+            omit_content=True,
+        ) as sp:
             try:
-                s_uuid = uuid.UUID(str(session_id_raw))
-                session_obj = await DBKBChatSessionService.get_session(
-                    db, kb_id, s_uuid, tenant_id, user_id
+                question = str(payload.get("question") or "").strip()
+                if not question:
+                    raise ValueError("question is required")
+
+                session_obj: Optional[DBKBChatSession] = None
+                session_id_raw = payload.get("session_id")
+                if session_id_raw:
+                    try:
+                        s_uuid = uuid.UUID(str(session_id_raw))
+                        session_obj = await DBKBChatSessionService.get_session(
+                            db, kb_id, s_uuid, tenant_id, user_id
+                        )
+                    except ValueError:
+                        session_obj = None
+
+                now = datetime.now(timezone.utc)
+                created_session = session_obj is None
+                if session_obj is None:
+                    title = str(payload.get("title") or question)[:120].strip() or "New Query"
+                    session_obj = DBKBChatSession(
+                        db_knowledgebase_id=kb_id,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        title=title,
+                        message_count=0,
+                        last_message_at=now,
+                    )
+                    db.add(session_obj)
+                    await db.flush()
+                else:
+                    if (session_obj.title or "").strip().lower() in _DEFAULT_TITLES:
+                        session_obj.title = question[:120].strip() or session_obj.title
+
+                count_res = await db.execute(
+                    select(func.count(DBKBChatMessage.id)).where(
+                        DBKBChatMessage.session_id == session_obj.id
+                    )
                 )
-            except ValueError:
-                session_obj = None
+                existing_turns = int(count_res.scalar() or 0)
 
-        now = datetime.now(timezone.utc)
-        if session_obj is None:
-            title = str(payload.get("title") or question)[:120].strip() or "New Query"
-            session_obj = DBKBChatSession(
-                db_knowledgebase_id=kb_id,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                title=title,
-                message_count=0,
-                last_message_at=now,
-            )
-            db.add(session_obj)
-            await db.flush()
-        else:
-            if (session_obj.title or "").strip().lower() in _DEFAULT_TITLES:
-                session_obj.title = question[:120].strip() or session_obj.title
+                raw_rows = payload.get("rows")
+                capped_rows = raw_rows[:200] if isinstance(raw_rows, list) else None
+                raw_exec_ms = payload.get("execution_time_ms")
+                exec_ms_val = float(raw_exec_ms) if raw_exec_ms is not None else None
 
-        count_res = await db.execute(
-            select(func.count(DBKBChatMessage.id)).where(
-                DBKBChatMessage.session_id == session_obj.id
-            )
-        )
-        existing_turns = int(count_res.scalar() or 0)
+                msg_obj = DBKBChatMessage(
+                    session_id=session_obj.id,
+                    db_knowledgebase_id=kb_id,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    question=question,
+                    answer_text=payload.get("answer_text"),
+                    sql_query=payload.get("sql_query"),
+                    columns=payload.get("columns"),
+                    rows=capped_rows,
+                    row_count=int(payload.get("row_count") or 0),
+                    visualization=payload.get("visualization"),
+                    grounding_status=payload.get("grounding_status"),
+                    verification_status=payload.get("verification_status"),
+                    execution_time_ms=exec_ms_val,
+                    warnings=payload.get("warnings"),
+                    pipeline_trace=payload.get("pipeline_trace"),
+                    generation_metadata=payload.get("generation_metadata"),
+                    position=existing_turns,
+                )
+                db.add(msg_obj)
 
-        raw_rows = payload.get("rows")
-        capped_rows = raw_rows[:200] if isinstance(raw_rows, list) else None
-        raw_exec_ms = payload.get("execution_time_ms")
-        exec_ms_val = float(raw_exec_ms) if raw_exec_ms is not None else None
+                session_obj.message_count = (existing_turns + 1) * 2
+                session_obj.last_message_at = now
+                session_obj.updated_at = now
 
-        msg_obj = DBKBChatMessage(
-            session_id=session_obj.id,
-            db_knowledgebase_id=kb_id,
-            tenant_id=tenant_id,
-            user_id=user_id,
-            question=question,
-            answer_text=payload.get("answer_text"),
-            sql_query=payload.get("sql_query"),
-            columns=payload.get("columns"),
-            rows=capped_rows,
-            row_count=int(payload.get("row_count") or 0),
-            visualization=payload.get("visualization"),
-            grounding_status=payload.get("grounding_status"),
-            verification_status=payload.get("verification_status"),
-            execution_time_ms=exec_ms_val,
-            warnings=payload.get("warnings"),
-            pipeline_trace=payload.get("pipeline_trace"),
-            generation_metadata=payload.get("generation_metadata"),
-            position=existing_turns,
-        )
-        db.add(msg_obj)
+                await db.commit()
+                await db.refresh(session_obj)
+                await db.refresh(msg_obj)
 
-        session_obj.message_count = (existing_turns + 1) * 2
-        session_obj.last_message_at = now
-        session_obj.updated_at = now
-
-        await db.commit()
-        await db.refresh(session_obj)
-        await db.refresh(msg_obj)
-
-        return {
-            "success": True,
-            "session": serialize_session(session_obj),
-            "message": serialize_turn(msg_obj),
-        }
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "save_turn",
+                        "created_session": created_session,
+                        "has_visualization": payload.get("visualization") is not None,
+                    },
+                )
+                result_dict = {
+                    "success": True,
+                    "session": serialize_session(session_obj),
+                    "message": serialize_turn(msg_obj),
+                }
+            except Exception as exc:
+                op_exc = exc
+                safe_stage_update(
+                    sp,
+                    metadata={"success": False, "operation": "save_turn", "error_type": type(exc).__name__},
+                )
+        if op_exc is not None:
+            raise op_exc
+        return result_dict
 
     @staticmethod
     async def load_recent_conversation_history(
@@ -397,53 +540,104 @@ class DBKBChatSessionService:
         max_turns: int = DEFAULT_MEMORY_TURNS,
     ) -> List[Dict[str, Any]]:
         """Return up to `max_turns` recent turns in chronological order."""
-        limit_n = min(max(int(max_turns), 1), MAX_MEMORY_TURNS)
-        if explicit_history:
-            cleaned: List[Dict[str, Any]] = []
-            for item in explicit_history[-limit_n:]:
-                if not isinstance(item, dict):
-                    continue
-                q_txt = str(item.get("question") or item.get("query") or "").strip()
-                if not q_txt:
-                    continue
-                cleaned.append(
-                    {
-                        "question": q_txt,
-                        "sql_query": item.get("sql_query") or item.get("sql"),
-                        "answer_text": item.get("answer_text") or item.get("answer"),
-                        "columns": item.get("columns") or [],
-                        "row_count": item.get("row_count"),
-                    }
+        op_exc: Optional[BaseException] = None
+        history_out: List[Dict[str, Any]] = []
+        with dbkb_stage_span(
+            "dbkb_chat_session_history_load",
+            metadata={"operation": "load_recent_history"},
+            omit_content=True,
+        ) as sp:
+            try:
+                limit_n = min(max(int(max_turns), 1), MAX_MEMORY_TURNS)
+                if explicit_history:
+                    cleaned: List[Dict[str, Any]] = []
+                    for item in explicit_history[-limit_n:]:
+                        if not isinstance(item, dict):
+                            continue
+                        q_txt = str(item.get("question") or item.get("query") or "").strip()
+                        if not q_txt:
+                            continue
+                        cleaned.append(
+                            {
+                                "question": q_txt,
+                                "sql_query": item.get("sql_query") or item.get("sql"),
+                                "answer_text": item.get("answer_text") or item.get("answer"),
+                                "columns": item.get("columns") or [],
+                                "row_count": item.get("row_count"),
+                            }
+                        )
+                    if cleaned:
+                        safe_stage_update(
+                            sp,
+                            metadata={
+                                "success": True,
+                                "operation": "load_recent_history",
+                                "source": "explicit",
+                                "history_loaded": True,
+                                "message_count": len(cleaned),
+                            },
+                        )
+                        return cleaned
+
+                if not session_id or not user_id:
+                    safe_stage_update(
+                        sp,
+                        metadata={
+                            "success": True,
+                            "operation": "load_recent_history",
+                            "source": "none",
+                            "history_loaded": False,
+                            "message_count": 0,
+                        },
+                    )
+                    return []
+
+                stmt = (
+                    select(DBKBChatMessage)
+                    .where(
+                        DBKBChatMessage.session_id == session_id,
+                        DBKBChatMessage.db_knowledgebase_id == kb_id,
+                        DBKBChatMessage.tenant_id == tenant_id,
+                        DBKBChatMessage.user_id == user_id,
+                    )
+                    .order_by(desc(DBKBChatMessage.position), desc(DBKBChatMessage.created_at))
+                    .limit(limit_n)
                 )
-            if cleaned:
-                return cleaned
-
-        if not session_id or not user_id:
-            return []
-
-        stmt = (
-            select(DBKBChatMessage)
-            .where(
-                DBKBChatMessage.session_id == session_id,
-                DBKBChatMessage.db_knowledgebase_id == kb_id,
-                DBKBChatMessage.tenant_id == tenant_id,
-                DBKBChatMessage.user_id == user_id,
-            )
-            .order_by(desc(DBKBChatMessage.position), desc(DBKBChatMessage.created_at))
-            .limit(limit_n)
-        )
-        res = await db.execute(stmt)
-        recent = list(reversed(res.scalars().all()))
-        return [
-            {
-                "question": m.question,
-                "sql_query": m.sql_query,
-                "answer_text": m.answer_text,
-                "columns": m.columns or [],
-                "row_count": m.row_count,
-            }
-            for m in recent
-        ]
+                res = await db.execute(stmt)
+                recent = list(reversed(res.scalars().all()))
+                history_out = [
+                    {
+                        "question": m.question,
+                        "sql_query": m.sql_query,
+                        "answer_text": m.answer_text,
+                        "columns": m.columns or [],
+                        "row_count": m.row_count,
+                    }
+                    for m in recent
+                ]
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "load_recent_history",
+                        "source": "db",
+                        "history_loaded": bool(history_out),
+                        "message_count": len(history_out),
+                    },
+                )
+            except Exception as exc:
+                op_exc = exc
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": False,
+                        "operation": "load_recent_history",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+        if op_exc is not None:
+            raise op_exc
+        return history_out
 
     @staticmethod
     def extract_tables_from_sql(sql_str: Optional[str], dialect: str = "postgres") -> List[str]:
@@ -538,79 +732,127 @@ class DBKBChatSessionService:
         If it continues, produce a standalone contextualized query and return the
         last turn + its SQL tables.
         """
-        clean_query = (user_query or "").strip()
-        if not clean_query or not history:
-            return FollowupResolution(is_followup=False, effective_query=clean_query)
+        with dbkb_stage_span(
+            "dbkb_chat_session_followup_resolution",
+            metadata={"operation": "resolve_followup", "has_history": bool(history)},
+            omit_content=True,
+        ) as sp:
+            clean_query = (user_query or "").strip()
+            if not clean_query or not history:
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "resolve_followup",
+                        "resolution": "skipped",
+                        "is_followup": False,
+                        "llm_used": False,
+                    },
+                )
+                return FollowupResolution(is_followup=False, effective_query=clean_query)
 
-        last_turn = history[-1]
-        last_q = str(last_turn.get("question") or "").strip()
-        last_sql = str(last_turn.get("sql_query") or "").strip()
-        if not last_q:
-            return FollowupResolution(is_followup=False, effective_query=clean_query)
+            last_turn = history[-1]
+            last_q = str(last_turn.get("question") or "").strip()
+            last_sql = str(last_turn.get("sql_query") or "").strip()
+            if not last_q:
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "resolve_followup",
+                        "resolution": "skipped",
+                        "is_followup": False,
+                        "llm_used": False,
+                    },
+                )
+                return FollowupResolution(is_followup=False, effective_query=clean_query)
 
-        last_tables = cls.extract_tables_from_sql(last_sql, dialect=dialect)
-        heuristic_flag = cls._heuristic_is_followup(clean_query)
+            last_tables = cls.extract_tables_from_sql(last_sql, dialect=dialect)
+            heuristic_flag = cls._heuristic_is_followup(clean_query)
 
-        settings = get_settings()
-        chosen_model = model or getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")
-        prompt = (
-            "Decide if the Current Question is a FOLLOW-UP / CONTINUATION of the Previous Turn, "
-            "or a DIFFERENT / NEW standalone question.\n\n"
-            f"Previous Question: {last_q}\n"
-            f"Previous SQL: {last_sql[:500] if last_sql else '(none)'}\n"
-            f"Current Question: {clean_query}\n\n"
-            "Rules:\n"
-            "- If Current Question asks to add/show missing columns (e.g. 'full description', 'show email too', 'more details'), "
-            "refine filters/dates/sorting (e.g. 'what about today?', 'only completed', 'for arun instead'), or refers to 'it/that/those/his/her/their', "
-            "it is a FOLLOW-UP (is_followup=true).\n"
-            "- When is_followup=true, rewrite standalone_query as one clear self-contained question combining Previous Question + Current Question "
-            "(keeping exact names, dates, and codes from Previous Question unless overridden by Current Question).\n"
-            "- If Current Question asks about a completely different entity/table/metric unrelated to Previous Turn, set is_followup=false and standalone_query=Current Question.\n\n"
-            'Respond ONLY with valid JSON: {"is_followup": true/false, "standalone_query": "..."}'
-        )
-
-        try:
-            client = cls._get_followup_client(timeout_seconds=8.0)
-            resp = await asyncio.wait_for(
-                client.chat.completions.create(
-                    model=chosen_model,
-                    temperature=0.0,
-                    max_tokens=160,
-                    messages=[
-                        {"role": "system", "content": "Classify database chat follow-ups and output ONLY JSON."},
-                        {"role": "user", "content": prompt},
-                    ],
-                ),
-                timeout=9.0,
+            settings = get_settings()
+            chosen_model = model or getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")
+            prompt = (
+                "Decide if the Current Question is a FOLLOW-UP / CONTINUATION of the Previous Turn, "
+                "or a DIFFERENT / NEW standalone question.\n\n"
+                f"Previous Question: {last_q}\n"
+                f"Previous SQL: {last_sql[:500] if last_sql else '(none)'}\n"
+                f"Current Question: {clean_query}\n\n"
+                "Rules:\n"
+                "- If Current Question asks to add/show missing columns (e.g. 'full description', 'show email too', 'more details'), "
+                "refine filters/dates/sorting (e.g. 'what about today?', 'only completed', 'for arun instead'), or refers to 'it/that/those/his/her/their', "
+                "it is a FOLLOW-UP (is_followup=true).\n"
+                "- When is_followup=true, rewrite standalone_query as one clear self-contained question combining Previous Question + Current Question "
+                "(keeping exact names, dates, and codes from Previous Question unless overridden by Current Question).\n"
+                "- If Current Question asks about a completely different entity/table/metric unrelated to Previous Turn, set is_followup=false and standalone_query=Current Question.\n\n"
+                'Respond ONLY with valid JSON: {"is_followup": true/false, "standalone_query": "..."}'
             )
-            raw = (resp.choices[0].message.content or "").strip()
-            if "```" in raw:
-                raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
-                raw = re.sub(r"\n?```$", "", raw).strip()
-            parsed = json.loads(raw)
-            is_followup = bool(parsed.get("is_followup"))
-            standalone = str(parsed.get("standalone_query") or "").strip() or clean_query
-            if is_followup:
-                logger.info(f"[DB_CHAT_MEMORY] Follow-up detected: '{clean_query}' -> '{standalone}'")
-                return FollowupResolution(
-                    is_followup=True,
-                    effective_query=standalone,
-                    previous_turn=last_turn,
-                    target_tables=last_tables,
+
+            try:
+                client = cls._get_followup_client(timeout_seconds=8.0)
+                resp = await asyncio.wait_for(
+                    client.chat.completions.create(
+                        model=chosen_model,
+                        temperature=0.0,
+                        max_tokens=160,
+                        messages=[
+                            {"role": "system", "content": "Classify database chat follow-ups and output ONLY JSON."},
+                            {"role": "user", "content": prompt},
+                        ],
+                    ),
+                    timeout=9.0,
                 )
-            logger.info(f"[DB_CHAT_MEMORY] New standalone topic detected: '{clean_query}'")
-            return FollowupResolution(is_followup=False, effective_query=clean_query)
-        except Exception as exc:
-            logger.debug(f"[DB_CHAT_MEMORY] LLM follow-up check skipped ({exc}); using heuristic={heuristic_flag}")
-            if heuristic_flag:
-                combined = f"{last_q} ({clean_query})"
-                return FollowupResolution(
-                    is_followup=True,
-                    effective_query=combined,
-                    previous_turn=last_turn,
-                    target_tables=last_tables,
+                raw = (resp.choices[0].message.content or "").strip()
+                if "```" in raw:
+                    raw = re.sub(r"^```[a-zA-Z]*\n?", "", raw)
+                    raw = re.sub(r"\n?```$", "", raw).strip()
+                parsed = json.loads(raw)
+                is_followup = bool(parsed.get("is_followup"))
+                standalone = str(parsed.get("standalone_query") or "").strip() or clean_query
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "resolve_followup",
+                        "resolution": "llm",
+                        "is_followup": is_followup,
+                        "llm_used": True,
+                        "target_table_count": len(last_tables) if is_followup else 0,
+                    },
                 )
-            return FollowupResolution(is_followup=False, effective_query=clean_query)
+                if is_followup:
+                    logger.info(f"[DB_CHAT_MEMORY] Follow-up detected: '{clean_query}' -> '{standalone}'")
+                    return FollowupResolution(
+                        is_followup=True,
+                        effective_query=standalone,
+                        previous_turn=last_turn,
+                        target_tables=last_tables,
+                    )
+                logger.info(f"[DB_CHAT_MEMORY] New standalone topic detected: '{clean_query}'")
+                return FollowupResolution(is_followup=False, effective_query=clean_query)
+            except Exception as exc:
+                logger.debug(f"[DB_CHAT_MEMORY] LLM follow-up check skipped ({exc}); using heuristic={heuristic_flag}")
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "resolve_followup",
+                        "resolution": "heuristic_fallback",
+                        "is_followup": heuristic_flag,
+                        "llm_used": True,
+                        "error_type": type(exc).__name__,
+                        "target_table_count": len(last_tables) if heuristic_flag else 0,
+                    },
+                )
+                if heuristic_flag:
+                    combined = f"{last_q} ({clean_query})"
+                    return FollowupResolution(
+                        is_followup=True,
+                        effective_query=combined,
+                        previous_turn=last_turn,
+                        target_tables=last_tables,
+                    )
+                return FollowupResolution(is_followup=False, effective_query=clean_query)
 
     @staticmethod
     def format_conversation_history_block(history: Optional[List[Dict[str, Any]]]) -> str:

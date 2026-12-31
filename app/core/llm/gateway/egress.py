@@ -284,6 +284,7 @@ class PrivacyGatewayEgressEnforcer:
         self._in_flight_dispatches: dict[str, tuple[str, str, str, str, str]] = {}
         self._pending_receipt_contexts: dict[str, tuple[PrivacyRequestContext, SanitizationResult, str, datetime]] = {}
         self._active_receipt_contexts: dict[str, tuple[PrivacyRequestContext, SanitizationResult, str]] = {}
+        self._active_scopes: dict[str, Any] = {}
 
         gw_cfg = privacy_gateway.config
         has_configured_receipt_key = (
@@ -988,6 +989,77 @@ class PrivacyGatewayEgressEnforcer:
             operation=operation.value,
         ) from exc
 
+    def _store_active_scope(self, attestation: EgressAttestation, scope: Any) -> None:
+        if scope is None:
+            return
+        if not scope.metadata_list():
+            scope.clear()
+            return
+        with self._dispatch_lock:
+            self._active_scopes[attestation.attestation_id] = scope
+
+    def has_active_scope(self, sanitized_payload: Any) -> bool:
+        att = getattr(sanitized_payload, "egress_attestation", None)
+        att_id = getattr(att, "attestation_id", None)
+        if not att_id:
+            return False
+        with self._dispatch_lock:
+            scope = self._active_scopes.get(att_id)
+            return scope is not None and not scope.is_closed
+
+    def restore_for_dispatch(
+        self,
+        sanitized_payload: Any,
+        text: str,
+        *,
+        ctx: PrivacyRequestContext,
+    ) -> str:
+        """Restore non-secret gateway placeholders owned by this exact dispatch scope."""
+        if not text:
+            return text
+        att = getattr(sanitized_payload, "egress_attestation", None)
+        att_id = getattr(att, "attestation_id", None)
+        if not att_id:
+            return text
+        with self._dispatch_lock:
+            scope = self._active_scopes.get(att_id)
+        if scope is None or scope.is_closed:
+            return text
+        owned_tokens = {meta.placeholder for meta in scope.metadata_list()}
+        if not owned_tokens:
+            return text
+        result = scope.restore_text(
+            text,
+            request_id=ctx.request_id,
+            tenant_id=str(ctx.tenant_id),
+            user_id=str(ctx.user_id),
+            session_id=str(ctx.session_id),
+            agent_id=str(ctx.agent_id),
+            allowed_placeholders=owned_tokens,
+            authorizer=lambda placeholder, entity_type, req_ctx: (
+                req_ctx is not None
+                and placeholder in owned_tokens
+                and req_ctx.request_id == ctx.request_id
+                and str(req_ctx.tenant_id) == str(ctx.tenant_id)
+                and str(req_ctx.user_id) == str(ctx.user_id)
+                and str(req_ctx.session_id) == str(ctx.session_id)
+                and str(req_ctx.agent_id) == str(ctx.agent_id)
+            ),
+            context=ctx,
+        )
+        return result.restored_text
+
+    def release_scope(self, sanitized_payload: Any) -> None:
+        """Erase and close the in-memory RequestMappingScope bound to a dispatch."""
+        att = getattr(sanitized_payload, "egress_attestation", None)
+        att_id = getattr(att, "attestation_id", None)
+        if not att_id:
+            return
+        with self._dispatch_lock:
+            scope = self._active_scopes.pop(att_id, None)
+        if scope is not None:
+            scope.clear()
+
     async def _sanitize_messages_and_target(
         self,
         messages: List[ChatMessage],
@@ -997,7 +1069,8 @@ class PrivacyGatewayEgressEnforcer:
         operation: AIOperationType,
         require_persistent_mapping: bool,
         db: Optional[Any],
-    ) -> Tuple[Tuple[ChatMessage, ...], ProviderTargetConfig, _SanitizationCounters, float]:
+        retain_scope: bool = False,
+    ) -> Tuple[Tuple[ChatMessage, ...], ProviderTargetConfig, _SanitizationCounters, float, Optional[Any]]:
         t0 = time.perf_counter()
         self._assert_gateway_fail_closed(
             ctx=ctx,
@@ -1058,10 +1131,12 @@ class PrivacyGatewayEgressEnforcer:
                     )
                 )
         except Exception as exc:
-            self._handle_egress_exception(exc, ctx=ctx, target=target, operation=operation)
-        finally:
             scope.clear()
-        return tuple(sanitized_messages), sanitized_target, counters, (time.perf_counter() - t0) * 1000.0
+            self._handle_egress_exception(exc, ctx=ctx, target=target, operation=operation)
+        if not retain_scope:
+            scope.clear()
+            return tuple(sanitized_messages), sanitized_target, counters, (time.perf_counter() - t0) * 1000.0, None
+        return tuple(sanitized_messages), sanitized_target, counters, (time.perf_counter() - t0) * 1000.0, scope
 
     async def sanitize_text_request(
         self,
@@ -1069,15 +1144,17 @@ class PrivacyGatewayEgressEnforcer:
         *,
         operation: AIOperationType,
         db: Optional[Any] = None,
+        retain_scope: bool = False,
     ) -> SanitizedTextGenerationPayload:
         ctx = validate_egress_context(request.context, operation=operation.value)
-        sanitized_messages, sanitized_target, counters, elapsed_ms = await self._sanitize_messages_and_target(
+        sanitized_messages, sanitized_target, counters, elapsed_ms, scope = await self._sanitize_messages_and_target(
             request.messages,
             request.target,
             ctx=ctx,
             operation=operation,
             require_persistent_mapping=request.require_persistent_mapping,
             db=db,
+            retain_scope=retain_scope,
         )
         body_payload = {
             "messages": [
@@ -1132,6 +1209,8 @@ class PrivacyGatewayEgressEnforcer:
             sanitized_digest=digest,
             counters=counters,
         )
+        if retain_scope and scope is not None:
+            self._store_active_scope(attestation, scope)
         return SanitizedTextGenerationPayload(
             request_id=ctx.request_id,
             tenant_id=str(ctx.tenant_id),
@@ -1153,16 +1232,18 @@ class PrivacyGatewayEgressEnforcer:
         request: StreamGenerationRequest,
         *,
         db: Optional[Any] = None,
+        retain_scope: bool = False,
     ) -> SanitizedStreamGenerationPayload:
         op = AIOperationType.STREAM_GENERATION
         ctx = validate_egress_context(request.context, operation=op.value)
-        sanitized_messages, sanitized_target, counters, elapsed_ms = await self._sanitize_messages_and_target(
+        sanitized_messages, sanitized_target, counters, elapsed_ms, scope = await self._sanitize_messages_and_target(
             request.messages,
             request.target,
             ctx=ctx,
             operation=op,
             require_persistent_mapping=request.require_persistent_mapping,
             db=db,
+            retain_scope=retain_scope,
         )
         body_payload = {
             "messages": [
@@ -1217,6 +1298,8 @@ class PrivacyGatewayEgressEnforcer:
             sanitized_digest=digest,
             counters=counters,
         )
+        if retain_scope and scope is not None:
+            self._store_active_scope(attestation, scope)
         return SanitizedStreamGenerationPayload(
             request_id=ctx.request_id,
             tenant_id=str(ctx.tenant_id),

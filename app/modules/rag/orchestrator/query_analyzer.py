@@ -7,6 +7,7 @@ from typing import Dict, Any, Optional, List
 from pydantic import BaseModel, Field
 
 from app.core.llm.deepinfra_llm import DeepInfraLLMClient
+from app.core.observability import safe_span_update, stage_span
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,49 @@ class QueryAnalyzerLegacy:
         """
         Uses LLM to extract intent and metadata in a single pass (Legacy).
         """
+        with stage_span(
+            "rag_legacy_query_analysis",
+            metadata={
+                "has_kb_context": bool(kb_context),
+                "has_chat_history": bool(chat_history),
+                "has_session_id": bool(session_id),
+            },
+            omit_content=True,
+        ) as sp:
+            res = await self._analyze_query_impl(
+                query=query,
+                kb_context=kb_context,
+                chat_history=chat_history,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                session_id=session_id,
+            )
+            if sp is not None:
+                reasoning = getattr(res, "reasoning", "") or ""
+                if reasoning == "Fast-path greeting regex match":
+                    resolution = "fast_path_greeting"
+                    llm_used = False
+                elif getattr(res, "heuristic_fallback_used", False):
+                    resolution = "heuristic_fallback"
+                    llm_used = True
+                else:
+                    resolution = "llm"
+                    llm_used = True
+                safe_span_update(
+                    sp,
+                    metadata={
+                        "resolution": resolution,
+                        "intent": res.intent.value if getattr(res, "intent", None) else "UNKNOWN",
+                        "is_tabular": bool(getattr(res, "is_tabular", False)),
+                        "keyword_count": len(getattr(res.metadata, "keywords", None) or []),
+                        "confidence": float(getattr(res, "confidence", 0.0) or 0.0),
+                        "llm_used": llm_used,
+                        "heuristic_fallback_used": bool(getattr(res, "heuristic_fallback_used", False)),
+                    },
+                )
+            return res
+
+    async def _analyze_query_impl(self, query: str, kb_context: str = "", chat_history: Optional[str] = None, tenant_id: Optional[str] = None, user_id: Optional[str] = None, session_id: Optional[str] = None) -> AnalysisResult:
         query = self.normalize_query_text(query)
         q_strip = query.strip()
         # Fast-Path 1: Simple greetings & casual chat (0 ms overhead, no LLM call needed!)

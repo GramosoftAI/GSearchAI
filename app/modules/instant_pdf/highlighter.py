@@ -8,18 +8,36 @@ from typing import Dict, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 _WORD_RE = re.compile(r"[a-z0-9]+")
+_HTML_TAG_RE = re.compile(r"</?(?:b|i|u|em|strong|span|code|br)\b[^>]*>", re.IGNORECASE)
+_STOP_WORDS = frozenset(
+    {
+        "the", "a", "an", "and", "or", "in", "on", "at", "to", "for", "of", "with", "by", "from",
+        "is", "was", "were", "are", "be", "been", "has", "have", "had", "do", "does", "did",
+        "but", "if", "as", "it", "its", "this", "that", "these", "those", "not", "may", "can",
+    }
+)
 
 
 def _norm_tokens(text: str) -> List[str]:
-    return _WORD_RE.findall((text or "").lower())
+    cleaned = _HTML_TAG_RE.sub(" ", text or "")
+    return _WORD_RE.findall(cleaned.lower())
 
 
 def _norm_str(text: str) -> str:
     return " ".join(_norm_tokens(text))
 
 
-def _group_words_into_lines(words: List[dict], y_tolerance: float = 3.5) -> List[Tuple[str, float, float, float, float]]:
-    """Group pdfplumber words into visual lines: (line_text, x0, top, x1, bottom)."""
+def _group_words_into_lines(
+    words: List[dict],
+    y_tolerance: float = 3.5,
+    col_gap_threshold: float = 14.0,
+) -> List[Tuple[str, float, float, float, float]]:
+    """Group pdfplumber words into visual line/cell segments: (text, x0, top, x1, bottom).
+
+    Splitting segments at wide horizontal gaps (table column gutters) ensures that a
+    multi-column PDF table row is matched per cell instead of diluting token recall
+    across unrelated adjacent columns.
+    """
     if not words:
         return []
     sorted_words = sorted(words, key=lambda w: (round(float(w["top"]), 1), float(w["x0"])))
@@ -40,17 +58,27 @@ def _group_words_into_lines(words: List[dict], y_tolerance: float = 3.5) -> List
     result: List[Tuple[str, float, float, float, float]] = []
     for grp in lines:
         grp.sort(key=lambda w: float(w["x0"]))
-        txt = " ".join(str(w.get("text", "")).strip() for w in grp if w.get("text"))
-        x0 = min(float(w["x0"]) for w in grp)
-        top = min(float(w["top"]) for w in grp)
-        x1 = max(float(w["x1"]) for w in grp)
-        bottom = max(float(w["bottom"]) for w in grp)
-        if txt:
-            result.append((txt, x0, top, x1, bottom))
+        segments: List[List[dict]] = [[grp[0]]]
+        for w in grp[1:]:
+            prev_x1 = float(segments[-1][-1]["x1"])
+            gap = float(w["x0"]) - prev_x1
+            if gap > col_gap_threshold:
+                segments.append([w])
+            else:
+                segments[-1].append(w)
+
+        for seg in segments:
+            txt = " ".join(str(w.get("text", "")).strip() for w in seg if w.get("text"))
+            x0 = min(float(w["x0"]) for w in seg)
+            top = min(float(w["top"]) for w in seg)
+            x1 = max(float(w["x1"]) for w in seg)
+            bottom = max(float(w["bottom"]) for w in seg)
+            if txt:
+                result.append((txt, x0, top, x1, bottom))
     return result
 
 
-def _line_matches_snippets(line_text: str, norm_snippets: List[str], snippet_token_sets: List[set], combined_tokens: set) -> bool:
+def _line_matches_snippets(line_text: str, norm_snippets: List[str], snippet_token_sets: List[set]) -> bool:
     line_norm = _norm_str(line_text)
     if not line_norm:
         return False
@@ -58,24 +86,24 @@ def _line_matches_snippets(line_text: str, norm_snippets: List[str], snippet_tok
     if len(line_tokens) < 2:
         return False
 
-    # 1. Exact or substring match against any cited snippet (or snippet contains the full line)
+    # 1. Exact or normalized substring match against an individual cited snippet
+    # (also handles a single snippet wrapped across multiple visual PDF lines)
     if len(line_norm) >= 14:
         for sn in norm_snippets:
             if line_norm in sn or (len(sn) >= 18 and sn in line_norm):
                 return True
 
-    # 2. High token overlap against an individual snippet or combined snippets
-    line_set = set(line_tokens)
+    # 2. Strong content-token overlap against an individual snippet (never pooled across
+    # unrelated snippets, and ignoring stopwords so short filler phrases don't false-match)
+    line_content = {t for t in line_tokens if t not in _STOP_WORDS}
+    if len(line_content) < 2:
+        return False
     for s_set in snippet_token_sets:
         if not s_set:
             continue
-        overlap = len(line_set & s_set)
-        if overlap >= 3 and (overlap / len(line_set)) >= 0.60:
-            return True
-
-    if len(line_tokens) >= 4:
-        overlap_all = len(line_set & combined_tokens)
-        if (overlap_all / len(line_set)) >= 0.72:
+        s_content = s_set - _STOP_WORDS
+        overlap = len(line_content & s_content)
+        if overlap >= 3 and (overlap / len(line_content)) >= 0.60:
             return True
 
     return False
@@ -96,9 +124,6 @@ def highlight_pdf_lines(
 
     norm_snippets = [_norm_str(s) for s in clean_snippets if _norm_str(s)]
     snippet_token_sets = [set(_norm_tokens(s)) for s in clean_snippets]
-    combined_tokens = set()
-    for st in snippet_token_sets:
-        combined_tokens.update(st)
 
     if not norm_snippets:
         return pdf_bytes
@@ -120,7 +145,7 @@ def highlight_pdf_lines(
                 lines = _group_words_into_lines(words)
                 rects: List[Tuple[float, float, float, float]] = []
                 for line_txt, x0, top, x1, bottom in lines:
-                    if _line_matches_snippets(line_txt, norm_snippets, snippet_token_sets, combined_tokens):
+                    if _line_matches_snippets(line_txt, norm_snippets, snippet_token_sets):
                         # Convert pdfplumber top-down coords to PDF bottom-up coords
                         y0 = max(0.0, h - bottom - 1.0)
                         y1 = min(h, h - top + 1.0)
