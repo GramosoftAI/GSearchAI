@@ -117,7 +117,7 @@ export default function DashboardLayout({
 
         {/* Page content - Scrollable area */}
         <main className="flex-1 w-full p-0 md:p-0 xl:p-0 overflow-y-auto custom-dashboard-scroll animate-in fade-in slide-in-from-bottom-4 duration-1000">
-          <div className="max-w-[1600px] mx-auto">
+          <div className="w-full h-full">
             {children}
           </div>
         </main>

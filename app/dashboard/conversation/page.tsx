@@ -3762,18 +3762,44 @@ export default function ChatPlaygroundPage() {
       const match = enhanced.find(e => (e.chunk_id && e.chunk_id === preferredSource.chunk_id) || (e.id && e.id === preferredSource.id)) || preferredSource;
       if (forceAll && isTicketSrc(match)) {
         const firstDoc = enhanced.find(e => !isTicketSrc(e));
-        handleSelectSourceForPreview(firstDoc || match);
+        handleSelectSourceForPreview(firstDoc || match, enhanced);
       } else {
-        handleSelectSourceForPreview(match);
+        handleSelectSourceForPreview(match, enhanced);
       }
     } else if (enhanced.length > 0) {
       const firstDoc = forceAll ? enhanced.find(e => !isTicketSrc(e)) : undefined;
-      handleSelectSourceForPreview(firstDoc || enhanced[0]);
+      handleSelectSourceForPreview(firstDoc || enhanced[0], enhanced);
     }
   };
 
-  const handleSelectSourceForPreview = async (source: SourceMetadata) => {
+  const collectHighlightSnippets = (sources: SourceMetadata[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (val: string) => {
+      const trimmed = (val || "").trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      out.push(trimmed);
+    };
+    for (const s of sources) {
+      if (Array.isArray(s.supporting_snippets) && s.supporting_snippets.length > 0) {
+        for (const snip of s.supporting_snippets) {
+          add(snip);
+        }
+      } else if (s.supporting_text && s.supporting_text.trim()) {
+        for (const line of s.supporting_text.split(/[\r\n]+/)) {
+          add(line);
+        }
+      } else if (s.snippet && s.snippet.trim()) {
+        add(s.snippet);
+      }
+    }
+    return out;
+  };
+
+  const handleSelectSourceForPreview = async (source: SourceMetadata, sourceListOverride?: SourceMetadata[]) => {
     setSelectedSourceForPreview(source);
+    const currentList = sourceListOverride && sourceListOverride.length > 0 ? sourceListOverride : activeSources;
 
     if (source.ephemeral || String(source.kb_id || "").startsWith("ephem_")) {
       const docKey = source.doc_id || source.kb_id;
@@ -3789,16 +3815,12 @@ export default function ChatPlaygroundPage() {
       setExcelPage(1);
       setParsedTextLoading(false);
 
-      const matchingSources = activeSources.filter(
-        (s) => (s.doc_id || s.kb_id) === docKey || getCleanFileName(s) === getCleanFileName(source)
-      );
-      const snippets = Array.from(
-        new Set(
-          [source, ...matchingSources]
-            .map((s) => s.snippet || s.supporting_text || s.text || "")
-            .filter(Boolean)
-        )
-      );
+      const matchingSources = currentList.filter((s) => {
+        const sKey = s.doc_id || s.kb_id;
+        if (docKey && sKey) return sKey === docKey;
+        return getCleanFileName(s) === getCleanFileName(source);
+      });
+      const snippets = collectHighlightSnippets([source, ...matchingSources]);
       const pages = Array.from(
         new Set(
           [source, ...matchingSources]
@@ -3974,16 +3996,11 @@ export default function ChatPlaygroundPage() {
           fullSourceStr.includes(".xls") || fullSourceStr.includes(".xlsx") || fullSourceStr.includes("excel:") || fullSourceStr.includes("spreadsheet:");
 
         if (isPDF) {
-          const matchingSources = activeSources.filter(
-            (s) => s.kb_id === source.kb_id || getCleanFileName(s) === getCleanFileName(source)
-          );
-          const snippets = Array.from(
-            new Set(
-              [source, ...matchingSources]
-                .map((s) => s.snippet || s.supporting_text || s.text || "")
-                .filter(Boolean)
-            )
-          );
+          const matchingSources = currentList.filter((s) => {
+            if (source.kb_id && s.kb_id) return s.kb_id === source.kb_id;
+            return getCleanFileName(s) === getCleanFileName(source);
+          });
+          const snippets = collectHighlightSnippets([source, ...matchingSources]);
           const pages = Array.from(
             new Set(
               [source, ...matchingSources]
