@@ -83,7 +83,13 @@ import { API_BASE_URL, AUTH_COOKIE_KEY } from "../../config/config";
 import { DatabaseStreamClient, DatabaseStreamEvent } from "../../services/databaseStreamClient";
 import { DatabasePipelineProgress } from "../../components/DatabasePipelineProgress";
 import { DatabaseChartView } from "../../components/DatabaseChartView";
-import { ChartType, VisualizationResponse } from "../../types/visualization";
+import {
+  ChartType,
+  MaskingMappingTrace,
+  MaskingStageTrace,
+  MaskingTrace,
+  VisualizationResponse,
+} from "../../types/visualization";
 import { SchemaERDiagramViewer } from "../../components/SchemaERDiagramViewer";
 import {
   SemanticMetricsPanel,
@@ -328,6 +334,7 @@ interface PipelineTrace {
     repair_attempts: number;
     latency_ms: number;
   };
+  masking?: MaskingTrace;
 }
 
 interface GroundedAnswer {
@@ -466,6 +473,52 @@ function getSessionDateBucket(iso?: string | null): "Today" | "Yesterday" | "Pre
 
 function createTurnId(): string {
   return `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function mergeMaskingStageIntoTrace(
+  trace: PipelineTrace | undefined,
+  stageTrace?: MaskingStageTrace | null
+): PipelineTrace | undefined {
+  if (!trace || !stageTrace) return trace;
+  const existing: MaskingTrace = trace.masking || {
+    enabled: false,
+    configured_rules: [],
+    masked_columns: [],
+    masked_value_count: 0,
+    mappings: [],
+    stages: [],
+  };
+
+  const mergedStages = [
+    ...(existing.stages || []).filter((s) => s.stage !== stageTrace.stage),
+    stageTrace,
+  ];
+  const mergedColumns = Array.from(
+    new Set([...(existing.masked_columns || []), ...(stageTrace.masked_columns || [])])
+  );
+  const mappingKey = (m: MaskingMappingTrace) =>
+    `${m.column}::${m.placeholder}::${m.original_value}`;
+  const seenMappings = new Set<string>();
+  const mergedMappings: MaskingMappingTrace[] = [];
+  for (const m of [...(existing.mappings || []), ...(stageTrace.mappings || [])]) {
+    const k = mappingKey(m);
+    if (!seenMappings.has(k)) {
+      seenMappings.add(k);
+      mergedMappings.push(m);
+    }
+  }
+
+  return {
+    ...trace,
+    masking: {
+      ...existing,
+      enabled: Boolean(existing.enabled || stageTrace.applied),
+      masked_columns: mergedColumns,
+      mappings: mergedMappings,
+      masked_value_count: Math.max(existing.masked_value_count || 0, mergedMappings.length),
+      stages: mergedStages,
+    },
+  };
 }
 
 interface DatabaseTurnItemProps {
@@ -2529,6 +2582,46 @@ export default function DatabaseKnowledgePage() {
   };
 
   const [savingColumnKey, setSavingColumnKey] = useState<string | null>(null);
+  const [maskingColumnKey, setMaskingColumnKey] = useState<string | null>(null);
+
+  const handleToggleColumnMasking = async (
+    tableName: string,
+    columnName: string,
+    nextMasked: boolean
+  ) => {
+    if (!selectedKb?.id) return;
+    const colKey = `${tableName}.${columnName}`;
+    setMaskingColumnKey(colKey);
+    updateLocalColumnField(tableName, columnName, { is_masked: nextMasked });
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-masking`,
+        {
+          method: "PUT",
+          headers: getAuthHeaders(),
+          body: JSON.stringify({
+            table_name: tableName,
+            column_name: columnName,
+            is_masked: nextMasked,
+          }),
+        }
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json.detail || "Failed to update column masking.");
+      }
+      toast.success(
+        nextMasked
+          ? `Masked "${columnName}" from LLM`
+          : `Unmasked "${columnName}" for LLM`
+      );
+    } catch (err: any) {
+      updateLocalColumnField(tableName, columnName, { is_masked: !nextMasked });
+      toast.error(err.message || "Failed to update column masking.");
+    } finally {
+      setMaskingColumnKey(null);
+    }
+  };
 
   const updateLocalColumnField = (
     tableName: string,
@@ -2779,6 +2872,7 @@ export default function DatabaseKnowledgePage() {
           description: m.description ?? c.comment ?? null,
           synonyms: syns,
           status: m.status || (m.business_name ? "verified" : "needs_review"),
+          is_masked: Boolean(m.is_masked),
         };
       });
       const res = await fetch(`${API_BASE_URL}/database-knowledgebases/${selectedKb.id}/column-mappings`, {
@@ -4227,6 +4321,11 @@ export default function DatabaseKnowledgePage() {
             rawGenMeta.sql = resolvedSqlQuery;
           }
 
+          const resolvedTrace = mergeMaskingStageIntoTrace(
+            answerData.pipeline_trace,
+            resolvedViz?.masking_trace
+          );
+
           const ans: GroundedAnswer = {
             query_id: answerData.query_id || "",
             database_knowledgebase_id: selectedKb.id,
@@ -4245,7 +4344,7 @@ export default function DatabaseKnowledgePage() {
             generation_metadata: rawGenMeta,
             rows: parsedRows,
             columns: parsedCols,
-            pipeline_trace: answerData.pipeline_trace,
+            pipeline_trace: resolvedTrace,
             visualization: resolvedViz,
             execution_time_ms: executionTimeMs,
           };
@@ -4347,9 +4446,36 @@ export default function DatabaseKnowledgePage() {
             setChatTurns((prev) =>
               prev.map((t) =>
                 t.id === targetTurnId
-                  ? { ...t, visualization: vizData, answer: { ...t.answer, visualization: vizData } }
+                  ? {
+                      ...t,
+                      visualization: vizData,
+                      answer: {
+                        ...t.answer,
+                        visualization: vizData,
+                        pipeline_trace: mergeMaskingStageIntoTrace(
+                          t.answer.pipeline_trace,
+                          vizData.masking_trace
+                        ),
+                      },
+                    }
                   : t
               )
+            );
+            setActiveTraceTurn((prev) =>
+              prev && prev.id === targetTurnId
+                ? {
+                    ...prev,
+                    visualization: vizData,
+                    answer: {
+                      ...prev.answer,
+                      visualization: vizData,
+                      pipeline_trace: mergeMaskingStageIntoTrace(
+                        prev.answer.pipeline_trace,
+                        vizData.masking_trace
+                      ),
+                    },
+                  }
+                : prev
             );
           }
         },
@@ -8559,6 +8685,7 @@ export default function DatabaseKnowledgePage() {
                         mappedByCol[m.column_name] = m;
                       });
                       const verifiedCount = cols.filter((c: any) => mappedByCol[c.name]?.status === "verified").length;
+                      const maskedCount = cols.filter((c: any) => Boolean(mappedByCol[c.name]?.is_masked)).length;
                       const tblPhraseResult = phraseTestResult[tblName];
 
                       return (
@@ -8574,6 +8701,14 @@ export default function DatabaseKnowledgePage() {
                                 <span className={verifiedCount === cols.length ? "text-emerald-600 font-semibold" : "text-slate-600 font-semibold"}>
                                   {verifiedCount} verified
                                 </span>
+                                {maskedCount > 0 && (
+                                  <>
+                                    {" "}·{" "}
+                                    <span className="text-amber-600 font-semibold">
+                                      {maskedCount} masked
+                                    </span>
+                                  </>
+                                )}
                               </div>
                             </div>
                             <div className="flex items-center gap-2 flex-wrap">
@@ -8866,6 +9001,50 @@ export default function DatabaseKnowledgePage() {
                                           Values
                                         </Button>
                                       </div>
+                                    </div>
+                                  );
+                                },
+                              },
+                              {
+                                title: (
+                                  <Tooltip title="When enabled, values in this column are masked before sending to the LLM for your account.">
+                                    <span>LLM Mask</span>
+                                  </Tooltip>
+                                ),
+                                key: "is_masked",
+                                width: "12%",
+                                align: "center" as const,
+                                render: (_: any, record: TableColumn) => {
+                                  const colName = record.name;
+                                  const m = mappedByCol[colName] || {};
+                                  const isMasked = Boolean(m.is_masked);
+                                  const colKey = `${tblName}.${colName}`;
+                                  return (
+                                    <div className="flex flex-col items-center gap-1">
+                                      <Tooltip
+                                        title={
+                                          isMasked
+                                            ? "Masked from LLM for your account (click to unmask)"
+                                            : "Visible to LLM (click to mask)"
+                                        }
+                                      >
+                                        <Switch
+                                          size="small"
+                                          checked={isMasked}
+                                          loading={maskingColumnKey === colKey}
+                                          onChange={(checked) =>
+                                            handleToggleColumnMasking(tblName, colName, checked)
+                                          }
+                                        />
+                                      </Tooltip>
+                                      {isMasked && (
+                                        <Tag
+                                          color="orange"
+                                          style={{ fontSize: 10, margin: 0, padding: "0 5px", borderRadius: 4 }}
+                                        >
+                                          Masked
+                                        </Tag>
+                                      )}
                                     </div>
                                   );
                                 },
@@ -9691,6 +9870,144 @@ export default function DatabaseKnowledgePage() {
                 </div>
               </div>
             </Card>
+
+            {/* Stage 6: LLM Masking & Demasking */}
+            {(() => {
+              const masking = trace.masking;
+              const isMaskingActive = Boolean(masking?.enabled);
+              const maskedCount = masking?.masked_value_count ?? 0;
+              const chartStage = masking?.stages?.find(
+                (s) => s.stage === "chart_generation" && s.applied
+              );
+
+              return (
+                <Card
+                  size="small"
+                  title={
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span>6. LLM Masking &amp; Demasking</span>
+                      <div className="flex items-center gap-1.5">
+                        <Tag color={isMaskingActive ? "orange" : "default"} style={{ margin: 0 }}>
+                          {isMaskingActive ? "ACTIVE" : "NOT APPLIED"}
+                        </Tag>
+                        <Tag color={maskedCount > 0 ? "cyan" : "default"} style={{ margin: 0 }}>
+                          {maskedCount} {maskedCount === 1 ? "value" : "values"} masked
+                        </Tag>
+                      </div>
+                    </div>
+                  }
+                >
+                  {!masking || (!isMaskingActive && maskedCount === 0) ? (
+                    <div className="text-xs text-gray-400">
+                      No columns masked for this query.
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-3 text-xs">
+                      {masking.configured_rules && masking.configured_rules.length > 0 && (
+                        <div>
+                          <Text strong>Configured Rules: </Text>
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {masking.configured_rules.map((rule) => (
+                              <Tag key={rule} color="purple" style={{ margin: 0, fontFamily: "monospace" }}>
+                                {rule}
+                              </Tag>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {masking.masked_columns && masking.masked_columns.length > 0 && (
+                        <div>
+                          <Text strong>Masked Columns: </Text>
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {masking.masked_columns.map((col) => (
+                              <Tag key={col} color="orange" style={{ margin: 0, fontFamily: "monospace" }}>
+                                {col}
+                              </Tag>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {masking.mappings && masking.mappings.length > 0 && (
+                        <div>
+                          <Text strong>Truth vs. Masked Value Mappings:</Text>
+                          <div className="mt-1.5 overflow-x-auto rounded border border-gray-800">
+                            <table className="w-full text-left border-collapse text-xs">
+                              <thead>
+                                <tr className="bg-gray-900 text-gray-300 border-b border-gray-800">
+                                  <th className="py-1.5 px-2.5 font-semibold">Column</th>
+                                  <th className="py-1.5 px-2.5 font-semibold">Masked Value Sent to LLM</th>
+                                  <th className="py-1.5 px-2.5 font-semibold">Truth Value (After Demasking)</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {masking.mappings.map((m, idx) => (
+                                  <tr key={`${m.column}-${m.placeholder}-${idx}`} className="border-b border-gray-800/60 last:border-b-0">
+                                    <td className="py-1.5 px-2.5 font-mono text-gray-200">{m.column}</td>
+                                    <td className="py-1.5 px-2.5">
+                                      <code className="px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-800/60">
+                                        {m.placeholder}
+                                      </code>
+                                    </td>
+                                    <td className="py-1.5 px-2.5">
+                                      <code className="px-1.5 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-800/60">
+                                        {m.original_value}
+                                      </code>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+
+                      {(masking.before_demask_answer || masking.after_demask_answer) && (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          <div>
+                            <Text strong>LLM Output (Masked):</Text>
+                            <pre className="p-2.5 bg-gray-900 text-amber-200 rounded font-mono text-[11px] overflow-x-auto whitespace-pre-wrap mt-1 max-h-48 overflow-y-auto">
+                              {masking.before_demask_answer || "—"}
+                            </pre>
+                          </div>
+                          <div>
+                            <Text strong>Final Answer (Demasked):</Text>
+                            <pre className="p-2.5 bg-gray-900 text-emerald-200 rounded font-mono text-[11px] overflow-x-auto whitespace-pre-wrap mt-1 max-h-48 overflow-y-auto">
+                              {masking.after_demask_answer || "—"}
+                            </pre>
+                          </div>
+                        </div>
+                      )}
+
+                      {chartStage && (
+                        <div className="pt-2 border-t border-gray-800">
+                          <Text strong>Chart Generation Masking:</Text>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 mt-1.5">
+                            <div>
+                              <span className="text-[11px] text-gray-400">Before Demask</span>
+                              <pre className="p-2 bg-gray-900 text-amber-200 rounded font-mono text-[11px] overflow-x-auto whitespace-pre-wrap mt-0.5 max-h-40 overflow-y-auto">
+                                {typeof chartStage.before_demask === "string"
+                                  ? chartStage.before_demask
+                                  : JSON.stringify(chartStage.before_demask ?? null, null, 2)}
+                              </pre>
+                            </div>
+                            <div>
+                              <span className="text-[11px] text-gray-400">After Demask</span>
+                              <pre className="p-2 bg-gray-900 text-emerald-200 rounded font-mono text-[11px] overflow-x-auto whitespace-pre-wrap mt-0.5 max-h-40 overflow-y-auto">
+                                {typeof chartStage.after_demask === "string"
+                                  ? chartStage.after_demask
+                                  : JSON.stringify(chartStage.after_demask ?? null, null, 2)}
+                              </pre>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </Card>
+              );
+            })()}
           </div>
           );
         })() : activeTraceTurn ? (

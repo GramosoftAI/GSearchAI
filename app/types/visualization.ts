@@ -80,6 +80,32 @@ export interface ChartRecommendation {
   warnings: string[];
 }
 
+export interface MaskingMappingTrace {
+  column: string;
+  placeholder: string;
+  original_value: string;
+}
+
+export interface MaskingStageTrace {
+  stage: "summarization" | "chart_generation" | string;
+  applied: boolean;
+  masked_columns: string[];
+  mappings: MaskingMappingTrace[];
+  before_demask?: unknown;
+  after_demask?: unknown;
+}
+
+export interface MaskingTrace {
+  enabled: boolean;
+  configured_rules: string[];
+  masked_columns: string[];
+  masked_value_count: number;
+  mappings: MaskingMappingTrace[];
+  before_demask_answer?: string | null;
+  after_demask_answer?: string | null;
+  stages: MaskingStageTrace[];
+}
+
 export interface VisualizationResponse {
   status: "ready" | "kpi" | "empty" | "unavailable" | "error" | string;
   visualization_kind: VisualizationKind;
@@ -96,6 +122,7 @@ export interface VisualizationResponse {
   visualization_result_id?: string | null;
   recommendation?: ChartRecommendation | null;
   configuration?: ChartConfiguration | null;
+  masking_trace?: MaskingStageTrace;
 }
 
 export interface ChartSwitchRequestPayload {
