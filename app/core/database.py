@@ -1008,6 +1008,7 @@ async def init_db():
             KBUserMapping,
             KBTableAlias,
             KBColumnAlias,
+            DBKBColumnMasking,
             KBSemanticMetric,
             KBUnmatchedTerm,
             DBSyncCheckpoint,

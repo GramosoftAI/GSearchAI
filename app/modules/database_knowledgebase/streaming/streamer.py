@@ -59,23 +59,33 @@ async def stream_database_query(
     query_id = str(uuid.uuid4())
     settings = get_settings()
     viz_enabled = VisualizationService.is_enabled(settings, include_visualization)
+    raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
+    effective_user_id = raw_user_id or getattr(service, "user_id", None)
 
     async def _emit_visualization_before_complete(active_sink: DatabasePipelineEventSink) -> None:
         if not viz_enabled or not active_sink.last_answer_payload:
             return
         try:
             from app.modules.NEW_DB.schemas import QueryResponse
+            from app.modules.database_knowledgebase.masking import load_masked_column_rules
 
             ans = active_sink.last_answer_payload
+            gen_meta = ans.get("generation_metadata") or {}
+            executed_sql = gen_meta.get("generated_sql") or gen_meta.get("sql")
             pseudo_resp = QueryResponse(
                 success=True,
                 query=user_query,
                 answer=str(ans.get("answer_text") or ""),
-                sql="",
+                sql=str(executed_sql or ""),
                 rows=list(ans.get("rows") or []),
                 columns=list(ans.get("columns") or []),
                 row_count=int(ans.get("row_count") or 0),
                 truncated=bool(ans.get("truncated", False)),
+            )
+            masked_rules = await load_masked_column_rules(
+                getattr(service, "db", None),
+                user_id=effective_user_id,
+                kb_id=kb_id,
             )
             viz_svc = visualization_service or VisualizationService()
             viz_resp = await asyncio.wait_for(
@@ -84,8 +94,10 @@ async def stream_database_query(
                     query_result=pseudo_resp,
                     use_llm=use_llm,
                     tenant_id=str(getattr(service, "tenant_id", "")) or None,
-                    user_id=str(getattr(service, "user_id", "")) or None,
+                    user_id=str(effective_user_id) if effective_user_id else None,
                     kb_id=str(kb_id),
+                    masked_rules=masked_rules,
+                    executed_sql=executed_sql,
                 ),
                 timeout=visualization_timeout_seconds,
             )
@@ -139,6 +151,7 @@ async def stream_database_query(
                     use_llm=use_llm,
                     execution_config=execution_config,
                     request_id=correlation_id,
+                    user_id=effective_user_id,
                     event_sink=sink,
                     resolved_entities=resolved_entities,
                     selected_tables=selected_tables,

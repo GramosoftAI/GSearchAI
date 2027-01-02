@@ -215,6 +215,7 @@ Guidelines:
 2. Directly answer the question with bullet points.
 3. Highlight specific details like names, dates, statuses, numbers, and progress indicators.
 4. Keep the answer concise, fast to read, and professional.
+5. If any cell contains a placeholder token such as `[VAL_...]`, output that exact token verbatim as the value—never add privacy disclaimers or say the value cannot be disclosed.
 """
 
         user_prompt = f"""Question: {question}

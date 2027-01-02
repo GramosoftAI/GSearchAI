@@ -13,6 +13,9 @@ from .logger import AuditEventNames, DatabaseAuditLogger
 from .metrics import DatabaseKnowledgebaseMetrics
 from .models import (
     ExecutionTrace,
+    MaskingMappingTrace,
+    MaskingStageTrace,
+    MaskingTrace,
     PipelineTrace,
     PlanningTrace,
     RetrievalTrace,
@@ -55,6 +58,7 @@ class PipelineTracer:
         self.sql_trace = SQLGenerationTrace()
         self.execution_trace = ExecutionTrace()
         self.synthesis_trace = SynthesisTrace()
+        self.masking_trace = MaskingTrace()
         self.schema_relevance: Optional[Dict[str, Any]] = None
         self.error: Optional[str] = None
         self.error_type: Optional[str] = None
@@ -489,6 +493,75 @@ class PipelineTracer:
             },
         )
 
+    def record_masking(
+        self,
+        *,
+        stage: str,
+        enabled: bool,
+        configured_rules: Optional[List[str]] = None,
+        masked_columns: Optional[List[str]] = None,
+        mappings: Optional[List[Dict[str, str]]] = None,
+        before_demask: Optional[Any] = None,
+        after_demask: Optional[Any] = None,
+    ) -> None:
+        """Record reversible LLM masking & demasking telemetry for a pipeline stage."""
+        trace_mappings = [
+            MaskingMappingTrace(
+                column=str(m.get("column", "")),
+                placeholder=str(m.get("placeholder", "")),
+                original_value=str(m.get("original_value", "")),
+            )
+            for m in (mappings or [])
+        ]
+        stage_cols = list(masked_columns or [])
+        stage_entry = MaskingStageTrace(
+            stage=stage,
+            applied=bool(trace_mappings),
+            masked_columns=stage_cols,
+            mappings=trace_mappings,
+            before_demask=before_demask,
+            after_demask=after_demask,
+        )
+
+        # Merge into aggregate MaskingTrace without duplicating rules/columns/mappings
+        existing_rules = list(self.masking_trace.configured_rules)
+        for r in (configured_rules or []):
+            if r not in existing_rules:
+                existing_rules.append(r)
+
+        existing_cols = list(self.masking_trace.masked_columns)
+        for c in stage_cols:
+            if c not in existing_cols:
+                existing_cols.append(c)
+
+        existing_mappings = list(self.masking_trace.mappings)
+        seen_pairs = {(m.column, m.placeholder, m.original_value) for m in existing_mappings}
+        for tm in trace_mappings:
+            key = (tm.column, tm.placeholder, tm.original_value)
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                existing_mappings.append(tm)
+
+        stages = [s for s in self.masking_trace.stages if s.stage != stage]
+        stages.append(stage_entry)
+
+        before_ans = self.masking_trace.before_demask_answer
+        after_ans = self.masking_trace.after_demask_answer
+        if stage == "summarization":
+            before_ans = before_demask if isinstance(before_demask, str) else before_ans
+            after_ans = after_demask if isinstance(after_demask, str) else after_ans
+
+        self.masking_trace = MaskingTrace(
+            enabled=bool(self.masking_trace.enabled or enabled),
+            configured_rules=existing_rules,
+            masked_columns=existing_cols,
+            masked_value_count=len(existing_mappings),
+            mappings=existing_mappings,
+            before_demask_answer=before_ans,
+            after_demask_answer=after_ans,
+            stages=stages,
+        )
+
     def record_security_rejection(self, error_msg: str, ast_errors: Optional[List[str]] = None) -> None:
         """Record explicit security rejection and trigger failure logging."""
         self.error = error_msg
@@ -648,6 +721,11 @@ class PipelineTracer:
                 "candidate_sql": self.sql_trace.candidate_sql,
                 "parameters": self.sql_trace.parameters,
                 "schema_relevance": self.schema_relevance,
+                "masking": {
+                    "enabled": self.masking_trace.enabled,
+                    "masked_columns": self.masking_trace.masked_columns,
+                    "masked_value_count": self.masking_trace.masked_value_count,
+                },
             },
         )
 
@@ -704,5 +782,6 @@ class PipelineTracer:
             sql_generation=self.sql_trace,
             execution=self.execution_trace,
             synthesis=self.synthesis_trace,
+            masking=self.masking_trace,
             schema_relevance=self.schema_relevance,
         )

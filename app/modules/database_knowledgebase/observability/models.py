@@ -81,6 +81,41 @@ class SynthesisTrace(BaseModel):
     latency_ms: float = Field(default=0.0, ge=0.0, description="Answer synthesis latency in milliseconds")
 
 
+class MaskingMappingTrace(BaseModel):
+    """Single truth-to-placeholder value mapping captured during masking."""
+    model_config = ConfigDict(extra="forbid")
+
+    column: str = Field(..., description="Column name whose value was masked")
+    placeholder: str = Field(..., description="Masked placeholder sent to the LLM")
+    original_value: str = Field(..., description="Original truth value restored after demasking")
+
+
+class MaskingStageTrace(BaseModel):
+    """Masking & demasking trace for a single LLM stage (summarization or chart_generation)."""
+    model_config = ConfigDict(extra="forbid")
+
+    stage: str = Field(..., description="LLM stage: 'summarization' or 'chart_generation'")
+    applied: bool = Field(default=False, description="Whether values were masked in this stage")
+    masked_columns: List[str] = Field(default_factory=list, description="Columns masked in this stage")
+    mappings: List[MaskingMappingTrace] = Field(default_factory=list, description="Truth vs masked placeholder mappings")
+    before_demask: Optional[Any] = Field(default=None, description="LLM output containing masked placeholders")
+    after_demask: Optional[Any] = Field(default=None, description="Final output after demasking to truth values")
+
+
+class MaskingTrace(BaseModel):
+    """Telemetry capturing per-user, per-KB reversible LLM column masking & demasking."""
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(default=False, description="Whether column masking is enabled for this user & KB")
+    configured_rules: List[str] = Field(default_factory=list, description="Enabled table.column rules for this user & KB")
+    masked_columns: List[str] = Field(default_factory=list, description="Columns masked during this query")
+    masked_value_count: int = Field(default=0, ge=0, description="Number of distinct values masked")
+    mappings: List[MaskingMappingTrace] = Field(default_factory=list, description="All truth-to-placeholder mappings")
+    before_demask_answer: Optional[str] = Field(default=None, description="Raw LLM summary before demasking")
+    after_demask_answer: Optional[str] = Field(default=None, description="Final summary after demasking")
+    stages: List[MaskingStageTrace] = Field(default_factory=list, description="Per-stage masking & demasking details")
+
+
 class PipelineTrace(BaseModel):
     """Comprehensive end-to-end trace aggregating telemetry from all pipeline stages."""
     model_config = ConfigDict(extra="forbid")
@@ -103,6 +138,7 @@ class PipelineTrace(BaseModel):
     sql_generation: SQLGenerationTrace = Field(default_factory=SQLGenerationTrace)
     execution: ExecutionTrace = Field(default_factory=ExecutionTrace)
     synthesis: SynthesisTrace = Field(default_factory=SynthesisTrace)
+    masking: MaskingTrace = Field(default_factory=MaskingTrace)
     schema_relevance: Optional[Dict[str, Any]] = Field(
         default=None,
         description="Telemetry capturing schema relevance guard decision and scores",

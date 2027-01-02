@@ -256,6 +256,7 @@ class GeneratedChartConfiguration(BaseModel):
     fallback_reason: Optional[str] = Field(default=None)
     model_used: Optional[str] = Field(default=None)
     latency_ms: Optional[int] = Field(default=None, ge=0)
+    masking_trace: Optional[Dict[str, Any]] = Field(default=None)
 
 
 class EChartsBuildResult(BaseModel):
@@ -312,6 +313,7 @@ class VisualizationResponse(BaseModel):
     )
     recommendation: Optional[ChartRecommendation] = Field(default=None)
     configuration: Optional[ChartConfiguration] = Field(default=None)
+    masking_trace: Optional[Dict[str, Any]] = Field(default=None)
 
 
 class ChartSwitchRequest(BaseModel):

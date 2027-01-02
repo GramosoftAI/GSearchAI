@@ -156,3 +156,4 @@ class QueryResponse(BaseModel):
     disambiguation_entity_type: Optional[str] = None
     disambiguation_context: Optional[Dict[str, Any]] = None
     visualization: Optional[VisualizationResponse] = None
+    masking_trace: Optional[Dict[str, Any]] = None

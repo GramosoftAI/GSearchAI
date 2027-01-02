@@ -380,6 +380,7 @@ class NewDBService:
         resolved_entities: Optional[List[Dict[str, Any]]] = None,
         selected_tables: Optional[List[str]] = None,
         conversation_history: Optional[List[Dict[str, Any]]] = None,
+        user_id: Optional[uuid.UUID] = None,
     ) -> QueryResponse:
         """
         GROUNDED QUERY PIPELINE:
@@ -840,16 +841,46 @@ class NewDBService:
                 f"{disambiguation_notice} | {temporal_notice}" if disambiguation_notice else temporal_notice
             )
 
-        # 6. Natural Language Answer Synthesis (omit_content=True prevents raw DB rows in synthesis prompt from entering telemetry)
+        # 6. Natural Language Answer Synthesis (with per-user, per-KB reversible column masking; omit_content=True prevents raw DB rows in synthesis prompt from entering telemetry)
+        from app.modules.database_knowledgebase.masking import (
+            ColumnMaskingContext,
+            load_masked_column_rules,
+        )
+
+        masked_rules = await load_masked_column_rules(
+            self.db, user_id=user_id, kb_id=kb_id
+        )
+        mask_ctx = ColumnMaskingContext(masked_rules=masked_rules, sql=validated_sql)
+        synth_rows = (
+            mask_ctx.mask_rows(rows, columns=columns)
+            if mask_ctx.is_active
+            else rows
+        )
+
         with dbkb_stage_span("new_db_answer_synthesis", metadata={"row_count": row_count}, omit_content=True) as syn_sp:
-            answer_text = await AnswerSynthesizer.synthesize(
+            raw_llm_answer = await AnswerSynthesizer.synthesize(
                 question=effective_query,
                 sql=validated_sql,
-                rows=rows,
+                rows=synth_rows,
                 columns=columns,
                 row_count=row_count,
                 truncated=truncated,
                 model=model,
+            )
+            answer_text = (
+                mask_ctx.demask_text(raw_llm_answer) or raw_llm_answer
+                if mask_ctx.has_mappings
+                else raw_llm_answer
+            )
+            masking_trace = (
+                mask_ctx.build_stage_trace(
+                    stage="summarization",
+                    before_demask=raw_llm_answer,
+                    after_demask=answer_text,
+                    configured_rules=masked_rules,
+                )
+                if mask_ctx.is_active
+                else None
             )
             safe_stage_update(
                 syn_sp,
@@ -876,6 +907,7 @@ class NewDBService:
             disambiguation_options=disambig_options,
             disambiguation_entity_type=disambig_entity_type,
             disambiguation_context=disambig_context,
+            masking_trace=masking_trace,
         )
 
     async def get_table_docs(self, kb_id: uuid.UUID, table_name: Optional[str] = None) -> List[Dict[str, Any]]:

@@ -56,6 +56,8 @@ from .schemas.api import (
     ColumnMappingBatchSaveRequest,
     ColumnMappingDraftRequest,
     ColumnMappingVerifyRequest,
+    ColumnMaskingUpdateRequest,
+    ColumnMaskingResponse,
     ResolvePhraseRequest,
     SemanticMetricRequest,
     ApprovedJoinRequest,
@@ -118,6 +120,78 @@ def get_visualization_service():
     return VisualizationService()
 
 
+def _resolve_caller_user_id(
+    request: Request,
+    service: Optional[DatabaseKnowledgebaseService] = None,
+) -> Optional[uuid.UUID]:
+    """Extract authenticated user account UUID from request state, falling back to service.user_id."""
+    raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
+    if raw_user_id:
+        try:
+            return uuid.UUID(str(raw_user_id))
+        except (ValueError, TypeError):
+            pass
+    return getattr(service, "user_id", None) if service is not None else None
+
+
+def _merge_visualization_masking_trace(
+    answer: GroundedDatabaseAnswer,
+    viz_masking_trace: Optional[Dict[str, Any]],
+) -> None:
+    """Merge chart_generation masking/demasking stage into answer.pipeline_trace.masking."""
+    if not viz_masking_trace or answer.pipeline_trace is None:
+        return
+
+    from .observability.models import MaskingMappingTrace, MaskingStageTrace, MaskingTrace
+
+    trace = answer.pipeline_trace.masking or MaskingTrace()
+    raw_mappings = viz_masking_trace.get("mappings") or []
+    stage_mappings = [
+        MaskingMappingTrace(
+            column=str(m.get("column", "")),
+            placeholder=str(m.get("placeholder", "")),
+            original_value=str(m.get("original_value", "")),
+        )
+        for m in raw_mappings
+    ]
+    stage_cols = [str(c) for c in (viz_masking_trace.get("masked_columns") or [])]
+    stage_entry = MaskingStageTrace(
+        stage="chart_generation",
+        applied=bool(viz_masking_trace.get("applied", False)),
+        masked_columns=stage_cols,
+        mappings=stage_mappings,
+        before_demask=viz_masking_trace.get("before_demask"),
+        after_demask=viz_masking_trace.get("after_demask"),
+    )
+
+    existing_cols = list(trace.masked_columns)
+    for c in stage_cols:
+        if c not in existing_cols:
+            existing_cols.append(c)
+
+    existing_mappings = list(trace.mappings)
+    seen_pairs = {(m.column, m.placeholder, m.original_value) for m in existing_mappings}
+    for tm in stage_mappings:
+        key = (tm.column, tm.placeholder, tm.original_value)
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            existing_mappings.append(tm)
+
+    stages = [s for s in trace.stages if s.stage != "chart_generation"]
+    stages.append(stage_entry)
+
+    answer.pipeline_trace.masking = MaskingTrace(
+        enabled=bool(trace.enabled or viz_masking_trace.get("enabled", False)),
+        configured_rules=list(trace.configured_rules),
+        masked_columns=existing_cols,
+        masked_value_count=len(existing_mappings),
+        mappings=existing_mappings,
+        before_demask_answer=trace.before_demask_answer,
+        after_demask_answer=trace.after_demask_answer,
+        stages=stages,
+    )
+
+
 async def _attach_visualization(
     *,
     answer: GroundedDatabaseAnswer,
@@ -128,14 +202,21 @@ async def _attach_visualization(
     user_id: Optional[str],
     settings: Any,
     visualization_service: Optional[Any] = None,
+    db: Optional[AsyncSession] = None,
 ) -> GroundedDatabaseAnswer:
     """Safely attach optional visualization to GroundedDatabaseAnswer for both paths."""
+    from .masking import load_masked_column_rules
     from .visualization.service import VisualizationService
 
     if not VisualizationService.is_enabled(settings, include_visualization):
         return answer
 
     try:
+        masked_rules = await load_masked_column_rules(
+            db, user_id=user_id, kb_id=answer.database_knowledgebase_id
+        )
+        gen_meta = answer.generation_metadata or {}
+        executed_sql = gen_meta.get("generated_sql") or gen_meta.get("sql")
         viz_svc = visualization_service or get_visualization_service()
         answer.visualization = await viz_svc.generate_visualization(
             user_question=user_query,
@@ -144,6 +225,11 @@ async def _attach_visualization(
             tenant_id=tenant_id,
             user_id=user_id,
             kb_id=str(answer.database_knowledgebase_id),
+            masked_rules=masked_rules,
+            executed_sql=executed_sql,
+        )
+        _merge_visualization_masking_trace(
+            answer, getattr(answer.visualization, "masking_trace", None)
         )
     except Exception as exc:
         logger.warning(
@@ -557,6 +643,7 @@ async def query_database(
     settings = get_settings()
 
     pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_query")
+    caller_user_id = _resolve_caller_user_id(request, service)
     with dbkb_workflow_trace(
         name="database_kb_query",
         module="database_knowledgebase",
@@ -598,6 +685,7 @@ async def query_database(
                     resolved_entities=payload.resolved_entities,
                     selected_tables=payload.selected_tables,
                     conversation_history=conv_history,
+                    user_id=caller_user_id,
                 )
             disambig_opts = getattr(query_res, "disambiguation_options", None) or getattr(query_res, "disambig_options", None)
             if disambig_opts:
@@ -626,6 +714,17 @@ async def query_database(
                 )
 
             from .answering.models import GroundedDatabaseAnswer, AnswerType, EvidenceModel, GroundingStatus, VerificationStatus
+            from .observability.models import (
+                ExecutionTrace,
+                MaskingMappingTrace,
+                MaskingStageTrace,
+                MaskingTrace,
+                PipelineTrace,
+                RetrievalTrace,
+                SQLGenerationTrace,
+                SynthesisTrace,
+            )
+
             trace_id = str(uuid.uuid4())
             evidence = EvidenceModel(
                 query_id=trace_id,
@@ -636,6 +735,66 @@ async def query_database(
                 row_count=query_res.row_count,
                 truncated=query_res.truncated,
                 execution_time_ms=query_res.execution_time_ms,
+            )
+            newdb_masking_raw = getattr(query_res, "masking_trace", None)
+            newdb_masking = MaskingTrace()
+            if isinstance(newdb_masking_raw, dict):
+                m_items = [
+                    MaskingMappingTrace(
+                        column=str(m.get("column", "")),
+                        placeholder=str(m.get("placeholder", "")),
+                        original_value=str(m.get("original_value", "")),
+                    )
+                    for m in (newdb_masking_raw.get("mappings") or [])
+                ]
+                newdb_masking = MaskingTrace(
+                    enabled=bool(newdb_masking_raw.get("enabled", False)),
+                    configured_rules=list(newdb_masking_raw.get("configured_rules") or []),
+                    masked_columns=list(newdb_masking_raw.get("masked_columns") or []),
+                    masked_value_count=len(m_items),
+                    mappings=m_items,
+                    before_demask_answer=newdb_masking_raw.get("before_demask"),
+                    after_demask_answer=newdb_masking_raw.get("after_demask"),
+                    stages=[
+                        MaskingStageTrace(
+                            stage=str(newdb_masking_raw.get("stage") or "summarization"),
+                            applied=bool(newdb_masking_raw.get("applied", False)),
+                            masked_columns=list(newdb_masking_raw.get("masked_columns") or []),
+                            mappings=m_items,
+                            before_demask=newdb_masking_raw.get("before_demask"),
+                            after_demask=newdb_masking_raw.get("after_demask"),
+                        )
+                    ],
+                )
+            newdb_trace = PipelineTrace(
+                query_id=trace_id,
+                tenant_id=str(service.tenant_id),
+                user_id=str(caller_user_id) if caller_user_id else None,
+                database_knowledgebase_id=id,
+                schema_version="new_db",
+                user_query=payload.query,
+                success=bool(query_res.success),
+                final_status="SUCCESS" if query_res.success else "QUERY_FAILED",
+                total_latency_ms=round(float(query_res.execution_time_ms or 0.0), 2),
+                retrieval=RetrievalTrace(
+                    retrieved_tables=list(getattr(query_res, "candidate_tables", []) or []),
+                ),
+                sql_generation=SQLGenerationTrace(
+                    candidate_sql=str(getattr(query_res, "sql", "") or ""),
+                ),
+                execution=ExecutionTrace(
+                    executed=True,
+                    row_count=int(query_res.row_count or 0),
+                    truncated=bool(query_res.truncated),
+                    execution_time_ms=round(float(query_res.execution_time_ms or 0.0), 2),
+                    column_count=len(query_res.columns or []),
+                ),
+                synthesis=SynthesisTrace(
+                    answer_type=AnswerType.NARRATIVE.value,
+                    grounding_status=GroundingStatus.VERIFIED.value,
+                    verification_status=VerificationStatus.PASSED.value,
+                ),
+                masking=newdb_masking,
             )
             answer = GroundedDatabaseAnswer(
                 query_id=trace_id,
@@ -651,6 +810,7 @@ async def query_database(
                 verification_status=VerificationStatus.PASSED,
                 rows=query_res.rows,
                 columns=query_res.columns,
+                pipeline_trace=newdb_trace,
                 generation_metadata={
                     "generated_sql": getattr(query_res, "generated_sql", None) or getattr(query_res, "sql", ""),
                     "retrieved_tables": getattr(query_res, "retrieved_tables", None) or getattr(query_res, "candidate_tables", []),
@@ -665,8 +825,9 @@ async def query_database(
                     use_llm=payload.use_llm,
                     include_visualization=payload.include_visualization,
                     tenant_id=str(service.tenant_id),
-                    user_id=str(service.user_id) if service.user_id else None,
+                    user_id=str(caller_user_id) if caller_user_id else None,
                     settings=settings,
+                    db=db,
                 )
             obs.set_output(
                 {
@@ -722,6 +883,7 @@ async def query_database(
                     use_llm=payload.use_llm,
                     execution_config=exec_config,
                     request_id=request_id,
+                    user_id=caller_user_id,
                     resolved_entities=payload.resolved_entities,
                     selected_tables=payload.selected_tables,
                     execution_strategy=payload.execution_strategy,
@@ -735,8 +897,9 @@ async def query_database(
                     use_llm=payload.use_llm,
                     include_visualization=payload.include_visualization,
                     tenant_id=str(service.tenant_id),
-                    user_id=str(service.user_id) if service.user_id else None,
+                    user_id=str(caller_user_id) if caller_user_id else None,
                     settings=settings,
+                    db=db,
                 )
             obs.set_output(
                 sanitize_db_result_summary(
@@ -767,7 +930,6 @@ async def query_database(
                     "disambiguation_context": getattr(e, "disambiguation_context", {}),
                 }
             )
-
 
 @router.post(
     "/{id}/query/stream",
@@ -1917,10 +2079,16 @@ async def delete_duckdb_table_endpoint(
 )
 async def get_column_mappings(
     id: uuid.UUID,
+    request: Request,
     table_name: Optional[str] = Query(None, description="Optional table name filter"),
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
-    return await service.get_column_mappings(kb_id=id, table_name=table_name)
+    caller_user_id = _resolve_caller_user_id(request, service)
+    return await service.get_column_mappings(
+        kb_id=id,
+        table_name=table_name,
+        user_id=caller_user_id,
+    )
 
 
 @router.post(
@@ -1975,11 +2143,86 @@ async def draft_column_mappings(
 async def save_column_mappings(
     id: uuid.UUID,
     payload: ColumnMappingBatchSaveRequest,
+    request: Request,
     service: DatabaseKnowledgebaseService = Depends(get_service),
 ):
+    caller_user_id = _resolve_caller_user_id(request, service)
     return await service.save_column_mappings(
         kb_id=id,
         items=[item.model_dump() for item in payload.items],
+        user_id=caller_user_id,
+    )
+
+
+@router.get(
+    "/{id}/column-masking",
+    response_model=ColumnMaskingResponse,
+    summary="Get Column LLM Masking Settings",
+    description="Returns per-user, per-database-knowledgebase column LLM masking toggles.",
+)
+async def get_column_masking(
+    id: uuid.UUID,
+    request: Request,
+    table_name: Optional[str] = Query(None, description="Optional table name filter"),
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    caller_user_id = _resolve_caller_user_id(request, service)
+    if caller_user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user account is required for column masking settings.",
+        )
+    return await service.get_column_masking(
+        kb_id=id,
+        user_id=caller_user_id,
+        table_name=table_name,
+    )
+
+
+@router.put(
+    "/{id}/column-masking",
+    response_model=ColumnMaskingResponse,
+    summary="Update Column LLM Masking Settings",
+    description="Saves per-user, per-database-knowledgebase column LLM masking toggles.",
+)
+@router.post(
+    "/{id}/column-masking",
+    response_model=ColumnMaskingResponse,
+    summary="Update Column LLM Masking Settings",
+    description="Saves per-user, per-database-knowledgebase column LLM masking toggles.",
+)
+async def save_column_masking(
+    id: uuid.UUID,
+    payload: ColumnMaskingUpdateRequest,
+    request: Request,
+    service: DatabaseKnowledgebaseService = Depends(get_service),
+):
+    caller_user_id = _resolve_caller_user_id(request, service)
+    if caller_user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user account is required for column masking settings.",
+        )
+    items_list: List[Dict[str, Any]] = []
+    if payload.items:
+        items_list = [item.model_dump() for item in payload.items]
+    elif payload.table_name and payload.column_name and payload.is_masked is not None:
+        items_list = [
+            {
+                "table_name": payload.table_name,
+                "column_name": payload.column_name,
+                "is_masked": payload.is_masked,
+            }
+        ]
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide either 'items' or ('table_name', 'column_name', 'is_masked').",
+        )
+    return await service.save_column_masking(
+        kb_id=id,
+        user_id=caller_user_id,
+        items=items_list,
     )
 
 

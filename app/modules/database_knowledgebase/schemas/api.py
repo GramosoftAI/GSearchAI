@@ -330,12 +330,47 @@ class ColumnMappingSaveItem(BaseModel):
     description: Optional[str] = Field(default=None, max_length=2000)
     synonyms: List[str] = Field(default_factory=list)
     status: str = Field(default="verified")  # verified | ai_draft | needs_review
+    is_masked: Optional[bool] = Field(
+        default=None,
+        description="Optional per-user, per-KB LLM masking toggle for this column",
+    )
 
 
 class ColumnMappingBatchSaveRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     items: List[ColumnMappingSaveItem] = Field(default_factory=list)
+
+
+class ColumnMaskingItem(BaseModel):
+    """Single column masking toggle entry."""
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    table_name: str = Field(..., min_length=1, max_length=255, alias="tableName")
+    column_name: str = Field(..., min_length=1, max_length=255, alias="columnName")
+    is_masked: bool = Field(default=False, alias="isMasked")
+
+
+class ColumnMaskingUpdateRequest(BaseModel):
+    """Update per-user, per-KB column masking settings (single item or batch)."""
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    table_name: Optional[str] = Field(default=None, max_length=255, alias="tableName")
+    column_name: Optional[str] = Field(default=None, max_length=255, alias="columnName")
+    is_masked: Optional[bool] = Field(default=None, alias="isMasked")
+    items: Optional[List[ColumnMaskingItem]] = Field(default=None)
+
+
+class ColumnMaskingResponse(BaseModel):
+    """Response listing per-user, per-KB column masking configuration."""
+    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+
+    success: bool = True
+    db_knowledgebase_id: uuid.UUID
+    user_id: Optional[uuid.UUID] = None
+    items: List[ColumnMaskingItem] = Field(default_factory=list)
+    masking_map: Dict[str, Dict[str, bool]] = Field(default_factory=dict)
+    masked_count: int = 0
 
 
 class ColumnMappingDraftRequest(BaseModel):
