@@ -11,6 +11,7 @@ Enforces:
 """
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import logging
 from typing import Any, AsyncGenerator, Optional
@@ -21,6 +22,13 @@ from .models import DatabaseStreamEvent, DatabaseStreamEventType
 from .sink import DatabasePipelineEventSink
 from .sanitizer import StreamingSanitizer
 from ..observability.langfuse_bridge import dbkb_workflow_trace
+from app.core.llm.deepinfra_runtime import (
+    PrivacyRequestContext,
+    build_trusted_privacy_context,
+    get_active_privacy_context,
+    privacy_request_context,
+)
+from app.core.llm.gateway.exceptions import EgressContextValidationError
 from app.core.observability import extract_traceparent
 
 logger = logging.getLogger(__name__)
@@ -48,6 +56,7 @@ async def stream_database_query(
     session_id: Optional[uuid.UUID] = None,
     conversation_history: Optional[list] = None,
     row_limit: Optional[Any] = None,
+    privacy_context: Optional[PrivacyRequestContext] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Asynchronously executes a database query and streams lifecycle events as SSE frames.
@@ -61,6 +70,20 @@ async def stream_database_query(
     viz_enabled = VisualizationService.is_enabled(settings, include_visualization)
     raw_user_id = getattr(request.state, "user_id", None) if hasattr(request, "state") else None
     effective_user_id = raw_user_id or getattr(service, "user_id", None)
+    effective_pgw_ctx = privacy_context or get_active_privacy_context()
+    if effective_pgw_ctx is None and getattr(service, "tenant_id", None) and effective_user_id is not None:
+        try:
+            effective_pgw_ctx = build_trusted_privacy_context(
+                request_id=correlation_id,
+                tenant_id=str(service.tenant_id),
+                user_id=str(effective_user_id),
+                session_id=f"dbkb-{kb_id}",
+                agent_id=f"dbkb-{kb_id}",
+                source_module="database_knowledgebase",
+                purpose="dbkb_query_stream",
+            )
+        except EgressContextValidationError:
+            effective_pgw_ctx = None
 
     async def _emit_visualization_before_complete(active_sink: DatabasePipelineEventSink) -> None:
         if not viz_enabled or not active_sink.last_answer_payload:
@@ -88,19 +111,25 @@ async def stream_database_query(
                 kb_id=kb_id,
             )
             viz_svc = visualization_service or VisualizationService()
-            viz_resp = await asyncio.wait_for(
-                viz_svc.generate_visualization(
-                    user_question=user_query,
-                    query_result=pseudo_resp,
-                    use_llm=use_llm,
-                    tenant_id=str(getattr(service, "tenant_id", "")) or None,
-                    user_id=str(effective_user_id) if effective_user_id else None,
-                    kb_id=str(kb_id),
-                    masked_rules=masked_rules,
-                    executed_sql=executed_sql,
-                ),
-                timeout=visualization_timeout_seconds,
+            ctx_mgr = (
+                privacy_request_context(effective_pgw_ctx)
+                if effective_pgw_ctx is not None
+                else nullcontext()
             )
+            with ctx_mgr:
+                viz_resp = await asyncio.wait_for(
+                    viz_svc.generate_visualization(
+                        user_question=user_query,
+                        query_result=pseudo_resp,
+                        use_llm=use_llm,
+                        tenant_id=str(getattr(service, "tenant_id", "")) or None,
+                        user_id=str(effective_user_id) if effective_user_id else None,
+                        kb_id=str(kb_id),
+                        masked_rules=masked_rules,
+                        executed_sql=executed_sql,
+                    ),
+                    timeout=visualization_timeout_seconds,
+                )
             await active_sink.emit(
                 DatabaseStreamEventType.VISUALIZATION_READY,
                 stage="VISUALIZATION",
@@ -143,23 +172,29 @@ async def stream_database_query(
         async def _run_query_pipeline():
             from app.modules.database_knowledgebase.disambiguation.exceptions import DisambiguationRequiredError
             try:
-                ans = await service.query_database(
-                    kb_id=kb_id,
-                    user_query=user_query,
-                    top_k_tables=top_k_tables,
-                    top_k_columns_per_table=top_k_columns_per_table,
-                    use_llm=use_llm,
-                    execution_config=execution_config,
-                    request_id=correlation_id,
-                    user_id=effective_user_id,
-                    event_sink=sink,
-                    resolved_entities=resolved_entities,
-                    selected_tables=selected_tables,
-                    execution_strategy=execution_strategy,
-                    session_id=session_id,
-                    conversation_history=conversation_history,
-                    row_limit=row_limit,
+                ctx_mgr = (
+                    privacy_request_context(effective_pgw_ctx)
+                    if effective_pgw_ctx is not None
+                    else nullcontext()
                 )
+                with ctx_mgr:
+                    ans = await service.query_database(
+                        kb_id=kb_id,
+                        user_query=user_query,
+                        top_k_tables=top_k_tables,
+                        top_k_columns_per_table=top_k_columns_per_table,
+                        use_llm=use_llm,
+                        execution_config=execution_config,
+                        request_id=correlation_id,
+                        user_id=effective_user_id,
+                        event_sink=sink,
+                        resolved_entities=resolved_entities,
+                        selected_tables=selected_tables,
+                        execution_strategy=execution_strategy,
+                        session_id=session_id,
+                        conversation_history=conversation_history,
+                        row_limit=row_limit,
+                    )
                 if ans is not None:
                     obs.set_output(
                         {

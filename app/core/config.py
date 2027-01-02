@@ -328,6 +328,7 @@ class Settings(BaseSettings):
 
     sql_generation_model: str = "Qwen/Qwen3-Coder-480B-A35B-Instruct-Turbo"
     sql_generation_model_fallback: str = "deepseek-ai/DeepSeek-V3"
+    db_kb_chat_memory_enabled: bool = True
 
     llm_gateway_api_key: Optional[str] = None
     gdocz_api_key: Optional[str] = None  # For PDF  Markdown extraction (primary)

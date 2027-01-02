@@ -437,9 +437,9 @@ Respond with ONLY valid JSON matching:
         chosen_model = model or getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")
         effective_timeout = timeout_seconds or min(
             float(getattr(settings, "sql_llm_timeout_seconds", 30.0)),
-            15.0,
+            10.0,
         )
-        client = cls._get_client(timeout=effective_timeout)
+        client = cls._get_client(timeout=effective_timeout, max_retries=0)
 
         try:
             response = await asyncio.wait_for(
@@ -498,9 +498,9 @@ Respond with ONLY valid JSON matching:
             return QuerySlotExtractionResult(enriched_query=user_query, llm_succeeded=False)
 
     @classmethod
-    def _get_client(cls, timeout: Optional[float] = None) -> GatewayOpenAICompatClient:
+    def _get_client(cls, timeout: Optional[float] = None, max_retries: int = 2) -> GatewayOpenAICompatClient:
         req_timeout = timeout or getattr(settings, "sql_llm_timeout_seconds", 30.0)
-        return GatewayOpenAICompatClient(timeout=req_timeout, max_retries=2)
+        return GatewayOpenAICompatClient(timeout=req_timeout, max_retries=max_retries)
 
     @classmethod
     async def generate_3_rephrasings(

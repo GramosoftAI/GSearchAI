@@ -548,6 +548,18 @@ class DBKBChatSessionService:
             omit_content=True,
         ) as sp:
             try:
+                if not getattr(get_settings(), "db_kb_chat_memory_enabled", True):
+                    safe_stage_update(
+                        sp,
+                        metadata={
+                            "success": True,
+                            "operation": "load_recent_history",
+                            "source": "disabled",
+                            "history_loaded": False,
+                            "message_count": 0,
+                        },
+                    )
+                    return []
                 limit_n = min(max(int(max_turns), 1), MAX_MEMORY_TURNS)
                 if explicit_history:
                     cleaned: List[Dict[str, Any]] = []
@@ -662,6 +674,60 @@ class DBKBChatSessionService:
         return tables
 
     @staticmethod
+    def _is_explicit_standalone_query(user_query: str) -> bool:
+        """Return True when `user_query` is clearly a self-contained new question."""
+        q = (user_query or "").strip().lower()
+        if not q:
+            return False
+        words = [w for w in re.split(r"\s+", q) if w]
+        if len(words) < 3:
+            return False
+
+        # Reject queries containing explicit follow-up phrases, anaphora, or elliptical starters.
+        if re.search(
+            r"\b(it|its|that|those|these|them|they|their|his|her|him|he|she|above|previous|prior|too|also|instead|same)\b",
+            q,
+        ):
+            return False
+        if re.match(
+            r"^(and|or|but|with|without|only|just|also|except|excluding|including|sorted|ordered|filtered|grouped|by|for|from|in|on|at|to|vs|versus)\b",
+            q,
+        ):
+            return False
+        followup_phrases = (
+            "what about",
+            "how about",
+            "full description",
+            "full detail",
+            "more detail",
+            "more info",
+            "explain",
+            "as well",
+            "additionally",
+            "for today",
+            "for yesterday",
+            "sort by",
+            "order by",
+            "filter by",
+            "group by",
+            "break down",
+            "drill down",
+            "add ",
+            "exclude ",
+            "without ",
+            "only ",
+        )
+        if any(p in q for p in followup_phrases):
+            return False
+
+        return bool(
+            re.match(
+                r"^(list|show|get|find|give|fetch|display|retrieve|select|count|total|sum|average|avg|min|max|top|bottom|highest|lowest|most|least|compare|which|what|who|how\s+many|how\s+much)\b",
+                q,
+            )
+        )
+
+    @staticmethod
     def _heuristic_is_followup(user_query: str) -> bool:
         """Deterministic fallback check for short/elliptical follow-up queries."""
         q = (user_query or "").strip().lower()
@@ -738,7 +804,8 @@ class DBKBChatSessionService:
             omit_content=True,
         ) as sp:
             clean_query = (user_query or "").strip()
-            if not clean_query or not history:
+            settings = get_settings()
+            if not clean_query or not history or not getattr(settings, "db_kb_chat_memory_enabled", True):
                 safe_stage_update(
                     sp,
                     metadata={
@@ -749,6 +816,20 @@ class DBKBChatSessionService:
                         "llm_used": False,
                     },
                 )
+                return FollowupResolution(is_followup=False, effective_query=clean_query)
+
+            if cls._is_explicit_standalone_query(clean_query):
+                safe_stage_update(
+                    sp,
+                    metadata={
+                        "success": True,
+                        "operation": "resolve_followup",
+                        "resolution": "standalone_fast_path",
+                        "is_followup": False,
+                        "llm_used": False,
+                    },
+                )
+                logger.info(f"[DB_CHAT_MEMORY] Standalone query detected (skipping memory): '{clean_query}'")
                 return FollowupResolution(is_followup=False, effective_query=clean_query)
 
             last_turn = history[-1]
@@ -770,7 +851,6 @@ class DBKBChatSessionService:
             last_tables = cls.extract_tables_from_sql(last_sql, dialect=dialect)
             heuristic_flag = cls._heuristic_is_followup(clean_query)
 
-            settings = get_settings()
             chosen_model = model or getattr(settings, "sql_generation_model", "deepseek-ai/DeepSeek-V3")
             prompt = (
                 "Decide if the Current Question is a FOLLOW-UP / CONTINUATION of the Previous Turn, "
@@ -779,12 +859,14 @@ class DBKBChatSessionService:
                 f"Previous SQL: {last_sql[:500] if last_sql else '(none)'}\n"
                 f"Current Question: {clean_query}\n\n"
                 "Rules:\n"
-                "- If Current Question asks to add/show missing columns (e.g. 'full description', 'show email too', 'more details'), "
-                "refine filters/dates/sorting (e.g. 'what about today?', 'only completed', 'for arun instead'), or refers to 'it/that/those/his/her/their', "
-                "it is a FOLLOW-UP (is_followup=true).\n"
+                "- Only set is_followup=true if Current Question explicitly asks to refine/extend Previous Turn "
+                "(e.g. 'full description', 'show email too', 'what about today?', 'only completed', 'for arun instead', "
+                "or refers to 'it/that/those/them/their/his/her').\n"
+                "- If Current Question is already self-contained (e.g. 'list top 4 product sales', 'show monthly revenue') "
+                "without explicit reference/refinement words, set is_followup=false and standalone_query=Current Question — "
+                "EVEN IF it queries the same table or topic. NEVER carry over old date filters, limits, or WHERE clauses into a new standalone query.\n"
                 "- When is_followup=true, rewrite standalone_query as one clear self-contained question combining Previous Question + Current Question "
-                "(keeping exact names, dates, and codes from Previous Question unless overridden by Current Question).\n"
-                "- If Current Question asks about a completely different entity/table/metric unrelated to Previous Turn, set is_followup=false and standalone_query=Current Question.\n\n"
+                "(keeping exact names, dates, and codes from Previous Question unless overridden by Current Question).\n\n"
                 'Respond ONLY with valid JSON: {"is_followup": true/false, "standalone_query": "..."}'
             )
 

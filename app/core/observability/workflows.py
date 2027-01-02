@@ -515,39 +515,36 @@ def stage_span(
     sp: Optional[SpanHandle] = None
     try:
         cfg = get_langfuse_config()
-        if not cfg.is_active:
-            yield None
-            return
-        if _SUPPRESS_BG_TRACE_CTX.get() and not cfg.trace_background_jobs:
-            yield None
-            return
-        active_trace = get_active_trace()
-        if active_trace is None or active_trace.is_noop:
-            yield None
-            return
-        eff_omit = bool(cfg.redact_content or omit_content)
-        safe_input = (
-            sanitize_io_value(input, cfg, kind="input", omit_content=eff_omit)
-            if input is not None
-            else None
-        )
-        safe_meta = (
-            sanitize_value(dict(metadata), max_str_chars=300, redact_content=cfg.redact_content)
-            if metadata
-            else None
-        )
-        span_cm = active_trace.span(
-            name=name,
-            as_type=as_type,
-            input=safe_input,
-            metadata=safe_meta if isinstance(safe_meta, dict) else None,
-            omit_content=eff_omit,
-        )
-        sp = span_cm.__enter__()
-        if aggregate_gateway and sp is not None and not cfg.trace_ingestion_chunks:
-            sp._aggregate_accumulator = BatchUsageAccumulator()
+        if cfg.is_active and not (_SUPPRESS_BG_TRACE_CTX.get() and not cfg.trace_background_jobs):
+            active_trace = get_active_trace()
+            if active_trace is not None and not active_trace.is_noop:
+                eff_omit = bool(cfg.redact_content or omit_content)
+                safe_input = (
+                    sanitize_io_value(input, cfg, kind="input", omit_content=eff_omit)
+                    if input is not None
+                    else None
+                )
+                safe_meta = (
+                    sanitize_value(dict(metadata), max_str_chars=300, redact_content=cfg.redact_content)
+                    if metadata
+                    else None
+                )
+                span_cm = active_trace.span(
+                    name=name,
+                    as_type=as_type,
+                    input=safe_input,
+                    metadata=safe_meta if isinstance(safe_meta, dict) else None,
+                    omit_content=eff_omit,
+                )
+                sp = span_cm.__enter__()
+                if aggregate_gateway and sp is not None and not cfg.trace_ingestion_chunks:
+                    sp._aggregate_accumulator = BatchUsageAccumulator()
     except Exception as exc:
         logger.debug("[LANGFUSE] stage_span enter ignored (%s): %s", name, sanitize_error(exc))
+        span_cm = None
+        sp = None
+
+    if span_cm is None or sp is None:
         yield None
         return
 

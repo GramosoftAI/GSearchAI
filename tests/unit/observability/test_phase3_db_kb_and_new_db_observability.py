@@ -900,3 +900,107 @@ async def test_arq_db_record_sync_job_correlation_and_bg_toggle(monkeypatch):
             mode="incremental",
         )
     assert _flush_spans(exporter_bg_off) == []
+
+
+@pytest.mark.asyncio
+async def test_dbkb_langfuse_context_managers_propagate_exceptions(monkeypatch):
+    from app.core.observability.workflows import stage_span
+    from app.modules.database_knowledgebase.observability.langfuse_bridge import (
+        dbkb_stage_span,
+        dbkb_workflow_trace,
+    )
+
+    class _BoomError(RuntimeError):
+        pass
+
+    # 1. LANGFUSE_ENABLED=false must propagate exact exception (never RuntimeError("generator didn't stop after throw()"))
+    monkeypatch.setenv("LANGFUSE_ENABLED", "false")
+    reset_langfuse_config_cache()
+    get_langfuse_manager().reset()
+
+    with pytest.raises(_BoomError, match="inner-boom"):
+        with dbkb_workflow_trace(name="outer_off", module="database_knowledgebase"):
+            with dbkb_stage_span("stage_off"):
+                raise _BoomError("inner-boom")
+
+    with pytest.raises(_BoomError, match="core-stage-boom"):
+        with stage_span("core_stage_off"):
+            raise _BoomError("core-stage-boom")
+
+    # 2. LANGFUSE_ENABLED=true with nested reuse_active_trace=True must also propagate exact exception
+    _enable_test_langfuse(monkeypatch, key="phase3-exc-prop")
+    with pytest.raises(_BoomError, match="nested-boom"):
+        with dbkb_workflow_trace(
+            name="outer_on",
+            module="database_knowledgebase",
+            tenant_id=str(uuid.uuid4()),
+            user_id=str(uuid.uuid4()),
+        ):
+            with dbkb_workflow_trace(
+                name="nested_on",
+                module="database_knowledgebase",
+                reuse_active_trace=True,
+            ):
+                with dbkb_stage_span("stage_on"):
+                    raise _BoomError("nested-boom")
+    assert get_active_trace() is None
+
+
+@pytest.mark.asyncio
+async def test_stream_database_query_propagates_privacy_context(monkeypatch):
+    from app.core.llm.deepinfra_runtime import (
+        get_active_privacy_context,
+        resolve_privacy_context,
+    )
+
+    monkeypatch.setenv("LANGFUSE_ENABLED", "false")
+    reset_langfuse_config_cache()
+    get_langfuse_manager().reset()
+
+    tenant_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    kb_id = uuid.uuid4()
+    req_id = f"req-pgw-{uuid.uuid4().hex[:8]}"
+    req = _fake_http_request(
+        tenant_id=str(tenant_id),
+        user_id=str(user_id),
+        request_id=req_id,
+    )
+
+    observed_contexts = []
+
+    async def _fake_query_database(**kwargs):
+        ctx = resolve_privacy_context(operation="embedding")
+        observed_contexts.append(ctx)
+        sink = kwargs["event_sink"]
+        await sink.emit(
+            "answer.completed",
+            stage="SYNTHESIS",
+            status="completed",
+            data={"answer_text": "ok", "row_count": 0, "columns": [], "rows": []},
+        )
+        return types.SimpleNamespace(row_count=0, status="success")
+
+    service = types.SimpleNamespace(
+        tenant_id=str(tenant_id),
+        user_id=user_id,
+        query_database=AsyncMock(side_effect=_fake_query_database),
+    )
+
+    frames = []
+    async for frame in stream_database_query(
+        service=service,
+        kb_id=kb_id,
+        user_query="List active projects",
+        request=req,
+        include_visualization=False,
+        heartbeat_interval_seconds=1.0,
+    ):
+        frames.append(frame)
+
+    assert len(observed_contexts) == 1
+    assert observed_contexts[0].tenant_id == str(tenant_id)
+    assert observed_contexts[0].user_id == str(user_id)
+    assert observed_contexts[0].request_id == req_id
+    assert "answer.completed" in "".join(frames)
+    assert get_active_privacy_context() is None

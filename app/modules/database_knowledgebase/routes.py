@@ -949,6 +949,8 @@ async def stream_query_database(
     if not entity:
         raise TenantMismatchError(detail=f"Database knowledgebase '{id}' not found.")
 
+    pgw_ctx = _build_dbkb_privacy_context(request, service, id, purpose="dbkb_query_stream")
+
     exec_config = None
     _max_rows_override = 1000
     _raw_rl = payload.row_limit
@@ -985,6 +987,7 @@ async def stream_query_database(
             session_id=payload.session_id,
             conversation_history=payload.conversation_history,
             row_limit=payload.row_limit,
+            privacy_context=pgw_ctx,
         ),
 
         media_type="text/event-stream",

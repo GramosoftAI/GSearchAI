@@ -270,114 +270,130 @@ def dbkb_workflow_trace(
     database knowledgebase execution, retrieval, SQL validation, or sync jobs.
     """
     handle = DBObservationHandle(trace=None, span=None, owns_trace=False)
+    mode = "noop"
+    span_cm = None
+    session = None
+    scope_cm = None
+
     try:
         cfg = get_langfuse_config()
+        active_trace = get_active_trace() if cfg.enabled else None
         if not cfg.enabled:
-            yield handle
-            return
-
-        active_trace = get_active_trace()
-        if is_background_job and not cfg.trace_background_jobs and (active_trace is None or link_as_child):
-            yield handle
-            return
-
-        if avoid_duplicate_wrapper and active_trace is not None and not link_as_child and active_trace.trace_name == name:
+            mode = "noop"
+        elif is_background_job and not cfg.trace_background_jobs and (active_trace is None or link_as_child):
+            mode = "noop"
+        elif avoid_duplicate_wrapper and active_trace is not None and not link_as_child and active_trace.trace_name == name:
             owner_handle = getattr(active_trace, "_dbkb_owner_handle", None)
-            if isinstance(owner_handle, DBObservationHandle):
-                yield owner_handle
+            handle = (
+                owner_handle
+                if isinstance(owner_handle, DBObservationHandle)
+                else DBObservationHandle(trace=active_trace, span=None, owns_trace=False)
+            )
+            mode = "noop"
+        else:
+            raw_input: Dict[str, Any] = {}
+            if query is not None:
+                raw_input["query"] = sanitize_db_query(query, config=cfg)
+            if input_data is not None:
+                if isinstance(input_data, Mapping):
+                    for k, v in input_data.items():
+                        if k != "query":
+                            raw_input[k] = v
+                    if "query" in input_data and "query" not in raw_input:
+                        raw_input["query"] = sanitize_db_query(str(input_data["query"]), config=cfg)
+                else:
+                    raw_input["payload"] = input_data
+
+            effective_omit = bool(cfg.redact_content or omit_content)
+            safe_input = (
+                sanitize_io_value(raw_input, cfg, kind="input", omit_content=effective_omit)
+                if raw_input
+                else None
+            )
+            base_meta: Dict[str, Any] = {}
+            if kb_id is not None:
+                base_meta["kb_id"] = str(kb_id)
+            if metadata:
+                base_meta.update(metadata)
+            safe_meta = sanitize_value(base_meta, redact_content=cfg.redact_content) if base_meta else None
+
+            if reuse_active_trace and active_trace is not None and not link_as_child:
+                try:
+                    span_cm = active_trace.span(
+                        name=name,
+                        input=safe_input,
+                        metadata=safe_meta,
+                        omit_content=omit_content,
+                    )
+                    sp = span_cm.__enter__()
+                    handle = DBObservationHandle(trace=active_trace, span=sp, owns_trace=False)
+                    mode = "child_span"
+                except Exception as exc:
+                    logger.debug("Fail-open Langfuse child span enter suppressed: %s", exc)
+                    span_cm = None
+                    mode = "noop"
             else:
-                yield DBObservationHandle(trace=active_trace, span=None, owns_trace=False)
-            return
-
-        raw_input: Dict[str, Any] = {}
-        if query is not None:
-            raw_input["query"] = sanitize_db_query(query, config=cfg)
-        if input_data is not None:
-            if isinstance(input_data, Mapping):
-                for k, v in input_data.items():
-                    if k != "query":
-                        raw_input[k] = v
-                if "query" in input_data and "query" not in raw_input:
-                    raw_input["query"] = sanitize_db_query(str(input_data["query"]), config=cfg)
-            else:
-                raw_input["payload"] = input_data
-
-        effective_omit = bool(cfg.redact_content or omit_content)
-        safe_input = (
-            sanitize_io_value(raw_input, cfg, kind="input", omit_content=effective_omit)
-            if raw_input
-            else None
-        )
-        base_meta: Dict[str, Any] = {}
-        if kb_id is not None:
-            base_meta["kb_id"] = str(kb_id)
-        if metadata:
-            base_meta.update(metadata)
-        safe_meta = sanitize_value(base_meta, redact_content=cfg.redact_content) if base_meta else None
-
-        if reuse_active_trace and active_trace is not None and not link_as_child:
-            try:
-                span_cm = active_trace.span(
+                # No reusable active trace (or detached linked background trace) -> create root trace
+                kb_scope = f"dbkb-{kb_id}" if kb_id is not None else "default"
+                session = start_trace(
                     name=name,
+                    module=module,
+                    entry_point=entry_point or name,
+                    tenant_id=str(tenant_id or "unknown_tenant"),
+                    user_id=str(user_id) if user_id is not None else "system",
+                    agent_id=str(agent_id) if agent_id is not None else kb_scope,
+                    session_id=str(session_id) if session_id is not None else kb_scope,
+                    request_id=request_id or f"dbkb-{uuid.uuid4().hex[:12]}",
                     input=safe_input,
                     metadata=safe_meta,
-                    omit_content=omit_content,
+                    tags=tags,
+                    correlation=correlation,
+                    link_as_child=link_as_child,
+                    omit_content=bool(omit_content),
                 )
-                sp = span_cm.__enter__()
-            except Exception as exc:
-                logger.debug("Fail-open Langfuse child span enter suppressed: %s", exc)
-                yield handle
-                return
-
-            handle = DBObservationHandle(trace=active_trace, span=sp, owns_trace=False)
-            exc_info: Any = (None, None, None)
-            try:
-                yield handle
-            except BaseException as exc:
-                exc_info = (type(exc), exc, exc.__traceback__)
-                handle.set_error(exc)
-                raise
-            finally:
+                handle = DBObservationHandle(trace=session, span=None, owns_trace=True)
                 try:
-                    span_cm.__exit__(*exc_info)
-                except Exception as exit_exc:
-                    logger.debug("Fail-open Langfuse child span exit suppressed: %s", exit_exc)
-            return
-
-        # No reusable active trace (or detached linked background trace) -> create root trace
-        kb_scope = f"dbkb-{kb_id}" if kb_id is not None else "default"
-        session = start_trace(
-            name=name,
-            module=module,
-            entry_point=entry_point or name,
-            tenant_id=str(tenant_id or "unknown_tenant"),
-            user_id=str(user_id) if user_id is not None else "system",
-            agent_id=str(agent_id) if agent_id is not None else kb_scope,
-            session_id=str(session_id) if session_id is not None else kb_scope,
-            request_id=request_id or f"dbkb-{uuid.uuid4().hex[:12]}",
-            input=safe_input,
-            metadata=safe_meta,
-            tags=tags,
-            correlation=correlation,
-            link_as_child=link_as_child,
-            omit_content=bool(omit_content),
-        )
+                    setattr(session, "_dbkb_owner_handle", handle)
+                except Exception:
+                    pass
+                scope_cm = trace_scope(session)
+                try:
+                    scope_cm.__enter__()
+                    mode = "root_trace"
+                except Exception as scope_exc:
+                    logger.debug("Fail-open Langfuse trace_scope enter suppressed: %s", scope_exc)
+                    scope_cm = None
+                    try:
+                        if getattr(session, "_dbkb_owner_handle", None) is handle:
+                            delattr(session, "_dbkb_owner_handle")
+                    except Exception:
+                        pass
+                    mode = "noop"
     except Exception as setup_exc:
         logger.debug("Fail-open Langfuse workflow trace setup suppressed: %s", setup_exc)
+        handle = DBObservationHandle(trace=None, span=None, owns_trace=False)
+        mode = "noop"
+        span_cm = None
+        scope_cm = None
+
+    if mode == "noop":
         yield handle
         return
 
-    handle = DBObservationHandle(trace=session, span=None, owns_trace=True)
-    try:
-        setattr(session, "_dbkb_owner_handle", handle)
-    except Exception:
-        pass
-    scope_cm = trace_scope(session)
-    try:
-        scope_cm.__enter__()
-    except Exception as scope_exc:
-        logger.debug("Fail-open Langfuse trace_scope enter suppressed: %s", scope_exc)
-        yield handle
+    if mode == "child_span":
+        exc_info: Any = (None, None, None)
+        try:
+            yield handle
+        except BaseException as exc:
+            exc_info = (type(exc), exc, exc.__traceback__)
+            handle.set_error(exc)
+            raise
+        finally:
+            try:
+                if span_cm is not None:
+                    span_cm.__exit__(*exc_info)
+            except Exception as exit_exc:
+                logger.debug("Fail-open Langfuse child span exit suppressed: %s", exit_exc)
         return
 
     exc_info_root: Any = (None, None, None)
@@ -389,21 +405,23 @@ def dbkb_workflow_trace(
         raise
     finally:
         try:
-            if getattr(session, "_dbkb_owner_handle", None) is handle:
+            if session is not None and getattr(session, "_dbkb_owner_handle", None) is handle:
                 delattr(session, "_dbkb_owner_handle")
         except Exception:
             pass
         try:
-            session.finish(
-                status=handle._status,
-                output=handle._output,
-                metadata=handle._metadata or None,
-                error=handle._error,
-            )
+            if session is not None:
+                session.finish(
+                    status=handle._status,
+                    output=handle._output,
+                    metadata=handle._metadata or None,
+                    error=handle._error,
+                )
         except Exception as fin_exc:
             logger.debug("Fail-open Langfuse trace finish suppressed: %s", fin_exc)
         try:
-            scope_cm.__exit__(*exc_info_root)
+            if scope_cm is not None:
+                scope_cm.__exit__(*exc_info_root)
         except Exception as scope_exit_exc:
             logger.debug("Fail-open Langfuse trace_scope exit suppressed: %s", scope_exit_exc)
         if flush_on_exit:
@@ -423,27 +441,28 @@ def dbkb_stage_span(
 ) -> Iterator[Optional[SpanHandle]]:
     """Open a fail-open child stage span under the currently active trace, if any."""
     active_trace = None
+    span_cm = None
+    sp: Optional[SpanHandle] = None
     try:
         cfg = get_langfuse_config()
-        if not cfg.enabled:
-            yield None
-            return
-        active_trace = get_active_trace()
-        if active_trace is None:
-            yield None
-            return
-
-        effective_omit = bool(cfg.redact_content or omit_content)
-        safe_input = (
-            sanitize_io_value(input_data, cfg, kind="input", omit_content=effective_omit)
-            if input_data is not None
-            else None
-        )
-        safe_meta = sanitize_value(metadata, redact_content=cfg.redact_content) if metadata else None
-        span_cm = active_trace.span(name=name, input=safe_input, metadata=safe_meta, omit_content=omit_content)
-        sp = span_cm.__enter__()
+        if cfg.enabled:
+            active_trace = get_active_trace()
+            if active_trace is not None:
+                effective_omit = bool(cfg.redact_content or omit_content)
+                safe_input = (
+                    sanitize_io_value(input_data, cfg, kind="input", omit_content=effective_omit)
+                    if input_data is not None
+                    else None
+                )
+                safe_meta = sanitize_value(metadata, redact_content=cfg.redact_content) if metadata else None
+                span_cm = active_trace.span(name=name, input=safe_input, metadata=safe_meta, omit_content=omit_content)
+                sp = span_cm.__enter__()
     except Exception as exc:
         logger.debug("Fail-open Langfuse stage span '%s' suppressed: %s", name, exc)
+        span_cm = None
+        sp = None
+
+    if span_cm is None or sp is None:
         yield None
         return
 
@@ -458,7 +477,8 @@ def dbkb_stage_span(
         except Exception:
             pass
         try:
-            active_trace.record_stage_error(name, safe_err)
+            if active_trace is not None:
+                active_trace.record_stage_error(name, safe_err)
         except Exception:
             pass
         raise

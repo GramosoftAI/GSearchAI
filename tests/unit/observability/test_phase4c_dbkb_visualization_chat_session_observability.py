@@ -483,3 +483,62 @@ async def test_task5_disabled_mode_and_exporter_outage_fail_open(monkeypatch):
         assert res_brk.configuration.chart_title == "No Visualization Available"
         fu_brk = await css_mod.DBKBChatSessionService.resolve_followup_with_last_turn("hi", None)
         assert fu_brk.is_followup is False
+
+
+@pytest.mark.asyncio
+async def test_dbkb_chat_memory_ignores_standalone_queries_and_honors_toggle(monkeypatch):
+    _enable_test_langfuse(monkeypatch, key="phase4c-chat-standalone")
+    history = [
+        {
+            "question": "top 10 sales on last year",
+            "sql_query": "SELECT * FROM public.sheet1 WHERE date >= '2026-01-01' AND date < '2027-01-01' LIMIT 10",
+            "answer_text": "No records were found.",
+            "row_count": 0,
+        }
+    ]
+    llm_create = AsyncMock()
+    fake_client = types.SimpleNamespace(
+        chat=types.SimpleNamespace(completions=types.SimpleNamespace(create=llm_create))
+    )
+    monkeypatch.setattr(
+        css_mod.DBKBChatSessionService,
+        "_get_followup_client",
+        classmethod(lambda cls, timeout_seconds=8.0: fake_client),
+    )
+
+    for q in ("list top 4 product sales", "list top 5 product sales", "top 10 sales on last year"):
+        res = await css_mod.DBKBChatSessionService.resolve_followup_with_last_turn(q, history)
+        assert res.is_followup is False
+        assert res.effective_query == q
+        assert res.previous_turn is None
+    assert llm_create.await_count == 0
+
+    # Follow-up cues still invoke follow-up resolution when memory is enabled
+    llm_create.return_value = types.SimpleNamespace(
+        choices=[
+            types.SimpleNamespace(
+                message=types.SimpleNamespace(
+                    content=json.dumps({"is_followup": True, "standalone_query": "top 10 sales in 2024"})
+                )
+            )
+        ]
+    )
+    fu = await css_mod.DBKBChatSessionService.resolve_followup_with_last_turn("what about 2024?", history)
+    assert fu.is_followup is True
+    assert fu.effective_query == "top 10 sales in 2024"
+
+    # Disabling DB_KB_CHAT_MEMORY_ENABLED turns off history loading and follow-up rewriting
+    monkeypatch.setenv("DB_KB_CHAT_MEMORY_ENABLED", "false")
+    config_mod.get_settings.cache_clear()
+    off_res = await css_mod.DBKBChatSessionService.resolve_followup_with_last_turn("what about 2024?", history)
+    assert off_res.is_followup is False
+    assert off_res.effective_query == "what about 2024?"
+    off_hist = await css_mod.DBKBChatSessionService.load_recent_conversation_history(
+        db=MagicMock(),
+        kb_id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        tenant_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        explicit_history=history,
+    )
+    assert off_hist == []
